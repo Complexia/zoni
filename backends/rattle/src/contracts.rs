@@ -39,7 +39,7 @@ pub fn ensures(m: &Module, f: &Function) -> Translated {
         match t.clause(r) {
             Some(p) => reqs.push(p),
             None => {
-                return Translated { untranslated: c.ensures.len(), why_none: Some("a `requires` has no Rattle translation".into()), ..Default::default() };
+                return Translated { untranslated: c.ensures.len() + c.unrestated, why_none: Some("a `requires` has no Rattle translation".into()), ..Default::default() };
             }
         }
     }
@@ -64,8 +64,14 @@ pub fn ensures(m: &Module, f: &Function) -> Translated {
             None => skipped += usize::from(k < c.ensures.len()),
         }
     }
-    let why_none = (out.is_empty() && !c.ensures.is_empty()).then(|| "no `ensures` clause has a Rattle translation".to_string());
-    Translated { clauses: out, from_core, untranslated: skipped, why_none }
+    // Clauses that number lowering could not restate exactly over its
+    // integer types count as untranslated too.
+    let why_none = match (out.is_empty(), c.ensures.is_empty(), c.unrestated) {
+        (true, false, _) => Some("no `ensures` clause has a Rattle translation".to_string()),
+        (true, true, n) if n > 0 => Some(format!("number lowering found no exact integer restatement of its contract ({n} `ensures` clause(s))")),
+        _ => None,
+    };
+    Translated { clauses: out, from_core, untranslated: skipped + c.unrestated, why_none }
 }
 
 /// A loop's invariant as a proposition about its state `now`, for

@@ -73,6 +73,9 @@ pub struct Contract {
     /// The last `implied` clauses of `ensures` were added by the frontend
     /// (for example "an error tag is a variant of its enum"), not written.
     pub implied: usize,
+    /// `ensures` clauses that number lowering left out, since they had no
+    /// exact restatement over the lowered types (see `zoni_codegen::restate`).
+    pub unrestated: usize,
     pub span: Span,
 }
 

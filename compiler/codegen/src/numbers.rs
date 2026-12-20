@@ -440,8 +440,6 @@ struct Lowerer<'a> {
     extra_locals: Vec<Local>,
     report: FunctionReport,
     rewriting: bool,
-    /// Keep loop invariants (in a function without `number`s, where no type changes).
-    keep_inv: bool,
     /// The first round decides representations; only it records facts.
     round1: bool,
 }
@@ -470,7 +468,6 @@ fn lower_function(
         extra_locals: vec![],
         report: FunctionReport { name: f.name.clone(), ..Default::default() },
         rewriting: false,
-        keep_inv: false,
         round1: true,
     };
     // Round 1: analysis only, deciding which locals can be retyped.
@@ -514,22 +511,39 @@ fn lower_function(
     lw.round1 = false;
     lw.extra_locals.clear();
     lw.rewriting = true;
-    let has_f64 = |t: &Ty| matches!(t, Ty::F64) || matches!(t, Ty::Option(i) if **i == Ty::F64);
-    lw.keep_inv = !(has_f64(&f.ret) || f.locals.iter().any(|l| has_f64(&l.ty)));
     lw.ret_ok = ret_int;
     lw.ret_range = ret_range;
     lw.report = FunctionReport { name: f.name.clone(), ..Default::default() };
     let (body, _) = lw.block(&f.body, entry);
     let mut nf = f.clone();
     nf.body = body;
-    // Boolean contract clauses are proved and checked on the source Core.
-    // Where types change they would mention the old ones, so drop them; a
-    // function without `number`s keeps its contract (the Rattle backend
-    // states it for Rattle to prove about the compiled code).
-    if !lw.keep_inv {
-        nf.contract.requires.clear();
-        nf.contract.ensures.clear();
-        nf.contract.implied = 0;
+    // Contract clauses are proved and checked on the source Core. The
+    // lowered function keeps those with an exact restatement over its new
+    // types (the Rattle backend states them for Rattle to prove about the
+    // compiled code). Without all of its `requires`, a contract says nothing.
+    let rs = lw.restate();
+    let c = &f.contract;
+    match c.requires.iter().map(|e| rs.clause(e)).collect::<Option<Vec<_>>>() {
+        Some(reqs) => {
+            let first_implied = c.ensures.len() - c.implied.min(c.ensures.len());
+            let (mut ens, mut implied) = (vec![], 0);
+            for (i, e) in c.ensures.iter().enumerate() {
+                if let Some(x) = rs.clause(e) {
+                    ens.push(x);
+                    implied += usize::from(i >= first_implied);
+                }
+            }
+            nf.contract.unrestated = c.ensures.len() - ens.len();
+            nf.contract.requires = reqs;
+            nf.contract.ensures = ens;
+            nf.contract.implied = implied;
+        }
+        None => {
+            nf.contract.unrestated = c.ensures.len();
+            nf.contract.requires.clear();
+            nf.contract.ensures.clear();
+            nf.contract.implied = 0;
+        }
     }
     for &v in &lw.retyped {
         nf.locals[v as usize].ty = I64;
@@ -550,6 +564,10 @@ fn lower_function(
 }
 
 impl Lowerer<'_> {
+    fn restate(&self) -> crate::restate::Restate<'_> {
+        crate::restate::Restate { f: self.f, retyped: &self.retyped, ret: if self.ret_ok { self.ret_range } else { None } }
+    }
+
     fn note_def(&mut self, v: VarId, ok: bool) {
         if !self.round1 {
             return;
@@ -627,7 +645,12 @@ impl Lowerer<'_> {
                 self.rewriting = was;
                 let (next, exit, (c, b2, s2)) = self.loop_once(cond, body, step, &head);
                 let _ = next;
-                let inv = if self.keep_inv { inv.clone() } else { vec![] };
+                // Invariants with an exact restatement stay (dropping one only
+                // weakens what a later prover is asked to show).
+                let inv = {
+                    let rs = self.restate();
+                    inv.iter().filter_map(|e| rs.clause(e)).collect()
+                };
                 (mk(StmtKind::While { cond: c, body: b2, step: s2, inv }), exit)
             }
             StmtKind::Break => {

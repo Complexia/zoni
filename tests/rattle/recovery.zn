@@ -1,0 +1,54 @@
+// A function whose invariants break the proved build costs only its own
+// contract (fourth review, journal E20). Each of the others is still proved.
+
+// `dead`'s loop is unreachable, so Rattle's loop record for it has no
+// fields and the generated invariant does not type-check. It is retried
+// without invariants and proved; `first` and `plain` are unaffected.
+pub fn first(n: u32) -> u32
+    requires n <= 100
+    ensures result == n
+{
+    let mut i: u32 = 0
+    while i < n
+        invariant i <= n
+    { i += 1 }
+    i
+}
+
+pub fn dead(n: u32) -> u32
+    requires n <= 100
+    ensures result == n
+{
+    return n
+    let mut i: u32 = 0
+    while i < n
+        invariant i <= n
+    { i += 1 }
+    i
+}
+
+// The read after the loop keeps `t` borrowed across `v = ..`, which Rattle's
+// borrow check refuses. Without invariants the contract cannot be proved,
+// so only `vb` is left out.
+pub fn vb(s: &[u8], n: u32) -> u32
+    requires n <= 100
+    ensures result == n
+{
+    let mut v = s.to_vec()
+    let t = v[0..0]
+    let mut i: u32 = 0
+    while i < n
+        invariant i <= n
+        invariant t.len() == 0
+    {
+        v = s.to_vec()
+        i += 1
+    }
+    i
+}
+
+pub fn plain(n: u32) -> u32
+    ensures result == n
+{
+    n
+}

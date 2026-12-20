@@ -21,6 +21,7 @@ fn programs() -> Vec<PathBuf> {
     }
     // `tests/rattle/contracts.zn` takes options, which have no command-line form.
     out.push(root().join("tests/rattle/loops.zn"));
+    out.push(root().join("tests/rattle/ts_contracts.ts"));
     out.sort();
     out
 }
@@ -258,6 +259,17 @@ fn rattle_proves_contracts() {
         ("tests/rattle/loops.zn", "`no_invariant`: 1 ensures clause(s) left out"),
         ("tests/conformance/zn_loops.zn", "`isqrt`: Rattle proved 2 ensures clause(s)"),
         ("bench/http/headers.zn", "`parse_uint`: Rattle proved 1 ensures clause(s)"),
+        // One function's broken invariants cost only its contract (E20).
+        ("tests/rattle/recovery.zn", "`first`: Rattle proved 1 ensures clause(s)"),
+        ("tests/rattle/recovery.zn", "`dead`: Rattle proved 1 ensures clause(s)"),
+        ("tests/rattle/recovery.zn", "`vb`: 1 ensures clause(s) left out"),
+        ("tests/rattle/recovery.zn", "`plain`: Rattle proved 1 ensures clause(s) and `result == body`"),
+        // TypeScript, restated over the lowered integer types (journal E19).
+        ("tests/rattle/ts_contracts.ts", "`readLength`: Rattle proved 2 ensures clause(s)"),
+        ("tests/rattle/ts_contracts.ts", "`readLengthOffByOne`: 1 ensures clause(s) left out"),
+        ("tests/rattle/ts_contracts.ts", "`readLengthRounding`: contract not stated to Rattle: number lowering found no exact integer restatement"),
+        ("tests/soundness/ts_review2.ts", "`doWhileProved`: Rattle proved 1 ensures clause(s)"),
+        ("tests/soundness/ts_review2.ts", "`doWhileExit`: 1 ensures clause(s) left out"),
     ];
     // One build per file.
     let mut reports = std::collections::HashMap::new();

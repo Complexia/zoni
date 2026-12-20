@@ -381,3 +381,52 @@ Two kinds of contract are left out:
 The contracts make no difference, since they are proof obligations and are not compiled. The only change to the compiled source is the post-loop reads that E17 adds (`let _ = (&v, …);`). They do nothing at run time, but they change the whole-program compiler's inlining: `content_length_of` now stays its own function rather than being folded into `zn_dispatch`. The unproved build also inlines everything into `zn_dispatch` and is fast, so inlining alone is not the explanation. It comes down to how one large function is laid out. Without `perf` on this machine I could not go further.
 
 **Conclusion.** Proving costs no speed. A proved binary is compiled whole by its verdict, and its speed swings by about 25% with small, semantically empty source changes. The benchmark now shows 0.77× proved and 0.74× unproved, and the README warns that the proved number is sensitive to layout.
+
+## 2026-12-21 · E19: TypeScript contracts, proved about the compiled code
+
+**Problem.** TypeScript contracts are about doubles. Number lowering retypes `f64` locals and returns to `i64` where every value is an exact integer. Until now it dropped the contract of every function it retyped, so no TypeScript contract reached Rattle.
+
+**Restatement.** `compiler/codegen/src/restate.rs` restates a clause over the lowered types only when the restatement means the same thing. It rests on the same facts that justify the retyping: a retyped value is always an integer within ±2^53, never `-0`, `NaN` or infinite. The rules:
+- Comparisons of such values agree with IEEE comparisons.
+- `+`, `-` and `*` agree when an interval shows the exact result within ±2^53.
+- `Math.floor` and `Math.trunc` of an integer are the integer.
+- A `-0` from `-x` or `x * 0` compares like `0`, and nothing restated can tell them apart.
+- A slice length converted to a double is exact, by the platform bound that lowering already assumes (lengths below 2^47).
+
+Everything else has no restatement, including division, `f64` values that were not retyped, and wide conversions. A clause without one is left out. A contract with an unrestatable `requires` is left out entirely. Invariants are restated the same way, and an unrestatable invariant is dropped, which only weakens what Rattle is asked to prove. The report counts the left-out clauses (`Contract::unrestated`).
+
+**Results** (`tests/rattle/ts_contracts.ts`):
+- `readLength` from the proposal's first experiment: Rattle proves both clauses about the compiled code, including `result >= 0 && result <= 4294967295 && Math.floor(result) === result`.
+- An off-by-one bound, refuted by Z3, is left out.
+- `result * 4294967296 + 1 !== result * 4294967296` holds over the integers but not for doubles, and Z3 refutes it with `hex:00200001`. It is not restated, so it is never stated to Rattle. It is the case that a naive "doubles are integers here" translation would get wrong.
+- In `ts_review2.ts`, `doWhileProved` (a TypeScript loop with an invariant) is proved by Rattle. The refuted do-while variants are not.
+
+Functions that return a double that is not retyped (`sumTo`, with a loop-widened range) or that compare against an `f64` parameter (`indexOf`) keep their contracts on Core only. The report says so.
+
+## 2026-12-21 · E20: Fourth adversarial review (loop invariants to Rattle)
+
+**Setup.** A fresh agent attacked E17's claim, that "Rattle proved" for a function with loops means its Core contract holds.
+- It wrote 25 false contracts, each refuted by Z3 or the interpreter. Rattle proved none of them.
+- The contracts covered:
+  - an invariant false only on entry, and `break`/`continue` paths that skip the update;
+  - faults in the last iteration, and returns inside loops;
+  - nested loops, loops in both branches of an `if`, and loops after early returns;
+  - frame changes through `&mut` calls, struct fields, in-out structs, options and `unchanged`.
+- Of 23 true contracts, Rattle proved 22. The other needs a fact about `to_vec`'s length.
+- `zoni diff` found no mismatches.
+
+The translation held. The findings were about completeness and the report:
+
+| Finding | Fix |
+| --- | --- |
+| A function with an unreachable loop gets a Rattle loop record with no fields. The error then named the record's header line, which was blamed on the function before it, and every contract in the file was dropped | Errors in `proofs/Invariants.antt` map to the function whose `abbrev` they follow, and errors in `src/main.rt` to the function whose code they point into. That function is retried without its invariants, then without its contract. Only an error that points nowhere drops everything |
+| The post-loop reads can fail Rattle's borrow check, when the invariant names a slice of a vector that the loop reassigns. That dropped every contract | Handled the same way: the function loses its invariants and reads, and only it is affected |
+| After a global fallback, every left-out function was called "rejected" | Tracked per function |
+| "Rattle proved" for `while true { }` reads as total correctness | The report says "for every call that returns", and TRUST.md explains partial correctness |
+| Functions with an `f64` local had no report line, since their contract was cleared | Fixed by E19: such functions report how many clauses had no exact restatement, or are proved |
+| TypeScript `a$` and `a_` both became `zf_a_`, and the build failed | Colliding names become `zf<index>_…`, which no other name can produce (`tests/conformance/ts_names.ts`) |
+| Bazel builds every file under `src/`, `proofs/`, `specs/` and `lemmas/` in the shared module | Before each build, zoni removes every file there that it did not write |
+
+Regression tests: `tests/rattle/recovery.zn` in `rattle_proves_contracts`, and `ts_names.ts` in the conformance set.
+
+**Lesson.** Rattle's checking made invariants safe to hand over. The weak point was again the plumbing: mapping a failure back to its cause. One function's problem should cost one function's contract.
