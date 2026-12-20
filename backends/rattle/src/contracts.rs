@@ -68,6 +68,35 @@ pub fn ensures(m: &Module, f: &Function) -> Translated {
     Translated { clauses: out, from_core, untranslated: skipped, why_none }
 }
 
+/// A loop's invariant as a proposition about its state `now`, for
+/// `proofs/Invariants.antt`: the Core invariants that have a translation,
+/// assuming the function's `requires` (Rattle proves each loop with only
+/// what the function knows). Leaving a clause out only weakens what Rattle
+/// is asked to prove, since it checks the invariant on entry and after each
+/// iteration. `None` when no clause has a translation.
+pub fn invariant(m: &Module, f: &Function, inv: &[Expr]) -> Option<String> {
+    let mut reqs = vec![];
+    for r in &f.contract.requires {
+        let mut t = Tr::new(m, f);
+        t.now = true;
+        t.entry = true;
+        reqs.push(t.clause(r)?);
+    }
+    let clauses: Vec<String> = inv
+        .iter()
+        .filter_map(|e| {
+            let mut t = Tr::new(m, f);
+            t.now = true;
+            t.clause(e)
+        })
+        .collect();
+    if clauses.is_empty() {
+        return None;
+    }
+    let p = clauses.iter().map(|c| format!("({c})")).collect::<Vec<_>>().join(" × ");
+    Some(if reqs.is_empty() { p } else { format!("({}) → ({p})", reqs.join(" × ")) })
+}
+
 struct Tr<'m> {
     m: &'m Module,
     f: &'m Function,
@@ -77,11 +106,14 @@ struct Tr<'m> {
     n: u32,
     /// In a `requires`: an in-out parameter is its value on entry.
     entry: bool,
+    /// In a loop invariant: variables are fields of the loop state `now`,
+    /// and (with `entry`) parameters are its arguments on entry, `now.args`.
+    now: bool,
 }
 
 impl<'m> Tr<'m> {
     fn new(m: &'m Module, f: &'m Function) -> Self {
-        Tr { m, f, split: BTreeMap::new(), n: 0, entry: false }
+        Tr { m, f, split: BTreeMap::new(), n: 0, entry: false, now: false }
     }
 
     /// A whole clause: split on each option that it inspects, then
@@ -117,6 +149,23 @@ impl<'m> Tr<'m> {
         Some((i, name))
     }
 
+    /// A variable as the loop state sees it.
+    fn state_var(&self, v: u32, old: bool) -> Option<String> {
+        let l = self.f.locals.get(v as usize)?;
+        let name = format!("v{v}_{}", ident(&l.name));
+        let param = self.f.params.iter().position(|&p| p == v);
+        let base = match param {
+            Some(_) if old => format!("now.args.{name}"),
+            None if old => return None,
+            _ => format!("now.{name}"),
+        };
+        Some(match (param.map(|i| self.f.mode(i)), &l.ty) {
+            (Some(ParamMode::InOut), _) => format!("{base}.old"),
+            (_, Ty::Slice(_)) => format!("{base}.now"),
+            _ => base,
+        })
+    }
+
     // Each translation below returns a term and the condition under which
     // Core can evaluate it (`⊤` when it always can). Core evaluates both
     // operands of an arithmetic or comparison operator, left to right, and
@@ -126,6 +175,10 @@ impl<'m> Tr<'m> {
     fn term(&mut self, e: &Expr) -> Option<(String, String)> {
         match &e.kind {
             ExprKind::Result => Some(("zr".into(), TOP.into())),
+            ExprKind::Var(v) | ExprKind::Old(v) if self.now => {
+                let old = self.entry || matches!(e.kind, ExprKind::Old(_));
+                Some((self.state_var(*v, old)?, TOP.into()))
+            }
             ExprKind::Var(v) | ExprKind::Old(v) => {
                 let (i, name) = self.param(*v)?;
                 let old = self.entry || matches!(e.kind, ExprKind::Old(_));

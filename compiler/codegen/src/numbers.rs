@@ -440,6 +440,8 @@ struct Lowerer<'a> {
     extra_locals: Vec<Local>,
     report: FunctionReport,
     rewriting: bool,
+    /// Keep loop invariants (in a function without `number`s, where no type changes).
+    keep_inv: bool,
     /// The first round decides representations; only it records facts.
     round1: bool,
 }
@@ -468,6 +470,7 @@ fn lower_function(
         extra_locals: vec![],
         report: FunctionReport { name: f.name.clone(), ..Default::default() },
         rewriting: false,
+        keep_inv: false,
         round1: true,
     };
     // Round 1: analysis only, deciding which locals can be retyped.
@@ -511,6 +514,8 @@ fn lower_function(
     lw.round1 = false;
     lw.extra_locals.clear();
     lw.rewriting = true;
+    let has_f64 = |t: &Ty| matches!(t, Ty::F64) || matches!(t, Ty::Option(i) if **i == Ty::F64);
+    lw.keep_inv = !(has_f64(&f.ret) || f.locals.iter().any(|l| has_f64(&l.ty)));
     lw.ret_ok = ret_int;
     lw.ret_range = ret_range;
     lw.report = FunctionReport { name: f.name.clone(), ..Default::default() };
@@ -521,8 +526,7 @@ fn lower_function(
     // Where types change they would mention the old ones, so drop them; a
     // function without `number`s keeps its contract (the Rattle backend
     // states it for Rattle to prove about the compiled code).
-    let has_f64 = |t: &Ty| matches!(t, Ty::F64) || matches!(t, Ty::Option(i) if **i == Ty::F64);
-    if has_f64(&f.ret) || f.locals.iter().any(|l| has_f64(&l.ty)) {
+    if !lw.keep_inv {
         nf.contract.requires.clear();
         nf.contract.ensures.clear();
         nf.contract.implied = 0;
@@ -607,7 +611,7 @@ impl Lowerer<'_> {
                 let (eb, eo) = self.block(else_, ee);
                 (mk(StmtKind::If { cond: c, then_: tb, else_: eb }), to.join(&eo))
             }
-            StmtKind::While { cond, body, step, inv: _ } => {
+            StmtKind::While { cond, body, step, inv } => {
                 let was = self.rewriting;
                 // Fixpoint without rewriting.
                 self.rewriting = false;
@@ -623,7 +627,8 @@ impl Lowerer<'_> {
                 self.rewriting = was;
                 let (next, exit, (c, b2, s2)) = self.loop_once(cond, body, step, &head);
                 let _ = next;
-                (mk(StmtKind::While { cond: c, body: b2, step: s2, inv: vec![] }), exit)
+                let inv = if self.keep_inv { inv.clone() } else { vec![] };
+                (mk(StmtKind::While { cond: c, body: b2, step: s2, inv }), exit)
             }
             StmtKind::Break => {
                 if let Some((brk, _)) = self.loop_stack.last_mut() {

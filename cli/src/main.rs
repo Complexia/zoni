@@ -702,9 +702,11 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
         module.functions.iter().filter(|f| !zoni_backend_rattle::contract_clauses(&module, f).is_empty()).collect();
     let mut skip = std::collections::BTreeSet::new();
     let mut rejected = false;
-    let rt = loop {
-        let rt = zoni_backend_rattle::emit_with(&module, zoni_backend_rattle::Flavor::Rattle, Some(&skip)).map_err(|e| format!("error: {}", e.0))?;
+    let mut rejected_records = std::collections::BTreeSet::new();
+    let (rt, invariants) = loop {
+        let (rt, invariants) = zoni_backend_rattle::emit_proved(&module, &skip).map_err(|e| format!("error: {}", e.0))?;
         w("src/main.rt", rt.clone())?;
+        w("proofs/Invariants.antt", invariants.clone())?;
         let out = std::process::Command::new(&bazel)
             .args(["build", "//:prog", "--noshow_progress"])
             .current_dir(&dir)
@@ -714,17 +716,28 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
             .and_then(|c| c.wait_with_output())
             .map_err(|e| format!("cannot run {}: {e}", bazel.to_string_lossy()))?;
         if out.status.success() {
-            break rt;
+            break (rt, invariants);
         }
         let err = String::from_utf8_lossy(&out.stderr);
         if std::env::var_os("ZONI_RATTLE_DEBUG").is_some() {
-            eprint!("{err}");
+            eprint!("{invariants}{err}");
         }
+        // An error in a function's invariant record leaves out that
+        // function's contract.
+        let bad_record: Vec<String> = err
+            .match_indices("--> proofs/Invariants.antt:")
+            .filter_map(|(at, m)| err[at + m.len()..].split(':').next()?.parse::<usize>().ok())
+            .filter_map(|line| invariants.lines().take(line).collect::<Vec<_>>().into_iter().rev().find_map(|l| l.strip_suffix(" = record {").map(str::to_string)))
+            .collect();
         let failed: Vec<String> = with_contract
             .iter()
-            .filter(|f| !skip.contains(&f.name) && err.contains(&format!("`zf_{}` has goals", zoni_backend_rattle::ident(&f.name))))
+            .filter(|f| {
+                let name = format!("zf_{}", zoni_backend_rattle::ident(&f.name));
+                !skip.contains(&f.name) && (err.contains(&format!("`{name}` has goals")) || bad_record.contains(&name))
+            })
             .map(|f| f.name.clone())
             .collect();
+        rejected_records.extend(failed.iter().filter(|n| bad_record.contains(&format!("zf_{}", zoni_backend_rattle::ident(n)))).cloned());
         if failed.is_empty() {
             // Not an unproved goal (a translated clause that does not type
             // check, say): build once more with no contracts at all.
@@ -740,8 +753,10 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
         skip.extend(failed);
     };
     // What Bazel proved is what this build wrote.
-    if std::fs::read_to_string(dir.join("src/main.rt")).ok().as_deref() != Some(rt.as_str()) {
-        return Err(format!("{} changed during the build; build again", dir.join("src/main.rt").display()));
+    for (name, text) in [("src/main.rt", &rt), ("proofs/Invariants.antt", &invariants)] {
+        if std::fs::read_to_string(dir.join(name)).ok().as_deref() != Some(text.as_str()) {
+            return Err(format!("{} changed during the build; build again", dir.join(name).display()));
+        }
     }
     if !quiet {
         for f in module.functions.iter().filter(|f| !f.contract.ensures.is_empty() || !zoni_backend_rattle::contract_clauses(&module, f).is_empty()) {
@@ -762,7 +777,7 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
             };
             let rest = if t.untranslated > 0 { format!("; {} clause(s) have no Rattle translation", t.untranslated) } else { String::new() };
             if skip.contains(&f.name) {
-                let why = if rejected { "Rattle rejected the translated clauses" } else { "Rattle could not prove all of them" };
+                let why = if rejected || rejected_records.contains(&f.name) { "Rattle rejected the translated clauses" } else { "Rattle could not prove all of them" };
                 eprintln!("  `{}`: {what} left out, since {why} (`zoni prove` checks the contract on Core){rest}", f.name);
             } else {
                 eprintln!("  `{}`: Rattle proved {what} about the compiled code{rest}", f.name);

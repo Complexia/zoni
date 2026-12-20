@@ -19,6 +19,8 @@ fn programs() -> Vec<PathBuf> {
             }
         }
     }
+    // `tests/rattle/contracts.zn` takes options, which have no command-line form.
+    out.push(root().join("tests/rattle/loops.zn"));
     out.sort();
     out
 }
@@ -247,15 +249,28 @@ fn rattle_proves_contracts() {
         ("tests/rattle/contracts.zn", "`ob`: Rattle proved 1 ensures clause(s)"),
         ("tests/rattle/contracts.zn", "`oi`: Rattle proved 1 ensures clause(s)"),
         ("tests/rattle/contracts.zn", "`wrong`: 1 ensures clause(s) and `result == body` left out"),
+        // Loops, from their Core invariants (journal E17).
+        ("tests/rattle/loops.zn", "`total`: Rattle proved 1 ensures clause(s)"),
+        ("tests/rattle/loops.zn", "`total_wrong`: 1 ensures clause(s) left out"),
+        ("tests/rattle/loops.zn", "`count_to`: Rattle proved 1 ensures clause(s)"),
+        ("tests/rattle/loops.zn", "`bump_by`: Rattle proved 1 ensures clause(s)"),
+        ("tests/rattle/loops.zn", "`grid`: Rattle proved 1 ensures clause(s)"),
+        ("tests/rattle/loops.zn", "`no_invariant`: 1 ensures clause(s) left out"),
+        ("tests/conformance/zn_loops.zn", "`isqrt`: Rattle proved 2 ensures clause(s)"),
+        ("bench/http/headers.zn", "`parse_uint`: Rattle proved 1 ensures clause(s)"),
     ];
+    // One build per file.
+    let mut reports = std::collections::HashMap::new();
     for (file, want) in cases {
-        let out = Command::new(env!("CARGO_BIN_EXE_zoni"))
-            .current_dir(root())
-            .args(["build", "--backend", "rattle", "--proved", file, "-o"])
-            .arg(out_dir.join("prog"))
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success() && text.contains(want), "{file}: want `{want}` in\n{text}");
+        let (ok, text) = reports.entry(file).or_insert_with(|| {
+            let out = Command::new(env!("CARGO_BIN_EXE_zoni"))
+                .current_dir(root())
+                .args(["build", "--backend", "rattle", "--proved", file, "-o"])
+                .arg(out_dir.join("prog"))
+                .output()
+                .unwrap();
+            (out.status.success(), String::from_utf8_lossy(&out.stderr).to_string())
+        });
+        assert!(*ok && text.contains(want), "{file}: want `{want}` in\n{text}");
     }
 }

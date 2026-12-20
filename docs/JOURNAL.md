@@ -329,3 +329,38 @@ Rattle proved none of the 31. The tactic is strong enough for these shapes: the 
 Regression tests: `tests/rattle/contracts.zn` and the `rattle_proves_contracts` test (run when `ZONI_RATTLE` and `ZONI_BAZEL` are set), plus `zn_shifts.zn` in the conformance set.
 
 **Lesson.** The proof checkers were sound; the build orchestration was not. A claim about an artifact is only as good as the link between the report and the bytes that were checked. Locking and re-reading the checked crate close that gap for concurrent builds on one machine.
+
+## 2026-12-21 · E17: Loop invariants to Rattle
+
+**What changed.** Functions with loops now state their contracts to Rattle as well. Each Core loop invariant is translated into AnTT, as a proposition about the loop's state `now`, and written to the crate's `proofs/Invariants.antt`, one record per function:
+
+```antt
+abbrev pub zf_isqrt {𝓁} : zf_isqrt-given {𝓁, _}
+zf_isqrt = record {
+  l1 = λ now. ((pos (now.v1_lo) <ℤ pos (now.v2_hi)) × …) × ((pos (now.v1_lo) *ℤ pos (now.v1_lo)) ≤ℤ pos (now.v0_n)) × …;
+}
+```
+
+The translation reuses `contracts.rs`, including definedness, with a few differences:
+- Variables become fields of `now`.
+- `&` slices are read as `.now`, and the current value of a `&mut` parameter as `.old`.
+- The function's `requires` become a hypothesis over the entry arguments `now.args`, because Rattle proves each loop knowing only what the function knows.
+- The range invariant that every `.zn` `for` loop carries (`start <= i and (i <= end or i == start)`) goes in too. It is what lets the `ensures` see that the counter reached the bound.
+
+**Results.** Rattle now proves these contracts about the compiled code:
+- `sum`, `find` and `isqrt` in `zn_loops.zn`. `isqrt` needs nonlinear facts (`lo*lo <= n < hi*hi`).
+- All five loop functions of the HTTP parser in `bench/http/headers.zn`.
+- `tests/rattle/loops.zn`: a bound on a running total, an invariant that needs the `requires`, an in-out parameter, and nested loops.
+
+Two kinds of contract are left out:
+- one whose invariant is false (Z3 refutes its preservation);
+- one whose loop has no invariant.
+
+`zoni diff --rattle --rattle-proved` finds no mismatches on these files.
+
+**Soundness.** An invariant handed to Rattle is checked by Rattle, on entry and after every iteration. It cannot make a false `ensures` provable. A wrong or untranslatable invariant can only make a true contract fail to prove. Untranslatable clauses are dropped, and a loop with none is `⊤`.
+
+**Three snags:**
+1. **The numbers pass dropped invariants.** It rebuilt every `while` with `inv: vec![]`. Invariants are now kept in functions without `number`s, the same rule used for contracts.
+2. **Rattle's loop state holds only variables still in use.** A `for` loop's `start` is dead after `i = start`, so an invariant that names it does not type-check. After each loop with an invariant, the generated code now reads the variables that the invariant names (`let _ = (&v3_i_start, …);`). This costs nothing after optimization.
+3. **An invariant record that fails to type-check used to drop every contract.** Rattle's error names a line in `proofs/Invariants.antt`. That line is mapped back to its function, and only that contract is left out.

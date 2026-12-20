@@ -1,0 +1,95 @@
+// Loops whose contracts Rattle proves from their Core invariants (journal
+// E17). The invariants go to Rattle as `proofs/Invariants.antt`, and Rattle
+// checks them itself, so a false one never proves anything.
+//
+// Differential cases stay within the `requires`:
+// @numbers count_to 0 1 2 7 999 1000
+// @numbers bumped 0 1 2 7 999 1000
+// @numbers grid 0 1 2 3 50 99 100
+// @numbers no_invariant 0 1 2 7 999 1000
+
+// The `for` range invariant and a bound on the running total.
+pub fn total(data: &[u8]) -> u64
+    ensures result <= 255 * (data.len() as u64)
+{
+    let mut s: u64 = 0
+    for i in 0..data.len()
+        invariant s <= 255 * (i as u64)
+    { s += data[i] as u64 }
+    s
+}
+
+// False invariant (the bound is 255): left out, never proved.
+pub fn total_wrong(data: &[u8]) -> u64
+    ensures result <= 254 * (data.len() as u64)
+{
+    let mut s: u64 = 0
+    for i in 0..data.len()
+        invariant s <= 254 * (i as u64)
+    { s += data[i] as u64 }
+    s
+}
+
+// The invariant needs the `requires`.
+pub fn count_to(n: u32) -> u32
+    requires n <= 1000
+    ensures result == n
+{
+    let mut i: u32 = 0
+    while i < n
+        invariant i <= n
+    { i += 1 }
+    i
+}
+
+// An in-out parameter in the invariant.
+pub fn bump_by(x: &mut u64, n: u32)
+    requires x <= 1000000 and n <= 1000
+    ensures x == old(x) + (n as u64)
+    effects { mutate(x) }
+{
+    let x0 = x
+    let mut k: u32 = 0
+    while k < n
+        invariant k <= n
+        invariant x == x0 + (k as u64)
+    {
+        x += 1
+        k += 1
+    }
+}
+
+pub fn bumped(x: u16, n: u32) -> u64
+    requires n <= 1000
+{
+    let mut y: u64 = x as u64
+    bump_by(&mut y, n)
+    y
+}
+
+// Nested loops: each has its own invariant.
+pub fn grid(w: u32, h: u32) -> u64
+    requires w <= 100 and h <= 100
+    ensures result == (w as u64) * (h as u64)
+{
+    let mut c: u64 = 0
+    for y in 0..h
+        invariant c == (y as u64) * (w as u64)
+    {
+        for x in 0..w
+            invariant c == (y as u64) * (w as u64) + (x as u64)
+        { c += 1 }
+    }
+    c
+}
+
+// A true contract whose loop has no invariant: not proved, since the loop
+// tells Rattle nothing.
+pub fn no_invariant(n: u32) -> u32
+    requires n <= 1000
+    ensures result <= n
+{
+    let mut i: u32 = 0
+    while i < n { i += 1 }
+    i
+}
