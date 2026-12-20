@@ -502,10 +502,10 @@ impl Trap {
     }
 }
 
-static mut ZN_ALLOCATIONS: u64 = 0;
+static ZN_ALLOCATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn zn_alloc(s: &[u8]) -> Vec<u8> {
-    unsafe { ZN_ALLOCATIONS += 1; }
+    ZN_ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     s.to_vec()
 }
 
@@ -570,7 +570,7 @@ fn main() {
         match zn_dispatch(&argv[1], &args) {
             Some(out) => {
                 println!("{out}");
-                if std::env::var_os("ZONI_STATS").is_some() { eprintln!("allocations: {}", unsafe { ZN_ALLOCATIONS }); }
+                if std::env::var_os("ZONI_STATS").is_some() { eprintln!("allocations: {}", ZN_ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed)); }
                 std::process::exit(if out.starts_with("trap: ") { 3 } else { 0 });
             }
             None => { eprintln!("zoni: bad function or arguments `{}`", argv[1]); std::process::exit(2); }
