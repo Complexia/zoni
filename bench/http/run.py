@@ -45,6 +45,12 @@ def build():
     sh([ZONI, "build", os.path.join(HERE, "headers.zn"), "-o", os.path.join(OUT, "zoni-zn")])
     progs["Zoni (.zn → native)"] = [os.path.join(OUT, "zoni-zn"), "bench"]
     if shutil.which("rustc"):
+        # The Rattle backend's output, compiled as Rust (no Rattle toolchain needed).
+        sh([ZONI, "build", "--backend", "rust", os.path.join(HERE, "bench.ts"), "-o", os.path.join(OUT, "zoni-ts-rt")])
+        progs["Zoni (TypeScript → Rattle dialect, via rustc)"] = [os.path.join(OUT, "zoni-ts-rt"), "bench"]
+        sh([ZONI, "build", "--backend", "rust", os.path.join(HERE, "headers.zn"), "-o", os.path.join(OUT, "zoni-zn-rt")])
+        progs["Zoni (.zn → Rattle dialect, via rustc)"] = [os.path.join(OUT, "zoni-zn-rt"), "bench"]
+    if shutil.which("rustc"):
         sh(["rustc", "-C", "opt-level=3", "-C", "panic=abort", "-o", os.path.join(OUT, "rust"), os.path.join(HERE, "reference.rs")])
         progs["Rust (rustc -O3)"] = [os.path.join(OUT, "rust")]
     for cxx in ["clang++", "g++"]:
