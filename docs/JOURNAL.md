@@ -592,7 +592,7 @@ The second attacked the check omission. It confirmed that each omitted check kin
 
 **Also found: loop widening clamped bounds to 2^53, which predates this work.** An inferred invariant `(s as i64) <= 2^53`, for a `u64` sum that can reach 255 times the length, exposed it. Past the last threshold, widening set the upper bound to 2^53 rather than dropping it. For f64 locals that is harmless, since a value past 2^53 has no integer form anyway. For integer locals it is a false bound: lowering then turned `s as f64` into `(s as i64) as f64`, which traps past 2^63 where the original returns a number. The bound is now dropped (`tests/conformance/zn_wide_sum.zn`). Inferred range invariants also leave out bounds at or past the platform's length limit, which Rattle does not assume. That limit had made Rattle reject `total`'s invariants.
 
-Fuzzing after the fixes: 400 random programs from the reviewer's two generators, through Node, Core, lowered Core and C; then the 17 that had failed, through the Rust and Rattle backends as well. No mismatches and no invalid Core.
+Fuzzing after the fixes: 400 random programs from the reviewer's two generators, through Node, Core, lowered Core and C; then the 17 that had failed, through the Rust and Rattle backends as well; then 300 new programs through all six engines (Node, Core, lowered Core, C with trap proofs, `rustc`, Rattle). No mismatches and no invalid Core.
 
 **Lesson.**
 - Facts are cheap to derive and hard to scope. Two of the three lowering bugs were facts that outlived the value they described, within a single statement.
