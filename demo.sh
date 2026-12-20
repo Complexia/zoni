@@ -91,7 +91,7 @@ if [ -n "${ZONI_RATTLE:-}" ] && [ -n "${ZONI_BAZEL:-}" ]; then
     $zoni build --backend rattle --proved examples/packet/packet.ts -o out/demo-proved
   expect "Rattle proves the ledger transfer's nine clauses" "transfer.: Rattle proved 9 ensures clause" \
     $zoni build --backend rattle --proved examples/ledger/transfer.zn -o out/demo-ledger
-  expect "the HTTP parser's loop contracts are proved" "parse_uint.: Rattle proved 1 ensures clause" \
+  expect "the HTTP parser's loop contracts are proved" "parse_uint.: Rattle proved 2 ensures clause" \
     $zoni build --backend rattle --proved bench/http/headers.zn -o out/demo-headers
   expect "the proved executable reads 4294967295" "^4294967295$" out/demo-proved readLength hex:ffffffff
   expect "the proved executable agrees with Node and the interpreter" " 0 mismatches" $zoni diff examples/packet/packet.ts --rattle-proved

@@ -19,6 +19,8 @@ function nextLine(buf: Uint8Array, from: number): number {
 /** ASCII lowercase of one byte. */
 function lower(b: number): number {
   "use native"
+  "ensures !(b >= 65 && b <= 90) || result === b + 32"
+  "ensures (b >= 65 && b <= 90) || result === b || (b !== b && result !== result)"
   "allocations 0"
   "effects {}"
   return b >= 65 && b <= 90 ? b + 32 : b
@@ -28,6 +30,7 @@ function lower(b: number): number {
  *  comparing in place. */
 function fieldMatches(buf: Uint8Array, at: number, name: Uint8Array): boolean {
   "use native"
+  "ensures !result || (at + name.length < buf.length && buf[at + name.length] === 58)"
   "allocations 0"
   "effects {}"
   if (at + name.length >= buf.length) return false
@@ -71,6 +74,7 @@ export function valueEnd(buf: Uint8Array, start: number): number {
  *  larger than 2^53 - 1. */
 export function parseUint(buf: Uint8Array, from: number, to: number): number | undefined {
   "use native"
+  "ensures !(from >= to) || result === undefined"
   "allocations 0"
   "effects {}"
   if (from >= to) return undefined

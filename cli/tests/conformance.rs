@@ -248,18 +248,24 @@ fn rattle_proves_contracts() {
         ("examples/ledger/mistakes/allocating-helper.zn", "`transfer`: 6 ensures clause(s) (1 implied by the declaration) left out"),
         // `result.unwrap() == 0` on `None` and a narrowing cast are not defined.
         ("tests/soundness/contract_well_defined.zn", "`f`: 1 ensures clause(s) left out"),
-        ("tests/rattle/contracts.zn", "`ob`: Rattle proved 1 ensures clause(s)"),
-        ("tests/rattle/contracts.zn", "`oi`: Rattle proved 1 ensures clause(s)"),
+        ("tests/rattle/contracts.zn", "`ob`: Rattle proved 2 ensures clause(s)"),
+        ("tests/rattle/contracts.zn", "`oi`: Rattle proved 2 ensures clause(s)"),
         ("tests/rattle/contracts.zn", "`wrong`: 1 ensures clause(s) and `result == body` left out"),
         // Loops, from their Core invariants (journal E17).
-        ("tests/rattle/loops.zn", "`total`: Rattle proved 1 ensures clause(s)"),
+        // Clauses on the bytes have no Rattle translation (journal E22).
+        ("tests/rattle/loops.zn", "`total`: Rattle proved 2 ensures clause(s)"),
         ("tests/rattle/loops.zn", "`total_wrong`: 1 ensures clause(s) left out"),
         ("tests/rattle/loops.zn", "`count_to`: Rattle proved 1 ensures clause(s)"),
         ("tests/rattle/loops.zn", "`bump_by`: Rattle proved 1 ensures clause(s)"),
+        ("tests/rattle/loops.zn", "`bumped`: Rattle proved 1 ensures clause(s)"),
         ("tests/rattle/loops.zn", "`grid`: Rattle proved 1 ensures clause(s)"),
         ("tests/rattle/loops.zn", "`no_invariant`: 1 ensures clause(s) left out"),
         ("tests/conformance/zn_loops.zn", "`isqrt`: Rattle proved 2 ensures clause(s)"),
-        ("bench/http/headers.zn", "`parse_uint`: Rattle proved 1 ensures clause(s)"),
+        ("tests/conformance/zn_loops.zn", "`clamp_add`: Rattle proved 4 ensures clause(s)"),
+        ("bench/http/headers.zn", "`parse_uint`: Rattle proved 2 ensures clause(s)"),
+        ("bench/http/headers.zn", "`next_line`: Rattle proved 3 ensures clause(s)"),
+        ("bench/http/headers.zn", "`value_start`: Rattle proved 2 ensures clause(s)"),
+        ("bench/http/headers.zn", "`content_length_of`: Rattle proved 2 ensures clause(s)"),
         // One function's broken invariants cost only its contract (E20).
         ("tests/rattle/recovery.zn", "`first`: Rattle proved 1 ensures clause(s)"),
         ("tests/rattle/recovery.zn", "`dead`: Rattle proved 1 ensures clause(s)"),
