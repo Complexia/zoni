@@ -29,6 +29,8 @@ zoni prove examples/packet/packet.ts         # needs z3 (or ZONI_Z3=/path/to/z3)
 zoni prove examples/ledger/transfer.zn
 ```
 
+`./demo.sh` rebuilds Zoni and checks each headline claim end to end (native output, proofs, refutations, planted mistakes, engine agreement, stale evidence). It prints PASS or FAIL per step and exits nonzero on any failure. `./demo.sh --bench` also runs the HTTP header benchmark.
+
 ## Layout
 
 | Path | Contents |
