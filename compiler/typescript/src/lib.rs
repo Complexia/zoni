@@ -543,7 +543,9 @@ impl Lowerer<'_> {
             B::StrictInequality | B::Inequality => false,
             _ => return None,
         };
-        let is_undef = |x: &Expression| matches!(x.without_parentheses(), Expression::Identifier(id) if id.name == "undefined");
+        // The global `undefined`, unless a local shadows it.
+        let shadowed = cx.scopes.iter().any(|s| s.names.contains_key("undefined") || s.pending.contains("undefined"));
+        let is_undef = |x: &Expression| !shadowed && matches!(x.without_parentheses(), Expression::Identifier(id) if id.name == "undefined");
         let other = if is_undef(&b.right) {
             &b.left
         } else if is_undef(&b.left) {

@@ -99,7 +99,10 @@ pub enum TrapKind {
     RequiresViolated,
     /// An `ensures` clause was false on return (contract checking only).
     EnsuresViolated,
-    /// A loop invariant was false at the loop head (contract checking only).
+    /// A loop invariant was false on entry to the loop (contract checking only).
+    InvariantEntryViolated,
+    /// A loop invariant was false at the loop head after an iteration
+    /// (contract checking only).
     InvariantViolated,
 }
 
@@ -116,7 +119,8 @@ impl TrapKind {
             TrapKind::FuelExhausted => "step limit exceeded",
             TrapKind::RequiresViolated => "precondition violated",
             TrapKind::EnsuresViolated => "postcondition violated",
-            TrapKind::InvariantViolated => "loop invariant violated",
+            TrapKind::InvariantEntryViolated => "loop invariant false on entry",
+            TrapKind::InvariantViolated => "loop invariant not preserved",
         }
     }
 }
@@ -270,15 +274,18 @@ impl<'m> Interpreter<'m> {
                 }
             }
             StmtKind::While { cond, body, step, inv } => {
+                let mut entry = true;
                 loop {
                     self.tick(frame, s.span)?;
                     if self.check_contracts {
                         for i in inv {
                             if !self.contract_clause(frame, i)? {
-                                return Err(Trap { kind: TrapKind::InvariantViolated, span: i.span, function: frame.f.name.clone() });
+                                let kind = if entry { TrapKind::InvariantEntryViolated } else { TrapKind::InvariantViolated };
+                                return Err(Trap { kind, span: i.span, function: frame.f.name.clone() });
                             }
                         }
                     }
+                    entry = false;
                     if !self.expr(frame, cond)?.as_bool() {
                         break;
                     }

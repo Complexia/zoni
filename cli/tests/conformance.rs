@@ -210,6 +210,8 @@ fn check_soundness_file(p: &Path) -> usize {
             "unproved" => !statuses.iter().all(|s| *s == "proved") && !statuses.contains(&"refuted"),
             // Never proved; the solver may or may not find the counterexample.
             "not-proved" => !statuses.iter().all(|s| *s == "proved"),
+            // Exactly this many refuted: the others are not blamed on the same input.
+            w if w.starts_with("refuted ") => statuses.iter().filter(|s| **s == "refuted").count().to_string() == w["refuted ".len()..],
             w => panic!("{rel}: unknown expectation {w}"),
         };
         assert!(ok, "{rel}: `{f}` should be {want}, got {statuses:?}");

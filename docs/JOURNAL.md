@@ -193,3 +193,25 @@ This design means a trap is reported by kind and a batch of calls survives one. 
 **Result.** Every conformance and example program, in TypeScript and `.zn`, has 0 mismatches across Node, the interpreter, lowered Core, the C backend and the Rust build. That covers 200 to 1,600 cases per file, including the HTTP parsers, the ledger, numbers and specialization. The one bug found was a local slice that borrowed a local vector but was annotated with the function's lifetime. It was a compile error, not a miscompilation.
 
 **Still open.** Building with Rattle itself needs the finished bootstrap and the standard library's `.rti` files, which come from Bazel.
+
+## 2026-12-20 · E11: Second adversarial review
+
+**Setup.** A fresh agent with no shared context attacked the IEEE `f64` encoding, the exact-integer shadow, solver slicing, narrowing and the TypeScript loop invariants. It found three false **proved** results and one class of misattributed **refuted** results. Each one is now a test in `tests/soundness/ts_review2.ts`.
+
+| Finding | Cause | Fix |
+| --- | --- | --- |
+| Anything after a `do … while` with no `break` in the body was proved vacuously | `do B while (c)` lowers to a loop whose *step* is `if (!c) break`, and the prover discarded breaks from the step. Every path after the loop then had a false path condition | Breaks in the step are loop exits. A `continue` in the step returns to the head, as in the interpreter. The number-lowering analysis had the same gap for `continue` |
+| A caller proved `addSix(2^53) === 2^53` | A callee's ensures is only assumed at a call, so its obligations were dropped, including "stays an exact integer". With an exact-integer argument, `x + 6` was computed with mathematical integers and clipped. The callee had proved the clause in IEEE arithmetic | While a callee's ensures is assumed, a sum that could pass 2^53 is computed in floating point, matching what the callee proved. Clipped ranges can no longer be empty |
+| `const undefined = 7; if (x === undefined) return 0; return x` was proved non-`undefined` | The narrowing test matched the name `undefined` without checking whether a local shadows it | It checks for shadowing, as identifier lowering already did |
+| A counterexample for clause 2 was reported as refuting clause 1. An input that broke an invariant on entry was reported as refuting its preservation | Replay matched any postcondition or invariant failure in the function | Replay now matches the clause's span. The interpreter tells an invariant that is false on entry from one that is not preserved |
+
+**What held up.** The review also tried and failed to break:
+- `-0` through products, remainders, `Math.abs`, `Math.min` and `Math.trunc`, and indexing with `-0`.
+- `ToInt32` and `ToUint32` at the edges, fractional and negative `subarray` arguments, and NaN through comparisons.
+- Loop havoc across `continue` and nested loops.
+- Narrowing through `&&`, `||`, `!`, `?:` and early exits.
+- Slicing and the syntactic conjunct check.
+
+It also ran every SMT dump through Z3 section by section and found no sort or declaration errors.
+
+**Lesson.** Two of the three false proofs came from parts of the pipeline the obligation logic never sees: a lowering detail (where `do … while` puts its test) and an assumption boundary (a callee's contract). Both were found by giving the attacker the semantics rather than the implementation.

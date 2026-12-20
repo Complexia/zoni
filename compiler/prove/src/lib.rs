@@ -162,7 +162,7 @@ pub fn prove_module(m: &Module, opts: &Options) -> Vec<FnProof> {
 pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
     let f = &m.functions[fid as usize];
     let mut proof = FnProof { name: f.name.clone(), span: f.span, unsupported: None, vacuous: false, obligations: vec![], assumed: vec![] };
-    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new() };
+    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new(), float_exact: false };
     // Parameters.
     let mut env: Env = vec![None; f.locals.len()];
     let mut param_vals = vec![];
@@ -627,6 +627,11 @@ struct Cx<'m> {
     stack: Vec<FnId>,
     /// Integer names defined from a bit-vector term (see `bv_of`).
     bvs: HashMap<String, String>,
+    /// Set while a callee's ensures is assumed at a call. The callee proved
+    /// the clause in IEEE arithmetic, so an exact-integer sum that could pass
+    /// 2^53 is computed in floating point there: its exactness obligation
+    /// would otherwise be dropped with the clause's other obligations.
+    float_exact: bool,
 }
 
 impl<'m> Cx<'m> {
@@ -884,10 +889,17 @@ impl<'m> Cx<'m> {
                 let mut b = self.block(fr, body, and(&head, &c));
                 let mut to_step: Vec<St> = b.normal.take().into_iter().collect();
                 to_step.append(&mut b.cont);
+                let mut step_brk = vec![];
                 if let Some(st) = self.merge(to_step) {
                     fr.env = st.env.clone();
-                    let after = self.block(fr, step, st.reach);
-                    if let Some(a) = after.normal {
+                    let mut after = self.block(fr, step, st.reach);
+                    // A `break` in the step leaves the loop (a lowered
+                    // `do … while`); a `continue` goes back to the head, as in
+                    // the interpreter.
+                    step_brk.append(&mut after.brk);
+                    let mut back: Vec<St> = after.normal.take().into_iter().collect();
+                    back.append(&mut after.cont);
+                    if let Some(a) = self.merge(back) {
                         fr.env = a.env.clone();
                         for v in &nums {
                             if let Some(x @ SVal::F64(_)) = &fr.env[*v as usize] {
@@ -910,6 +922,7 @@ impl<'m> Cx<'m> {
                 out.ret.append(&mut b.ret);
                 let mut exits = vec![St { reach: and(&head, &not(&c)), env: head_env }];
                 exits.append(&mut b.brk);
+                exits.append(&mut step_brk);
                 out.normal = self.merge(exits);
                 if let Some(n) = &out.normal {
                     fr.env = n.env.clone();
@@ -1106,7 +1119,7 @@ impl<'m> Cx<'m> {
         let xv = self.expr_m(fr, a, reach, math);
         let yv = self.expr_m(fr, b, reach, math);
         if a.ty == Ty::F64 {
-            if let Some((r, exact)) = num_binary(op, &xv, &yv) {
+            if let Some((r, exact)) = num_binary(op, &xv, &yv).filter(|(_, exact)| !(self.float_exact && exact.is_some())) {
                 let r = self.name_val(r, "n");
                 if let Some(c) = exact {
                     self.ob(fr, ObKind::Exact, sp, reach, c);
@@ -1374,10 +1387,12 @@ impl<'m> Cx<'m> {
                 }
             }
             gf.result = Some(result.clone());
+            let saved = std::mem::replace(&mut self.float_exact, true);
             for e in &g.contract.ensures {
                 let t = self.contract_expr(&mut gf, e, &pre, false).bool();
                 self.assert(&format!("(=> {pre} {t})"));
             }
+            self.float_exact = saved;
             return (result, finals);
         }
         // Inline.
@@ -1467,7 +1482,7 @@ fn num_binary(op: BinOp, a: &SVal, b: &SVal) -> Option<(SVal, Option<String>)> {
     // assumption. (A product only gets here when it cannot be -0.)
     if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
         let ok = or(&nan, &format!("(and (<= (- {EXACT}) {int}) (<= {int} {EXACT}))"));
-        return Some((SVal::Num { nan, int, lo: lo.max(-EXACT), hi: hi.min(EXACT) }, Some(ok)));
+        return Some((SVal::Num { nan, int, lo: lo.clamp(-EXACT, EXACT), hi: hi.clamp(-EXACT, EXACT) }, Some(ok)));
     }
     None
 }
@@ -1686,8 +1701,10 @@ impl Replay {
             ObKind::Unwrap => trap(T::UnwrapNone),
             ObKind::Cast => trap(T::CastOutOfRange),
             ObKind::CalleeRequires(callee, _) => *t == T::RequiresViolated && func == callee,
-            ObKind::InvariantEntry | ObKind::InvariantPreserved => *t == T::InvariantViolated,
-            ObKind::Ensures(_) | ObKind::Implied(_) => *t == T::EnsuresViolated && func == fname,
+            ObKind::InvariantEntry => trap(T::InvariantEntryViolated) && func == fname,
+            ObKind::InvariantPreserved => trap(T::InvariantViolated) && func == fname,
+            ObKind::Ensures(_) => trap(T::EnsuresViolated) && func == fname,
+            ObKind::Implied(_) => *t == T::EnsuresViolated && func == fname,
             ObKind::WellDefined(k) => self.kind_matches(k, span, fname),
             ObKind::Exact => false,
         }
@@ -1751,7 +1768,15 @@ pub fn show_result(m: &Module, f: &Function, v: &zoni_interp::Value) -> String {
         }
     }
     if f.origin == zoni_core::ir::Origin::TypeScript {
-        return zoni_interp::display_js(v);
+        // `String(-0)` is "0", but a counterexample should show the sign.
+        let inner = match v {
+            zoni_interp::Value::Opt(Some(x)) => x.as_ref(),
+            x => x,
+        };
+        return match inner {
+            zoni_interp::Value::F64(x) if *x == 0.0 && x.is_sign_negative() => "-0".into(),
+            _ => zoni_interp::display_js(v),
+        };
     }
     show_typed(m, &f.ret, v)
 }

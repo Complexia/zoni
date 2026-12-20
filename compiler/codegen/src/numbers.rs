@@ -651,9 +651,9 @@ impl Lowerer<'_> {
         let step_in = body_out.join(&cont);
         self.loop_stack.push((Env::dead(), Env::dead()));
         let (s2, step_out) = self.block(step, step_in);
-        let (brk2, _) = self.loop_stack.pop().unwrap();
+        let (brk2, cont2) = self.loop_stack.pop().unwrap();
         let exit = self.refine(head, cond, false).join(&brk).join(&brk2);
-        (step_out, exit, (c, b2, s2))
+        (step_out.join(&cont2), exit, (c, b2, s2))
     }
 
     /// Lower the value assigned to `var`, recording whether it has integer form.
