@@ -517,6 +517,11 @@ fn lower_function(
     let (body, _) = lw.block(&f.body, entry);
     let mut nf = f.clone();
     nf.body = body;
+    // Boolean contract clauses are proved and checked on the source Core.
+    // Here they would mention values whose types changed, so drop them.
+    nf.contract.requires.clear();
+    nf.contract.ensures.clear();
+    nf.contract.implied = 0;
     for &v in &lw.retyped {
         nf.locals[v as usize].ty = I64;
     }
@@ -613,7 +618,7 @@ impl Lowerer<'_> {
                 self.rewriting = was;
                 let (next, exit, (c, b2, s2)) = self.loop_once(cond, body, step, &head);
                 let _ = next;
-                (mk(StmtKind::While { cond: c, body: b2, step: s2, inv: inv.clone() }), exit)
+                (mk(StmtKind::While { cond: c, body: b2, step: s2, inv: vec![] }), exit)
             }
             StmtKind::Break => {
                 if let Some((brk, _)) = self.loop_stack.last_mut() {
