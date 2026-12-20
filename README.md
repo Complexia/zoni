@@ -27,6 +27,9 @@ zoni run   examples/packet/packet.ts readLength hex:ffffffff   # 4294967295
 zoni prove examples/packet/packet.ts         # needs z3 (or ZONI_Z3=/path/to/z3): readLength proved;
                                              # the signed variant refuted with bytes bf 43 23 e7 → -1086118937
 zoni prove examples/ledger/transfer.zn
+
+# With a bootstrapped Rattle checkout (ZONI_RATTLE) and Bazel (ZONI_BAZEL):
+zoni build --backend rattle --proved examples/packet/packet.ts -o packet   # Rattle proves it free of undefined behavior
 ```
 
 `./demo.sh` rebuilds Zoni and checks each headline claim end to end (native output, proofs, refutations, planted mistakes, engine agreement, stale evidence). It prints PASS or FAIL per step and exits nonzero on any failure. `./demo.sh --bench` also runs the HTTP header benchmark.
