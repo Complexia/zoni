@@ -518,10 +518,15 @@ fn lower_function(
     let mut nf = f.clone();
     nf.body = body;
     // Boolean contract clauses are proved and checked on the source Core.
-    // Here they would mention values whose types changed, so drop them.
-    nf.contract.requires.clear();
-    nf.contract.ensures.clear();
-    nf.contract.implied = 0;
+    // Where types change they would mention the old ones, so drop them; a
+    // function without `number`s keeps its contract (the Rattle backend
+    // states it for Rattle to prove about the compiled code).
+    let has_f64 = |t: &Ty| matches!(t, Ty::F64) || matches!(t, Ty::Option(i) if **i == Ty::F64);
+    if has_f64(&f.ret) || f.locals.iter().any(|l| has_f64(&l.ty)) {
+        nf.contract.requires.clear();
+        nf.contract.ensures.clear();
+        nf.contract.implied = 0;
+    }
     for &v in &lw.retyped {
         nf.locals[v as usize].ty = I64;
     }

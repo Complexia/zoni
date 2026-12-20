@@ -273,3 +273,33 @@ None of these could panic in practice: each was guarded by an invariant that the
 **Cost.** The unproved Rattle build is unchanged at 0.74× Rust. The proved `.zn` HTTP parser moved from 0.81× to 0.94×. A proved binary is compiled whole by its verdict, so its code differs from the `-O3` build; the slowdown is not yet explained.
 
 **What a proved build now says.** For every input, the executable has no undefined behavior, and every compiled Core function returns a value or a trap as an `Err`, never a panic. Rattle checks this against its x86-64 model with its usual trusted base. What remains tested rather than proved is that the value is the one Core computes.
+
+## 2026-12-20 · E15: Contracts proved twice, on Core by Z3 and on the machine code by Rattle
+
+**Question.** Z3 proves a contract about Core, but the shipped executable comes from generated code through Rattle. Can the same contract be proved about that code?
+
+**Design.** `backends/rattle/src/contracts.rs` translates a Core contract into Rattle `ensures` clauses in AnTT:
+- Every integer becomes an `ℤ` (`pos n` for an unsigned one), so `old(from.balance) - amount` stays exact.
+- A clause holds in the `Ok` branch of the generated `Result<T, Trap>`, assuming the translated `requires`.
+- In-out parameters become `p.old` and `p.new`, and slices become `length s.now`.
+- `is_some` and `unwrap` split on the option.
+- Definedness follows Core's evaluation order. `unwrap` of `None` and a conversion that does not fit make a clause false, unless `and`, `or` or a conditional skips them.
+- Rattle proves functions one at a time, so a helper whose body is `return e` also gets `result == e`. Z3 inlines such helpers instead.
+- A clause with a call, division, a float or a slice's contents is not translated, and neither is the contract of a function with a loop, since its invariants would have to be AnTT proofs.
+
+`--proved` writes the clauses, turns on Rattle's default tactic and builds. If Rattle cannot prove a function's contract, those clauses are dropped and the build is retried, so the binary is always proved free of undefined behavior and panics. The report says which contracts carried over.
+
+**Result.**
+
+| Program | Rattle, about the compiled code |
+| --- | --- |
+| `examples/ledger/transfer.zn` | all 6 ensures clauses proved: conservation of credits, success iff funds and room and a short memo, the debit, `unchanged` on failure, and the ids |
+| `omitted-credit.zn`, `rejects-all.zn` | not proved (Z3 refutes both) |
+| `allocating-helper.zn` | not proved: the helper is no longer a one-line body and has no contract, so Rattle, which proves each function on its own, knows nothing about it. Z3 inlines the helper and finds the hidden allocation instead |
+| `contract_well_defined.zn` | `result.unwrap() == 0` on `None` and `(x as u8) as u64 == x` are not proved |
+
+Across the soundness tests, no clause that Z3 refutes is proved by Rattle.
+
+**A bug the cross-check caught.** The first translation treated `unwrap` of `None` and narrowing casts as total. Rattle then "proved" `result.unwrap() == 0` for a function that returns `None`. Comparing Rattle's verdicts with Z3's on the soundness suite exposed this before it shipped. Definedness is now translated explicitly.
+
+**Trust.** A clause Rattle proves is a theorem about the machine code, against Rattle's model, with Rattle's trusted base. Its meaning as the Core clause rests on the translator in `contracts.rs`, which is about 300 lines, tested but not verified. Two independent checkers that agree, Z3 on Core and AnTT on the compiled code, make a translation or encoding bug in either less likely to go unnoticed.

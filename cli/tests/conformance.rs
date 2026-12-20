@@ -227,3 +227,32 @@ fn check_soundness_file(p: &Path) -> usize {
     }
     checked
 }
+
+/// With Rattle and Bazel: the ledger's contract is proved about the compiled
+/// code, and no planted mistake's is.
+#[test]
+fn rattle_proves_contracts() {
+    if std::env::var_os("ZONI_RATTLE").is_none() || std::env::var_os("ZONI_BAZEL").is_none() {
+        return;
+    }
+    let out_dir = std::env::temp_dir().join(format!("zoni-rattle-contracts-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&out_dir);
+    let cases = [
+        ("examples/ledger/transfer.zn", "`transfer`: Rattle proved 6 ensures clause(s)"),
+        ("examples/ledger/mistakes/omitted-credit.zn", "`transfer`: Rattle did not prove"),
+        ("examples/ledger/mistakes/rejects-all.zn", "`transfer`: Rattle did not prove"),
+        ("examples/ledger/mistakes/allocating-helper.zn", "`transfer`: Rattle did not prove"),
+        // `result.unwrap() == 0` on `None` and a narrowing cast are not defined.
+        ("tests/soundness/contract_well_defined.zn", "`f`: Rattle did not prove"),
+    ];
+    for (file, want) in cases {
+        let out = Command::new(env!("CARGO_BIN_EXE_zoni"))
+            .current_dir(root())
+            .args(["build", "--backend", "rattle", "--proved", file, "-o"])
+            .arg(out_dir.join("prog"))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.contains(want), "{file}: want `{want}` in\n{text}");
+    }
+}
