@@ -247,7 +247,7 @@ fn real_main() -> ExitCode {
             let built = match backend.as_str() {
                 "c" => build_native(&src, !no_lower, &output, emit_c, &cc, &opt),
                 "rust" => build_rust(&src, !no_lower, &output, emit_c),
-                "rattle" => emit_rattle(&src, !no_lower, &output.with_extension("rt")),
+                "rattle" => emit_rattle(&src, !no_lower, &output.with_extension("rt"), &output),
                 other => Err(format!("error: unknown backend `{other}` (c, rust, rattle)")),
             };
             match built {
@@ -513,11 +513,29 @@ fn build_rust(src: &SourceFile, lower: bool, output: &std::path::Path, keep: boo
     Ok(())
 }
 
-fn emit_rattle(src: &SourceFile, lower: bool, path: &std::path::Path) -> Result<(), String> {
+fn emit_rattle(src: &SourceFile, lower: bool, path: &std::path::Path, output: &std::path::Path) -> Result<(), String> {
     let module = lowered_module(src, lower)?;
     let rt = zoni_backend_rattle::emit(&module, zoni_backend_rattle::Flavor::Rattle).map_err(|e| format!("error: {}", e.0))?;
     std::fs::write(path, &rt).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    eprintln!("wrote {}; build it with `rattle build --unproved`", path.display());
+    eprintln!("wrote {}", path.display());
+    // ZONI_RATTLE names a Rattle checkout whose compiler is bootstrapped
+    // (`build/rattle`) and whose library is built
+    // (`bazel build --output_groups=code //library/...`).
+    let Some(root) = std::env::var_os("ZONI_RATTLE").map(std::path::PathBuf::from) else {
+        return Err(format!("set ZONI_RATTLE to a Rattle checkout to compile it, or run `rattle build --unproved` on {}", path.display()));
+    };
+    const LIBS: [&str; 7] = ["core", "os", "access", "heap", "global", "alloc", "std"];
+    let mut cmd = std::process::Command::new(root.join("build/rattle"));
+    cmd.args(["build", "--unproved", "--crate-name", "prog", "--output"]).arg(output)
+        .args(["--library-crates", &LIBS.join(",")]);
+    for lib in LIBS {
+        cmd.arg(format!("{lib}={}", root.join(format!("bazel-bin/library/{lib}/{lib}.rti")).display()));
+    }
+    cmd.arg(format!("prog={},core,std", path.display()));
+    let status = cmd.status().map_err(|e| format!("cannot run {}: {e}", root.join("build/rattle").display()))?;
+    if !status.success() {
+        return Err(format!("rattle build failed ({status})"));
+    }
     Ok(())
 }
 
