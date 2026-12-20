@@ -451,3 +451,62 @@ Regression tests: `clampTo` and `scaled` in `tests/rattle/ts_contracts.ts` (in `
 **Also fixed.** `zoni prove` listed "proved: ensures clause 1" beside an UNPROVED well-definedness obligation for the same clause, as in `result - 1 + 2 > result` at 2^53. "Proved" there meant "true wherever defined". The line now says so: "only where the clause is defined: a well-definedness obligation for it is not proved".
 
 **Lesson.** The restatement's reasoning was sound, but it trusted that a retyped value is an exact integer, and lowering had a hole for parameters. A translation inherits every assumption of the passes before it. Here the cross-check with Z3 on the same clauses found the hole before any user did.
+
+## 2026-12-21 · E22: Compatibility scoreboard
+
+**Problem.** Every subset extension so far was chosen by what the demos needed. Before widening the TypeScript subset, we wanted evidence about which constructs keep real functions out.
+
+**Setup.** `zoni analyze` checks every function-like declaration as if it began with `"use native"`, without changing the file.
+- Candidates are top-level functions, `const`-bound arrows and function expressions, and class methods.
+- Each candidate goes as far through the pipeline as it can: eligible, lowered, compiled (the Core checker and number lowering), built (`--build`) and verified (`--prove`).
+- The checker gained an analysis mode that keeps going after an error. It collects every blocker it can see, and only failure paths behave differently, so accept/reject is unchanged. `check`, `core` and `verify` print byte-identical output on every test and example.
+- Each rejection is classified into one of 130 reasons, finer than the diagnostic codes.
+
+The corpus is nine pinned projects (`corpus/corpus.toml`): date-fns, zod, hono, @msgpack/msgpack, the protobuf-ts runtime, fflate, uuid, jsonc-parser and noble-hashes. The numbers are in [COMPATIBILITY.md](COMPATIBILITY.md).
+
+**Results.**
+- **36 of 3138 functions (1.1%) are eligible.** All 36 lower, compile and build with clang.
+  - 28 are noble-hashes bit helpers: rotates, shifts, 64-bit adds, `Chi`/`Maj` and the MD5 rounds.
+  - 7 are date-fns predicates, and 1 is hono's `isWhitespace`.
+- `--prove` proves all 36, but none of them has a single obligation, so the analysis records obligation counts and does not report vacuous proofs as evidence. No corpus function has a contract.
+- **Blockers are mostly in signatures, not bodies.**
+
+  | Reason | Functions blocked |
+  | --- | ---: |
+  | optional parameter | 775 |
+  | union type other than `number \| undefined` | 673 |
+  | `new` | 636 |
+  | imported type | 627 |
+  | generic function | 557 |
+  | `string` | 512 |
+  | missing return type | 498 |
+  | type parameter | 468 |
+  | interface type | 431 |
+  | function typed by its variable (`const f: T = (x) => …`) | 426 |
+
+  - Body constructs come next: string literals (408), closures (399), object literals (399), `this` (358), property writes (313), `throw` (267) and `?.` (258).
+- **Few functions have a single blocker.** Only 272 of the 3102 blocked functions have exactly one reason, and 1033 have five or more.
+- **Hidden blockers.** When a parameter's type is rejected, its uses are not checked, so whatever blocks them is never seen. A `clean` count excludes functions with such skipped uses, and it is far smaller than the optimistic count. Typing arrows by their variable alone unlocks 85 functions, but only 2 are clean.
+
+| Clean single-blocker reason | Functions (clean, all) |
+| --- | --- |
+| A missing return type | 20, 20 |
+| An imported name | 12, 22. date-fns unit conversions each use one imported numeric constant |
+| `this` | 11, 13 |
+| Element assignment `a[i] = …` | 5, 5 |
+| `**` | 4, 4. Constant `2 ** 32` in noble-hashes |
+| A module-level enum | 3, 3 |
+
+**What this suggests building next**, cheapest evidence first:
+1. **Return-type inference for `number`, `boolean` and `void` bodies, and `Uint8Array<ArrayBuffer>`-style type arguments.**
+   - Return-type inference: 20 clean unlocks, mainly the fflate and uuid bit helpers.
+   - Type arguments: 67 blocked, and they change nothing at run time.
+   - Both are small changes to the frontend.
+2. **Module-level and imported `const` numbers and enums, inlined.** The greedy roadmap puts module-level constants second (89 unlocked, 61 clean). Imported constants and calls are what keep the date-fns conversions out. This also needs cross-file resolution of `const` and `function` declarations.
+3. **For the byte-oriented projects** (noble-hashes, fflate, uuid, msgpack, protobuf-ts): element writes (`a[i] = …`, 200 functions), `new Uint8Array(…)` (in 54 functions), the other typed arrays (`Int32Array`, `Uint32Array`: 39), and then classes with fields, since `this` is the top blocker in noble-hashes (95), msgpack (71) and protobuf-ts (43).
+4. **Type resolution, strategically.** Imported types, type aliases, namespaced types and contextual typing appear in the own code of 1,484 functions, or 1,892 with interface, class, enum and global types. Many of those types may be plain `number` or `Uint8Array`, but only a type checker can say. Reading types from `tsc` (or a resolver of our own) would turn signature blockers into real answers, and would show which body constructs actually matter.
+5. **Strings** (`string` 512, literals 408, templates 101) are the biggest semantic gap for hono and jsonc-parser. They are also the most expensive.
+
+Optional parameters and object literals block many functions but unlock none on their own. They come bundled with option objects (`options?: FooOptions`), so they matter only once object types do.
+
+**Lesson.** A ranking by "functions blocked" mostly measures how common a construct is. Fixing a common construct does not by itself make functions eligible. The useful columns are "only" (what a single feature would unlock) and "clean" (whether that is believable). The first question to ask the scoreboard was how much it could not see, and the answer was a lot.
