@@ -2,6 +2,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+
+mod diff;
 use zoni_core::{SourceFile, Ty};
 use zoni_interp::{Interpreter, Value};
 
@@ -22,7 +24,25 @@ enum Cmd {
         json: bool,
     },
     /// Print the Zoni Core translation of the native functions.
-    Core { file: PathBuf },
+    Core {
+        file: PathBuf,
+        /// Apply proof-justified number lowering first.
+        #[arg(long)]
+        lower: bool,
+    },
+    /// Differential test: run generated cases through Node, the Core
+    /// interpreter, lowered Core and native builds, and report disagreements.
+    Diff {
+        file: PathBuf,
+        /// Cases per exported function.
+        #[arg(long, default_value_t = 200)]
+        cases: usize,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Skip Node (for machines without it).
+        #[arg(long)]
+        no_node: bool,
+    },
     /// Run a native function in the reference interpreter.
     ///
     /// Arguments: a number (`42`, `-1.5`, `NaN`), a boolean, or bytes as
@@ -35,6 +55,12 @@ enum Cmd {
 }
 
 fn main() -> ExitCode {
+    // The reference interpreter recurses on the host stack.
+    let child = std::thread::Builder::new().stack_size(1 << 30).spawn(real_main).unwrap();
+    child.join().unwrap_or(ExitCode::FAILURE)
+}
+
+fn real_main() -> ExitCode {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Check { file, json } => {
@@ -54,15 +80,71 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Cmd::Core { file } => {
+        Cmd::Core { file, lower } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
             let out = zoni_ts::lower(&src);
             report(&src, &out.diagnostics, false);
             if out.has_errors() {
                 return ExitCode::FAILURE;
             }
-            print!("{}", zoni_core::print::module_to_string(&out.module));
+            let module = if lower {
+                let (m, rep) = zoni_codegen::numbers::lower_numbers(&out.module);
+                let diags = zoni_core::check::check_module(&m);
+                report(&src, &diags, false);
+                for f in &rep.functions {
+                    println!(
+                        "// {}: {} bounds proved, {} checked at run time, return range {:?}, retyped {:?}",
+                        f.name,
+                        f.bounds_proved,
+                        f.bounds_checked,
+                        f.return_range.map(|r| (r.lo, r.hi)),
+                        f.retyped_locals.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
+                    );
+                }
+                m
+            } else {
+                out.module
+            };
+            print!("{}", zoni_core::print::module_to_string(&module));
             ExitCode::SUCCESS
+        }
+        Cmd::Diff { file, cases, seed, no_node } => {
+            let Some(src) = load(&file) else { return ExitCode::from(2) };
+            let out = zoni_ts::lower(&src);
+            report(&src, &out.diagnostics, false);
+            if out.has_errors() {
+                return ExitCode::FAILURE;
+            }
+            let (lowered, _) = zoni_codegen::numbers::lower_numbers(&out.module);
+            let ld = zoni_core::check::check_module(&lowered);
+            if !ld.is_empty() {
+                report(&src, &ld, false);
+                return ExitCode::FAILURE;
+            }
+            let cs = diff::generate_cases(&out.module, &src, cases, seed);
+            let mut engines: Vec<Box<dyn diff::Engine>> = vec![];
+            if !no_node {
+                engines.push(Box::new(diff::node_engine(&file)));
+            }
+            engines.push(Box::new(diff::Interp { label: "core", module: &out.module }));
+            engines.push(Box::new(diff::Interp { label: "lowered", module: &lowered }));
+            match diff::compare(&mut engines, &cs) {
+                Ok(ms) => {
+                    for m in &ms {
+                        println!("MISMATCH {}", m.case.line().replace('\t', " "));
+                        for (n, o) in &m.outputs {
+                            println!("    {n:>8}: {o}");
+                        }
+                    }
+                    let names: Vec<String> = engines.iter().map(|e| e.name()).collect();
+                    println!("{} cases, {} mismatches across {}", cs.len(), ms.len(), names.join(", "));
+                    if ms.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Cmd::Run { file, function, args } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };

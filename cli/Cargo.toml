@@ -13,4 +13,5 @@ path = "src/main.rs"
 zoni-core.workspace = true
 zoni-interp.workspace = true
 zoni-ts.workspace = true
+zoni-codegen.workspace = true
 clap.workspace = true

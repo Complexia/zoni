@@ -1,0 +1,13 @@
+[package]
+name = "zoni-codegen"
+description = "Shared lowering and proof-justified optimizations for Zoni Core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zoni-core.workspace = true
+
+[dev-dependencies]
+zoni-interp.workspace = true
+zoni-ts.workspace = true

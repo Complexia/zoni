@@ -4,6 +4,7 @@ members = [
   "compiler/core",
   "compiler/interpreter",
   "compiler/typescript",
+  "compiler/codegen",
   "cli",
 ]
 

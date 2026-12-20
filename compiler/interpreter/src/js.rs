@@ -101,9 +101,10 @@ pub fn number_to_string(x: f64) -> String {
     // Rust's `{:e}` prints the shortest digit string that round-trips.
     let sci = format!("{x:e}");
     let (mant, exp) = sci.split_once('e').unwrap();
-    let digits: String = mant.chars().filter(|c| *c != '.').collect();
+    let mut digits: String = mant.chars().filter(|c| *c != '.').collect();
     let k = digits.len() as i32;
     let n = exp.parse::<i32>().unwrap() + 1;
+    digits = break_tie_to_even(x, digits, n);
     if k <= n && n <= 21 {
         format!("{digits}{}", "0".repeat((n - k) as usize))
     } else if 0 < n && n <= 21 {
@@ -119,6 +120,50 @@ pub fn number_to_string(x: f64) -> String {
             format!("{}.{}e{sign}{}", &digits[..1], &digits[1..], e.abs())
         }
     }
+}
+
+/// ECMA-262 picks the closest shortest digit string `s`, and the even one
+/// when two are equally close. Rust's shortest formatting does not promise
+/// the even choice, so check the neighbors of the last digit.
+fn break_tie_to_even(x: f64, digits: String, n: i32) -> String {
+    let k = digits.len();
+    let Ok(s) = digits.parse::<u64>() else { return digits };
+    if s % 2 == 0 {
+        return digits;
+    }
+    let exact = exact_decimal(x);
+    for t in [s.wrapping_sub(1), s + 1] {
+        let ts = t.to_string();
+        if ts.len() != k {
+            continue;
+        }
+        // Does `t` also round-trip to x?
+        let text = format!("{}.{}e{}", &ts[..1], &ts[1..], n - 1);
+        if text.parse::<f64>().ok() != Some(x) {
+            continue;
+        }
+        // Is x exactly halfway between s and t?
+        let mid = (s.min(t) as u128) * 10 + 5;
+        let mid = trim_zeros(mid.to_string());
+        if exact == (mid, n - 1) {
+            return ts;
+        }
+    }
+    digits
+}
+
+/// The exact decimal value of `x > 0` as (significant digits, exponent of
+/// the first digit).
+fn exact_decimal(x: f64) -> (String, i32) {
+    let s = format!("{x:.1100e}");
+    let (m, e) = s.split_once('e').unwrap();
+    let d: String = m.chars().filter(|c| *c != '.').collect();
+    (trim_zeros(d), e.parse().unwrap())
+}
+
+fn trim_zeros(s: String) -> String {
+    let t = s.trim_end_matches('0');
+    if t.is_empty() { "0".into() } else { t.to_string() }
 }
 
 #[cfg(test)]
@@ -145,6 +190,7 @@ mod tests {
             (f64::NEG_INFINITY, "-Infinity"),
             (5e-324, "5e-324"),
             (1.7976931348623157e308, "1.7976931348623157e+308"),
+            (9007199254740991.0 / 6.0, "1501199875790165.2"),
         ];
         for (x, s) in cases {
             assert_eq!(number_to_string(*x), *s, "{x:?}");
