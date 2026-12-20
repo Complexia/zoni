@@ -947,6 +947,9 @@ fn prove_text(src: &SourceFile, p: &zoni_prove::FnProof) -> String {
     for o in &p.obligations {
         let via = o.via.as_ref().map(|v| format!(" (inlined from `{v}`)")).unwrap_or_default();
         let (tag, extra) = match &o.status {
+            // A clause proved only where it is defined: one of its
+            // well-definedness obligations is not proved.
+            Status::Proved if undefined_somewhere(p, o) => ("proved ", "\n           only where the clause is defined: a well-definedness obligation for it is not proved".to_string()),
             Status::Proved => ("proved ", String::new()),
             Status::Unknown => ("UNKNOWN", " solver gave up".to_string()),
             Status::Refuted { args, replay } => {
@@ -971,6 +974,16 @@ fn prove_text(src: &SourceFile, p: &zoni_prove::FnProof) -> String {
     }
     s.push_str("\n\n");
     s
+}
+
+/// Whether `o` (a clause) has a well-definedness obligation inside its
+/// span that is not proved.
+fn undefined_somewhere(p: &zoni_prove::FnProof, o: &zoni_prove::Obligation) -> bool {
+    use zoni_prove::ObKind;
+    matches!(o.kind, ObKind::Ensures(_) | ObKind::InvariantEntry | ObKind::InvariantPreserved)
+        && p.obligations.iter().any(|w| {
+            matches!(w.kind, ObKind::WellDefined(_)) && w.status != zoni_prove::Status::Proved && o.span.lo <= w.span.lo && w.span.hi <= o.span.hi
+        })
 }
 
 fn prove_json(src: &SourceFile, p: &zoni_prove::FnProof) -> String {

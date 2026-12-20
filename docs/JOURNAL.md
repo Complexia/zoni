@@ -448,6 +448,6 @@ Regression tests: `tests/rattle/recovery.zn` in `rattle_proves_contracts`, and `
 
 Regression tests: `clampTo` and `scaled` in `tests/rattle/ts_contracts.ts` (in `rattle_proves_contracts`), and `ts_param_reassign.ts` in the conformance set.
 
-**Noted, not changed.** `zoni prove` lists "proved: ensures clause 1" beside an UNPROVED well-definedness obligation for that clause, as in `result - 1 + 2 > result` at 2^53. The function's summary (`k/n obligations proved`) is correct, and "proved" there means "true wherever defined". It could read better.
+**Also fixed.** `zoni prove` listed "proved: ensures clause 1" beside an UNPROVED well-definedness obligation for the same clause, as in `result - 1 + 2 > result` at 2^53. "Proved" there meant "true wherever defined". The line now says so: "only where the clause is defined: a well-definedness obligation for it is not proved".
 
 **Lesson.** The restatement's reasoning was sound, but it trusted that a retyped value is an exact integer, and lowering had a hole for parameters. A translation inherits every assumption of the passes before it. Here the cross-check with Z3 on the same clauses found the hole before any user did.
