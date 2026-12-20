@@ -1,0 +1,27 @@
+// `&mut` writes inside `and`/`if` happen only on the path that runs.
+// expect sc: refuted
+// expect ifx: refuted
+fn bump(x: &mut u8) -> bool
+    effects { mutate(x) }
+{
+    if x < 200 {
+        x += 1
+    }
+    true
+}
+
+pub fn sc(c: bool) -> u8
+    panics never
+{
+    let mut x: u8 = 5
+    let b = c and bump(&mut x)
+    10 / (x - 5)
+}
+
+pub fn ifx(c: bool) -> u8
+    panics never
+{
+    let mut x: u8 = 5
+    let b = if c { bump(&mut x) } else { false }
+    10 / (x - 5)
+}

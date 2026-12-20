@@ -1,0 +1,21 @@
+// Contract clauses must be well-defined.
+// expect f: refuted
+// expect h: refuted
+// expect k: refuted
+pub fn f(x: u64) -> Option<u64>
+    ensures result.unwrap() == 0
+{
+    None
+}
+
+pub fn h(d: &[u8]) -> u8
+    ensures d[3] == d[3]
+{
+    0
+}
+
+pub fn k(x: u64) -> u64
+    ensures ((x as u8) as u64) == x
+{
+    x
+}

@@ -1,0 +1,22 @@
+// A loop condition that mutates must be havocked with the body's writes.
+// expect loopc: refuted
+fn next(x: &mut u8) -> bool
+    effects { mutate(x) }
+{
+    if x < 3 {
+        x += 1
+        return true
+    }
+    false
+}
+
+pub fn loopc() -> u8
+    panics never
+{
+    let mut x: u8 = 0
+    let mut n: u8 = 0
+    while next(&mut x) {
+        n = 10 / (2 - x)
+    }
+    n
+}

@@ -783,6 +783,15 @@ impl Lowerer {
             Some(op) => {
                 let x = self.expr(cx, value, Some(&t), Mode::Body)?;
                 self.note_flex(cx, &x, &t);
+                let mut w = vec![];
+                nested_writes(self.g.fns.values().map(|s| (s.id, s.params.iter().map(|p| p.1).collect::<Vec<_>>())).collect(), &x, &mut w);
+                if w.iter().any(|(u, _)| *u == v) {
+                    self.push(
+                        Diagnostic::error("ZN0205", value.span, format!("the right-hand side modifies `{root}`, which this compound assignment also updates"))
+                            .with_help(format!("compute the right-hand side into a local first: `let d = ...; {root} ... d`")),
+                    );
+                    return Err(());
+                }
                 self.arith(op, read, x, sp)?
             }
         };
@@ -1033,6 +1042,18 @@ impl Lowerer {
                 let Ty::Slice(t) = a.ty.clone() else { unreachable!() };
                 Ok(mk(K::Index(Box::new(a), Box::new(i)), *t, sp))
             }
+            ExprKind::Unary(UnOp::Neg, a) if matches!(a.kind, ExprKind::Int(_)) => {
+                // A negative literal: `-128` fits in i8 although 128 does not.
+                let ExprKind::Int(v) = a.kind else { unreachable!() };
+                let lit = ast::Expr { kind: ExprKind::Int(-v), span: sp };
+                match want {
+                    Some(Ty::Int(t)) if !t.signed() => {
+                        self.err("ZN0103", sp, format!("cannot negate an unsigned `{}`", t.name()));
+                        Err(())
+                    }
+                    _ => self.expr_in(cx, &lit, want, mode, old),
+                }
+            }
             ExprKind::Unary(op, a) => {
                 let x = self.expr_in(cx, a, want, mode, old)?;
                 match op {
@@ -1247,6 +1268,17 @@ impl Lowerer {
     }
 
     /// Field-wise equality between two values of the same type.
+    /// The first part of `t` that `unchanged(..)` cannot compare.
+    fn incomparable(&self, t: &Ty) -> Option<Ty> {
+        match t {
+            Ty::Struct(id) => self.g.structs[*id as usize].fields.iter().find_map(|(_, ft)| self.incomparable(ft)),
+            Ty::Option(inner) => self.incomparable(inner),
+            Ty::Bool => None,
+            t if t.is_numeric() => None,
+            t => Some(t.clone()),
+        }
+    }
+
     fn deep_eq(&self, a: ir::Expr, b: ir::Expr, sp: Span) -> ir::Expr {
         match a.ty.clone() {
             Ty::Struct(id) => {
@@ -1259,6 +1291,16 @@ impl Lowerer {
                     acc = if i == 0 { eq } else { ir::Expr::binary(CB::And, acc, eq, Ty::Bool, sp) };
                 }
                 acc
+            }
+            Ty::Option(t) => {
+                // Both `None`, or both `Some` with equal payloads.
+                let sa = ir::Expr::intrinsic(Intrinsic::IsSome, vec![a.clone()], Ty::Bool, sp);
+                let sb = ir::Expr::intrinsic(Intrinsic::IsSome, vec![b.clone()], Ty::Bool, sp);
+                let ua = ir::Expr::intrinsic(Intrinsic::Unwrap, vec![a], (*t).clone(), sp);
+                let ub = ir::Expr::intrinsic(Intrinsic::Unwrap, vec![b], (*t).clone(), sp);
+                let inner = self.deep_eq(ua, ub, sp);
+                let both = ir::Expr::binary(CB::And, sb.clone(), inner, Ty::Bool, sp);
+                mk(K::Cond(Box::new(sa), Box::new(both), Box::new(not(sb))), Ty::Bool, sp)
             }
             _ => ir::Expr::binary(CB::Eq, a, b, Ty::Bool, sp),
         }
@@ -1320,6 +1362,10 @@ impl Lowerer {
                 for a in args {
                     let now = self.expr_in(cx, a, None, mode, false)?;
                     let then = self.expr_in(cx, a, None, mode, true)?;
+                    if let Some(bad) = self.incomparable(&now.ty) {
+                        self.err("ZN0102", a.span, format!("`unchanged(..)` cannot compare values of type `{}`", self.show(&bad)));
+                        return Err(());
+                    }
                     let eq = self.deep_eq(now, then, a.span);
                     acc = Some(match acc {
                         None => eq,
@@ -1335,6 +1381,13 @@ impl Lowerer {
             return Err(());
         };
         let (id, params, ret, fspan) = (sig.id, sig.params.clone(), sig.ret.clone(), sig.span);
+        if mode != Mode::Body && params.iter().any(|(_, k, _)| *k == PKind::MutRef) {
+            self.push(
+                Diagnostic::error("ZN0301", sp, format!("contracts cannot call `{name}`, which takes `&mut` parameters"))
+                    .with_help("contract clauses must not change anything; call a read-only helper instead"),
+            );
+            return Err(());
+        }
         if args.len() != params.len() {
             let d = Diagnostic::error("ZN0105", sp, format!("`{name}` takes {} arguments, found {}", params.len(), args.len())).with_label(fspan, "defined here");
             self.push(d);
@@ -1407,6 +1460,33 @@ impl Lowerer {
                     }
                     collect_vars(&x, &mut reads);
                     out.push(x);
+                }
+            }
+        }
+        // An argument that mutates a place through a nested call must not
+        // race with another argument that reads or writes that place: the
+        // copy-in/copy-out model would disagree with pointer semantics.
+        let per_arg: Vec<(Vec<(VarId, Span)>, Vec<(VarId, Span)>)> = out
+            .iter()
+            .map(|x| {
+                let mut w = vec![];
+                nested_writes(self.g.fns.values().map(|s| (s.id, s.params.iter().map(|p| p.1).collect::<Vec<_>>())).collect(), x, &mut w);
+                let mut r = vec![];
+                collect_vars(x, &mut r);
+                (w, r)
+            })
+            .collect();
+        for (i, (wi, _)) in per_arg.iter().enumerate() {
+            for (j, (wj, rj)) in per_arg.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                if let Some((v, s)) = wi.iter().find(|(v, _)| rj.iter().any(|(u, _)| u == v) || wj.iter().any(|(u, _)| u == v)) {
+                    let n = cx.locals[*v as usize].name.clone();
+                    let d = Diagnostic::error("ZN0205", *s, format!("`{n}` is modified by one argument of `{name}` and used by another"))
+                        .with_help(format!("compute that argument into a local before the call, so the order of effects on `{n}` is explicit"));
+                    self.push(d);
+                    return Err(());
                 }
             }
         }
@@ -1545,6 +1625,23 @@ fn snippet_name(e: &ast::Expr) -> String {
         ExprKind::Ref(_, b) => snippet_name(b),
         _ => "..".into(),
     }
+}
+
+/// Roots of places written through `&mut` arguments of calls inside `e`.
+fn nested_writes(sigs: Vec<(u32, Vec<PKind>)>, e: &ir::Expr, out: &mut Vec<(VarId, Span)>) {
+    ir::walk_expr(e, &mut |x| {
+        if let K::Call(f, args) = &x.kind {
+            if let Some((_, kinds)) = sigs.iter().find(|(id, _)| id == f) {
+                for (a, k) in args.iter().zip(kinds) {
+                    if *k == PKind::MutRef {
+                        if let Some((v, _)) = zoni_core::check::place_of(a) {
+                            out.push((v, a.span));
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn collect_vars(e: &ir::Expr, out: &mut Vec<(VarId, Span)>) {

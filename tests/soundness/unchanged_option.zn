@@ -1,0 +1,14 @@
+// unchanged(..) compares Option fields too.
+// expect f: refuted
+struct S {
+    a: Option<u64>,
+    n: u64,
+}
+
+pub fn f(s: &mut S) -> u64
+    ensures unchanged(s)
+    effects { mutate(s) }
+{
+    s.a = Some(5)
+    0
+}

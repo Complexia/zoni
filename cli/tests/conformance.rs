@@ -170,3 +170,36 @@ fn evidence_goes_stale() {
     assert!(out.contains("memo_ok") && out.contains("callee `memo_ok` changed"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Regressions from the independent review of the prover: each file states,
+/// per function, whether it must be proved, refuted (a counterexample that
+/// reproduces) or left unproved. A wrong "proved" here is a soundness bug.
+#[test]
+fn soundness_regressions() {
+    if z3().is_none() {
+        eprintln!("skipping: z3 not available (set ZONI_Z3)");
+        return;
+    }
+    let mut checked = 0;
+    for e in std::fs::read_dir(root().join("tests/soundness")).unwrap() {
+        let p = e.unwrap().path();
+        let src = std::fs::read_to_string(&p).unwrap();
+        let rel = p.strip_prefix(root()).unwrap().to_str().unwrap().to_string();
+        let (_, out) = zoni(&["prove", "--json", &rel]);
+        let rows: Vec<serde_json::Value> = out.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        for line in src.lines().filter_map(|l| l.strip_prefix("// expect ")) {
+            let (f, want) = line.split_once(": ").unwrap();
+            let row = rows.iter().find(|r| r["function"] == f).unwrap_or_else(|| panic!("{rel}: no `{f}` in {out}"));
+            let statuses: Vec<&str> = row["obligations"].as_array().unwrap().iter().map(|o| o["status"].as_str().unwrap()).collect();
+            let ok = match want {
+                "proved" => statuses.iter().all(|s| *s == "proved"),
+                "refuted" => statuses.contains(&"refuted"),
+                "unproved" => !statuses.iter().all(|s| *s == "proved") && !statuses.contains(&"refuted"),
+                w => panic!("{rel}: unknown expectation {w}"),
+            };
+            assert!(ok, "{rel}: `{f}` should be {want}, got {statuses:?}");
+            checked += 1;
+        }
+    }
+    assert!(checked >= 15, "only {checked} expectations");
+}

@@ -1,0 +1,16 @@
+// Failing callee preconditions make a function unsafe.
+// expect caller: refuted
+fn g(x: u8) -> u8
+    requires x < 5
+    ensures result == x + 250
+{
+    x + 250
+}
+
+pub fn caller(x: u8) -> u8
+    ensures result == 7
+    panics never
+{
+    let y = g(200)
+    y / 0
+}

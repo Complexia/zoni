@@ -494,7 +494,7 @@ impl<'m> Interpreter<'m> {
                         }
                         let v = if op == BinOp::Div { a / b } else { a % b };
                         // MIN / -1 overflows; MIN % -1 is also rejected, as in Rust.
-                        if t.signed() && a == t.min_value() && b == -1 {
+                        if t.signed() && a == t.min_value() && b == -1 && !self.math {
                             return self.trap(frame, TrapKind::Overflow, span);
                         }
                         self.int_result(frame, t, Some(v), span)

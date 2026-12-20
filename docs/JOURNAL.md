@@ -107,3 +107,31 @@ The same prover handles loops when given invariants. `tests/conformance/zn_loops
 **Result.** TypeScript → native: 432 ms, 1.16× Rust, 3.0× faster than Node on the same source (`bench/http/README.md`). All 9 TypeScript conformance and example programs still agree with Node on every differential case, with no mismatches. A new `tests/conformance/specialize.ts` covers the edges: `-0` through an identity function, fractional results from integer arguments, an exported function also called internally, and a parameter that is arbitrary at one call site.
 
 **Prover note.** Writing `headers.zn` showed the expected discipline. A loop inside a callee needs that callee to have a postcondition, because inlining havocs the loop. Adding three one-line `ensures` clauses took `value_start` and `content_length_of` from unproved to proved. A related fix: "no reachable traps" now also requires the loop-invariant and callee-precondition obligations to be proved, since trap proofs assume them.
+
+## 2026-12-20 · E8: Independent adversarial review of the prover
+
+**Setup.** A fresh agent, using the same model, with no shared context, was asked to make the prover report **proved** for something false. It got the repository and the built binary.
+
+**Result.** It found seven soundness bugs. Each produced a false "proved" or a false "no reachable traps":
+
+| # | Bug | Fix |
+| --- | --- | --- |
+| 1 | Calls inside contract clauses assumed the callee's `ensures` on every path (reach `true`) and never checked its `requires` | Contract expressions run under the real path condition. Callee preconditions become obligations |
+| 2 | `&mut` writes inside `and`/`or`/`if`-expressions were applied unconditionally | Snapshot the environment per branch and merge with `ite` |
+| 3 | A modular call assumed the callee's `ensures` even when its `requires` failed | Assume `(=> (and reach requires) ensures)` |
+| 4 | A loop condition that writes through `&mut` was not havocked | Add the condition's writes to the havoc set |
+| 5 | "No reachable traps" ignored callee preconditions | Fixed earlier (E7) |
+| 6 | `i64::MIN % -1` was not an obligation | Added for signed `%` |
+| 7 | Contract clauses were not checked for well-definedness (`result.unwrap()` on `None`, `d[3]` out of bounds, a lossy `as`) | `WellDefined` obligations for every trap a clause can hit |
+
+The lower-severity findings were also addressed:
+- `rd(&s, g(&mut s))` and `v += bump(&mut v)` left the order of effects implicit. Both are now `ZN0205`.
+- `-128` as an `i8` literal in a contract was rejected. Negative literals now fold.
+- `unchanged(s)` on a struct with an `Option` field produced invalid Core. It now compares options structurally, and types it cannot compare get `ZN0102`.
+- Counterexample classification:
+  - A replay that fails with a *different* failure (an earlier trap, say) no longer counts as a refutation of this obligation. It is reported as unproved, with the failure that happened instead.
+  - If the minimized model does not reproduce, the original model is replayed.
+
+**Regression tests.** Each repro is in `tests/soundness/` with a per-function expectation (`proved`, `refuted` or `unproved`), checked by `soundness_regressions`. The frontend repro is `tests/reject/zn_sibling_write.zn`.
+
+**Lesson.** All seven bugs were in path handling: what holds where, and which writes happen on which path. The ledger, `headers.zn` and the loop suite never exercised these paths, so none of them caught the bugs. Adversarial review found them in one pass. It should be repeated after any change to the encoding.

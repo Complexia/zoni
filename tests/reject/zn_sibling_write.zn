@@ -1,0 +1,29 @@
+// An argument that mutates a place another argument (or the assignment target) reads.
+// expect: ZN0205
+struct S { x: u64, y: u64 }
+fn g(s: &mut S) -> u64
+    effects { mutate(s) }
+{
+    s.x = s.x.wrapping_add(1)
+    0
+}
+fn rd(s: &S, k: u64) -> u64 { s.x }
+fn bump(v: &mut u64) -> u64
+    effects { mutate(v) }
+{ v = v.wrapping_add(10)
+  1 }
+
+pub fn a1(x: u64) -> u64 {
+    let mut s = S { x: x, y: 0 }
+    rd(&s, g(&mut s))
+}
+pub fn a2(x: u64) -> u64 {
+    let mut v = x
+    v += bump(&mut v)
+    v
+}
+pub fn a3(x: u64) -> u64 {
+    let mut s = S { x: x, y: 0 }
+    s.x = g(&mut s)
+    s.x + s.y
+}

@@ -1,0 +1,7 @@
+// i8 negative literals fold; -x is safe when x != -128.
+// expect f: proved
+pub fn f(x: i8) -> i8
+    requires x != -128
+{
+    -x
+}

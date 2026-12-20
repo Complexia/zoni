@@ -1,0 +1,15 @@
+// Calls inside contracts check the callee's requires under the real path.
+// expect f: refuted
+fn g(x: u8) -> u8
+    requires x < 5
+    ensures result == x + 250
+{
+    x + 250
+}
+
+pub fn f(x: u8) -> u8
+    ensures result == 0 or g(x) >= 250
+    panics never
+{
+    x + 200
+}

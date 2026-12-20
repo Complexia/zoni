@@ -1,0 +1,41 @@
+// Modular calls forget fields the callee's ensures do not mention; early returns write back.
+// expect inc: proved
+// expect outer: unproved
+// expect use_early: refuted
+struct Acc { n: u64, k: u64 }
+struct W { acc: Acc, other: u64 }
+
+fn inc(a: &mut Acc)
+    requires a.n < 100
+    ensures a.n == old(a.n) + 1
+    effects { mutate(a) }
+{
+    a.n += 1
+}
+
+pub fn outer(w: &mut W)
+    requires w.acc.n < 50
+    ensures w.other == old(w.other) and w.acc.n == old(w.acc.n) + 1
+    ensures w.acc.k == old(w.acc.k)
+    effects { mutate(w) }
+{
+    inc(&mut w.acc)
+}
+
+fn early(a: &mut Acc, c: bool) -> u64
+    effects { mutate(a) }
+{
+    if c { return 1 }
+    a.n = 0
+    if a.k == 3 { a.n = 9; return 2 }
+    3
+}
+
+pub fn use_early(c: bool, k: u64) -> u64
+    ensures c implies result == 1
+{
+    let mut a = Acc { n: 5, k: k }
+    let r = early(&mut a, c)
+    let z: u64 = 10 / (a.n - 5 + 1)
+    r
+}

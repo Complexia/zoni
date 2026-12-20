@@ -1,0 +1,17 @@
+// A callee's ensures hold only when its requires do.
+// expect caller: refuted
+fn g(x: u8) -> u8
+    requires x < 5
+    ensures result == x + 250
+{
+    x + 250
+}
+
+pub fn caller(x: u8) -> u8
+    panics never
+{
+    if x == 200 {
+        return g(x)
+    }
+    0
+}

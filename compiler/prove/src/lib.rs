@@ -45,11 +45,13 @@ pub enum ObKind {
     Ensures(usize),
     /// A clause the frontend added (see `Contract::implied`).
     Implied(String),
+    /// Evaluating a contract clause cannot fail (the inner condition).
+    WellDefined(Box<ObKind>),
 }
 
 impl ObKind {
     pub fn is_trap(&self) -> bool {
-        !matches!(self, ObKind::CalleeRequires(..) | ObKind::InvariantEntry | ObKind::InvariantPreserved | ObKind::Ensures(_) | ObKind::Implied(_))
+        !matches!(self, ObKind::CalleeRequires(..) | ObKind::InvariantEntry | ObKind::InvariantPreserved | ObKind::Ensures(_) | ObKind::Implied(_) | ObKind::WellDefined(_))
     }
     pub fn describe(&self) -> String {
         match self {
@@ -65,6 +67,7 @@ impl ObKind {
             ObKind::InvariantPreserved => "the loop invariant is preserved".into(),
             ObKind::Ensures(i) => format!("ensures clause {} holds", i + 1),
             ObKind::Implied(what) => format!("{what} (implied)"),
+            ObKind::WellDefined(k) => format!("the clause is well-defined: {}", k.describe()),
         }
     }
 }
@@ -147,9 +150,11 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
     }
     let entry = env.clone();
     let mut frame = Frame { f, env, entry: entry.clone(), result: None, via: None, ret_ty: f.ret.clone() };
+    let mut pre = "true".to_string();
     for r in &f.contract.requires {
-        let t = cx.contract_expr(&mut frame, r);
-        cx.assert(&t.bool());
+        let t = cx.contract_expr(&mut frame, r, &pre.clone(), true).bool();
+        cx.assert(&t);
+        pre = and(&pre, &t);
     }
     let flows = cx.block(&mut frame, &f.body, "true".into());
     let mut rets = flows.ret;
@@ -172,7 +177,7 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
         let mut fr = Frame { f, env: st.env.clone(), entry: entry.clone(), result: Some(result), via: None, ret_ty: f.ret.clone() };
         let written = f.contract.ensures.len() - f.contract.implied.min(f.contract.ensures.len());
         for (i, e) in f.contract.ensures.iter().enumerate() {
-            let t = cx.contract_expr(&mut fr, e);
+            let t = cx.contract_expr(&mut fr, e, &st.reach, true);
             let kind = if i < written {
                 ObKind::Ensures(i)
             } else {
@@ -224,26 +229,41 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
                 z.send("(push 1)");
                 z.send(&format!("(assert {small})"));
                 let minimized = z.check() == z3::Sat::Sat;
+                let show = |a: &Vec<zoni_interp::Value>| -> Vec<String> {
+                    a.iter()
+                        .zip(&f.params)
+                        .map(|(v, &p)| format!("{} = {}", f.locals[p as usize].name, show_typed(m, &f.locals[p as usize].ty, v)))
+                        .collect()
+                };
                 if !minimized {
                     z.send("(pop 1)");
                     z.check();
                 }
-                let args = model_args(&mut z, m, f, &param_vals);
+                let mut args = model_args(&mut z, m, f, &param_vals);
+                let mut replayed = args.as_ref().and_then(|a| replay(m, fid, a.clone()));
                 if minimized {
                     z.send("(pop 1)");
+                    if replayed.is_none() {
+                        // The small model may miss the failure; try the original.
+                        z.check();
+                        if let Some(a) = model_args(&mut z, m, f, &param_vals) {
+                            if let Some(r) = replay(m, fid, a.clone()) {
+                                args = Some(a);
+                                replayed = Some(r);
+                            }
+                        }
+                    }
                 }
                 let (shown, replay) = match &args {
-                    Some(a) => (
-                        a.iter()
-                            .zip(&f.params)
-                            .map(|(v, &p)| format!("{} = {}", f.locals[p as usize].name, show_typed(m, &f.locals[p as usize].ty, v)))
-                            .collect(),
-                        replay(m, fid, a.clone()),
-                    ),
+                    Some(a) => (show(a), replayed),
                     None => (vec![], None),
                 };
                 match replay {
-                    Some(r) => Status::Refuted { args: shown, replay: r },
+                    Some(r) if r.kind_matches(&ob.kind, ob.span, &f.name) => Status::Refuted { args: shown, replay: r },
+                    Some(r) => Status::Unproved {
+                        args: shown,
+                        note: format!("on this input the program first fails with {}, which its own obligation reports", r.failure),
+                    },
                     None => Status::Unproved {
                         args: shown,
                         note: "the interpreter does not fail on this input; the proof needs more facts (for loops, an `invariant`)".into(),
@@ -600,13 +620,15 @@ impl<'m> Cx<'m> {
             StmtKind::While { cond, body, step, inv } => {
                 // Entry: the invariant holds.
                 for i in inv {
-                    let t = self.contract_expr(fr, i).bool();
+                    let t = self.contract_expr(fr, i, &reach, true).bool();
                     self.ob(fr, ObKind::InvariantEntry, i.span, &reach, t);
                 }
-                // Havoc what the loop writes.
+                // Havoc what the loop writes, including through calls in its
+                // condition.
                 let mut written = BTreeSet::new();
                 writes(body, self.m, &mut written);
                 writes(step, self.m, &mut written);
+                expr_writes(cond, self.m, &mut written);
                 for v in &written {
                     let t = fr.f.locals[*v as usize].ty.clone();
                     let name = fr.f.locals[*v as usize].name.clone();
@@ -614,7 +636,7 @@ impl<'m> Cx<'m> {
                 }
                 let mut head = reach.clone();
                 for i in inv {
-                    let t = self.contract_expr(fr, i).bool();
+                    let t = self.contract_expr(fr, i, &reach, false).bool();
                     head = and(&head, &t);
                 }
                 let head = self.define("Bool", &head, "head");
@@ -630,7 +652,7 @@ impl<'m> Cx<'m> {
                     if let Some(a) = after.normal {
                         fr.env = a.env.clone();
                         for i in inv {
-                            let t = self.contract_expr(fr, i).bool();
+                            let t = self.contract_expr(fr, i, &a.reach, true).bool();
                             self.ob(fr, ObKind::InvariantPreserved, i.span, &a.reach, t);
                         }
                     }
@@ -650,10 +672,23 @@ impl<'m> Cx<'m> {
 
     // ---- contract expressions: mathematical integers, no obligations
 
-    fn contract_expr(&mut self, fr: &mut Frame, e: &Expr) -> SVal {
+    /// Evaluate a contract clause under `reach`. With `check`, everything
+    /// that could make the clause fail to evaluate (division by zero, an
+    /// index out of bounds, `unwrap` of `None`, a callee precondition, ...)
+    /// becomes a well-definedness obligation. Without it (clauses that are
+    /// only assumed), those obligations are dropped: they are proved where
+    /// the clause is checked.
+    fn contract_expr(&mut self, fr: &mut Frame, e: &Expr, reach: &str, check: bool) -> SVal {
         let before = self.obs.len();
-        let v = self.expr_m(fr, e, "true", true);
-        self.obs.truncate(before);
+        let v = self.expr_m(fr, e, reach, true);
+        if check {
+            for o in &mut self.obs[before..] {
+                let k = std::mem::replace(&mut o.kind, ObKind::Bounds);
+                o.kind = ObKind::WellDefined(Box::new(k));
+            }
+        } else {
+            self.obs.truncate(before);
+        }
         v
     }
 
@@ -697,8 +732,14 @@ impl<'m> Cx<'m> {
             ExprKind::Binary(op, a, b) => self.binary(fr, *op, a, b, &e.ty, sp, reach, math),
             ExprKind::Cond(c, a, b) => {
                 let c = self.expr_m(fr, c, reach, math).bool();
+                // Each branch may write locals (in-out calls, lets): run them
+                // from the same state and merge.
+                let before = fr.env.clone();
                 let x = self.expr_m(fr, a, &and(reach, &c), math);
+                let after_a = std::mem::replace(&mut fr.env, before);
                 let y = self.expr_m(fr, b, &and(reach, &not(&c)), math);
+                let after_b = std::mem::take(&mut fr.env);
+                fr.env = merge_env(&c, &after_a, &after_b);
                 ite(&c, &x, &y)
             }
             ExprKind::Let(v, init, body) => {
@@ -740,7 +781,7 @@ impl<'m> Cx<'m> {
                     self.assert(&in_range(it, &r));
                 }
                 if matches!(e.kind, ExprKind::Index(..)) {
-                    if !math {
+                    { // also in contracts: well-definedness
                         self.ob(fr, ObKind::Bounds, sp, reach, ok);
                     }
                     SVal::Int(r)
@@ -752,7 +793,7 @@ impl<'m> Cx<'m> {
                 let x = self.expr_m(fr, a, reach, math);
                 match (&a.ty, &e.ty) {
                     (Ty::Int(_), Ty::Int(t)) => {
-                        if !math {
+                        { // also in contracts: well-definedness
                             self.ob(fr, ObKind::Cast, sp, reach, in_range(*t, &x.int()));
                         }
                         x
@@ -785,7 +826,11 @@ impl<'m> Cx<'m> {
         if op.is_logic() {
             let x = self.expr_m(fr, a, reach, math).bool();
             let guard = if op == BinOp::And { and(reach, &x) } else { and(reach, &not(&x)) };
+            // The right side runs only sometimes: merge its writes.
+            let before = fr.env.clone();
             let y = self.expr_m(fr, b, &guard, math).bool();
+            let after = std::mem::take(&mut fr.env);
+            fr.env = if op == BinOp::And { merge_env(&x, &after, &before) } else { merge_env(&x, &before, &after) };
             return SVal::Bool(if op == BinOp::And { and(&x, &y) } else { or(&x, &y) });
         }
         let xv = self.expr_m(fr, a, reach, math);
@@ -824,8 +869,12 @@ impl<'m> Cx<'m> {
             BinOp::Sub => format!("(- {x} {y})"),
             BinOp::Mul => format!("(* {x} {y})"),
             BinOp::Div | BinOp::Rem => {
-                if !math {
+                { // also in contracts: well-definedness
                     self.ob(fr, ObKind::DivZero, sp, reach, format!("(not (= {y} 0))"));
+                }
+                if op == BinOp::Rem && t.signed() && !math {
+                    // `MIN % -1` traps like `MIN / -1`, although its value (0) fits.
+                    self.ob(fr, ObKind::Overflow("%"), sp, reach, format!("(not (and (= {x} {}) (= {y} (- 1))))", lit(t.min_value())));
                 }
                 let q = tdiv(&x, &y);
                 if op == BinOp::Div { q } else { format!("(- {x} (* {y} {q}))") }
@@ -839,7 +888,7 @@ impl<'m> Cx<'m> {
                 return SVal::Int(from_bv(t, &format!("({f} {} {})", to_bv(t, &x), to_bv(t, &y))));
             }
             BinOp::Shl | BinOp::Shr => {
-                if !math {
+                { // also in contracts: well-definedness
                     self.ob(fr, ObKind::Shift, sp, reach, format!("(and (<= 0 {y}) (< {y} {}))", t.bits()));
                 }
                 let p = pow2(&y, t.bits());
@@ -888,7 +937,7 @@ impl<'m> Cx<'m> {
             },
             Unwrap => match &vals[0] {
                 SVal::Opt(s, v) => {
-                    if !math {
+                    { // also in contracts: well-definedness
                         self.ob(fr, ObKind::Unwrap, sp, reach, s.clone());
                     }
                     (**v).clone()
@@ -903,7 +952,7 @@ impl<'m> Cx<'m> {
             SubSlice => {
                 let SVal::Slice { arr, off, len } = &vals[0] else { return self.default(ty) };
                 let (lo, hi) = (vals[1].int(), vals[2].int());
-                if !math {
+                { // also in contracts: well-definedness
                     self.ob(fr, ObKind::SubSlice, sp, reach, format!("(and (<= {lo} {hi}) (<= {hi} {len}))"));
                 }
                 SVal::Slice { arr: arr.clone(), off: format!("(+ {off} {lo})"), len: format!("(- {hi} {lo})") }
@@ -933,10 +982,15 @@ impl<'m> Cx<'m> {
                 self.assumed.insert(g.name.clone());
             }
             let mut gf = Frame { f: g, env: genv.clone(), entry: genv.clone(), result: None, via: fr.via.clone(), ret_ty: g.ret.clone() };
+            // The callee's postcondition is only promised when its
+            // precondition holds.
+            let mut pre = reach.to_string();
             for (k, r) in g.contract.requires.iter().enumerate() {
-                let t = self.contract_expr(&mut gf, r).bool();
-                self.ob(fr, ObKind::CalleeRequires(g.name.clone(), k), sp, reach, t);
+                let t = self.contract_expr(&mut gf, r, &pre.clone(), true).bool();
+                self.ob(fr, ObKind::CalleeRequires(g.name.clone(), k), sp, &pre.clone(), t.clone());
+                pre = and(&pre, &t);
             }
+            let pre = self.define("Bool", &pre, "pre");
             let result = self.fresh(&g.ret, &format!("{}.result", g.name));
             let mut finals = args.clone();
             for (i, &p) in g.params.iter().enumerate() {
@@ -948,8 +1002,8 @@ impl<'m> Cx<'m> {
             }
             gf.result = Some(result.clone());
             for e in &g.contract.ensures {
-                let t = self.contract_expr(&mut gf, e).bool();
-                self.assert(&format!("(=> {reach} {t})"));
+                let t = self.contract_expr(&mut gf, e, &pre, false).bool();
+                self.assert(&format!("(=> {pre} {t})"));
             }
             return (result, finals);
         }
@@ -991,6 +1045,18 @@ fn int_leaves(v: &SVal, out: &mut Vec<String>) {
         SVal::Slice { len, .. } => out.push(len.clone()),
         _ => {}
     }
+}
+
+/// `ite(c, a, b)` for every local.
+fn merge_env(c: &str, a: &Env, b: &Env) -> Env {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| match (x, y) {
+            (Some(x), Some(y)) => Some(ite(c, x, y)),
+            (x, None) => x.clone(),
+            (None, y) => y.clone(),
+        })
+        .collect()
 }
 
 fn set_path(cur: SVal, path: &[u32], v: SVal) -> SVal {
@@ -1041,6 +1107,25 @@ fn writes(b: &Block, m: &Module, out: &mut BTreeSet<VarId>) {
             }
         });
     }
+}
+
+/// Locals an expression may write: in-out call arguments and let-bindings.
+fn expr_writes(e: &Expr, m: &Module, out: &mut BTreeSet<VarId>) {
+    walk_expr(e, &mut |x| {
+        if let ExprKind::Call(fid, args) = &x.kind {
+            let g = &m.functions[*fid as usize];
+            for (i, a) in args.iter().enumerate() {
+                if g.mode(i) == ParamMode::InOut {
+                    if let Some((v, _)) = zoni_core::check::place_of(a) {
+                        out.insert(v);
+                    }
+                }
+            }
+        }
+        if let ExprKind::Let(v, ..) = &x.kind {
+            out.insert(*v);
+        }
+    });
 }
 
 /// Truncating division (toward zero), as in the interpreter.
@@ -1139,6 +1224,30 @@ pub struct Replay {
     pub returned: Option<String>,
     /// Final values of `&mut` parameters, when the function returned.
     pub finals: Vec<String>,
+    /// The raw trap, to check that it is the failure the obligation predicts.
+    pub trap: (zoni_interp::TrapKind, Span, String),
+}
+
+impl Replay {
+    /// Whether the interpreter failed the way `kind` predicts. If an earlier
+    /// failure fires instead, the counterexample shows that failure, not this one.
+    pub fn kind_matches(&self, kind: &ObKind, span: Span, fname: &str) -> bool {
+        use zoni_interp::TrapKind as T;
+        let (t, at, func) = (&self.trap.0, self.trap.1, self.trap.2.as_str());
+        let trap = |want: T| *t == want && at == span;
+        match kind {
+            ObKind::Overflow(_) => trap(T::Overflow),
+            ObKind::DivZero => trap(T::DivisionByZero),
+            ObKind::Shift => trap(T::ShiftOverflow),
+            ObKind::Bounds | ObKind::SubSlice => trap(T::OutOfBounds),
+            ObKind::Unwrap => trap(T::UnwrapNone),
+            ObKind::Cast => trap(T::CastOutOfRange),
+            ObKind::CalleeRequires(callee, _) => *t == T::RequiresViolated && func == callee,
+            ObKind::InvariantEntry | ObKind::InvariantPreserved => *t == T::InvariantViolated,
+            ObKind::Ensures(_) | ObKind::Implied(_) => *t == T::EnsuresViolated && func == fname,
+            ObKind::WellDefined(k) => self.kind_matches(k, span, fname),
+        }
+    }
 }
 
 impl std::fmt::Display for Replay {
@@ -1164,7 +1273,7 @@ fn replay(m: &Module, fid: FnId, args: Vec<zoni_interp::Value>) -> Option<Replay
         Err(t) if t.kind == zoni_interp::TrapKind::FuelExhausted => return None,
         Err(t) => t,
     };
-    let mut r = Replay { failure: format!("{} in `{}`", t.kind.describe(), t.function), at: Some(t.span), returned: None, finals: vec![] };
+    let mut r = Replay { failure: format!("{} in `{}`", t.kind.describe(), t.function), at: Some(t.span), returned: None, finals: vec![], trap: (t.kind, t.span, t.function.clone()) };
     if t.kind == zoni_interp::TrapKind::EnsuresViolated && t.function == f.name {
         // Run again without contracts to see what the function did.
         let mut it = zoni_interp::Interpreter::new(m);

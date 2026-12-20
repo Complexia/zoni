@@ -1,0 +1,13 @@
+// Trap safety counts callee preconditions.
+// expect caller: refuted
+fn g(x: u8) -> u8
+    requires x < 5
+{
+    x + 251
+}
+
+pub fn caller(x: u8) -> u8
+    panics never
+{
+    g(x)
+}
