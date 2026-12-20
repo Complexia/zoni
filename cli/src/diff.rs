@@ -140,13 +140,13 @@ impl Rng {
     }
 }
 
-const NUMBERS: &[&str] = &[
+pub const NUMBERS: &[&str] = &[
     "0", "-0", "1", "-1", "2", "3", "4", "7", "0.5", "-2.5", "48", "57", "255", "256", "65535", "2147483647",
     "2147483648", "-2147483649", "4294967295", "4294967296", "9007199254740991", "9007199254740993", "1e21",
     "-1e300", "NaN", "Infinity", "-Infinity",
 ];
 
-const BYTES: &[&str] = &[
+pub const BYTES: &[&str] = &[
     "hex:", "hex:00", "hex:ff", "hex:0001", "hex:000102", "hex:00000004", "hex:ffffffff", "hex:7fffffff",
     "hex:80000000", "hex:0102030405", "hex:3132", "hex:313233343536", "hex:39393939393939393939393939393939",
     "hex:2f3a", "hex:00ff00ff00ff",
@@ -179,6 +179,56 @@ pub fn explicit_cases(src: &SourceFile) -> Vec<Case> {
         .collect()
 }
 
+/// One argument of type `t` in the command-line form `parse_arg` reads.
+/// `numbers` is the pool for `number` (and, when `overridden`, for integer)
+/// parameters. Types without a command-line form give `"0"`.
+pub fn pick_arg(t: &Ty, numbers: &[String], overridden: bool, rng: &mut Rng) -> String {
+    match t {
+        Ty::F64 => {
+            if overridden || rng.below(4) != 0 {
+                numbers[rng.below(numbers.len() as u64) as usize].clone()
+            } else {
+                let v = rng.below(40) as i64 - 8;
+                v.to_string()
+            }
+        }
+        Ty::Bool => if rng.below(2) == 0 { "true" } else { "false" }.to_string(),
+        Ty::Int(it) if overridden => {
+            let ok: Vec<&String> = numbers.iter().filter(|n| n.parse::<i128>().is_ok_and(|v| it.contains(v))).collect();
+            if ok.is_empty() { "0".into() } else { ok[rng.below(ok.len() as u64) as usize].clone() }
+        }
+        Ty::Int(it) => {
+            // Boundary values are where checked arithmetic matters.
+            let (lo, hi) = (it.min_value(), it.max_value());
+            let v = match rng.below(6) {
+                0 => [lo, hi, hi - 1, 0, 1, lo + 1][rng.below(6) as usize].clamp(lo, hi),
+                1 => hi - rng.below(1000) as i128,
+                2 => lo + rng.below(1000) as i128,
+                _ => (rng.below(200) as i128 + lo.max(-100)).clamp(lo, hi),
+            };
+            v.clamp(lo, hi).to_string()
+        }
+        Ty::Slice(e) if **e == Ty::Int(IntTy::U8) => {
+            if rng.below(3) == 0 {
+                let n = rng.below(24) as usize;
+                let mut s = String::from("hex:");
+                for _ in 0..n {
+                    let b = match rng.below(4) {
+                        0 => 0x30 + rng.below(10) as u8,
+                        1 => 0,
+                        _ => rng.below(256) as u8,
+                    };
+                    s.push_str(&format!("{b:02x}"));
+                }
+                s
+            } else {
+                BYTES[rng.below(BYTES.len() as u64) as usize].to_string()
+            }
+        }
+        _ => "0".into(),
+    }
+}
+
 /// Generate cases for every exported native function.
 pub fn generate_cases(m: &Module, src: &SourceFile, per_fn: usize, seed: u64) -> Vec<Case> {
     let overrides = number_overrides(src);
@@ -196,52 +246,8 @@ pub fn generate_cases(m: &Module, src: &SourceFile, per_fn: usize, seed: u64) ->
         }
         let numbers: Vec<String> =
             overrides.get(&f.name).cloned().unwrap_or_else(|| NUMBERS.iter().map(|s| s.to_string()).collect());
-        let pick = |t: &Ty, rng: &mut Rng| -> String {
-            match t {
-                Ty::F64 => {
-                    if overrides.contains_key(&f.name) || rng.below(4) != 0 {
-                        numbers[rng.below(numbers.len() as u64) as usize].clone()
-                    } else {
-                        let v = rng.below(40) as i64 - 8;
-                        v.to_string()
-                    }
-                }
-                Ty::Bool => if rng.below(2) == 0 { "true" } else { "false" }.to_string(),
-                Ty::Int(it) if overrides.contains_key(&f.name) => {
-                    let ok: Vec<&String> = numbers.iter().filter(|n| n.parse::<i128>().is_ok_and(|v| it.contains(v))).collect();
-                    if ok.is_empty() { "0".into() } else { ok[rng.below(ok.len() as u64) as usize].clone() }
-                }
-                Ty::Int(it) => {
-                    // Boundary values are where checked arithmetic matters.
-                    let (lo, hi) = (it.min_value(), it.max_value());
-                    let v = match rng.below(6) {
-                        0 => [lo, hi, hi - 1, 0, 1, lo + 1][rng.below(6) as usize].clamp(lo, hi),
-                        1 => hi - rng.below(1000) as i128,
-                        2 => lo + rng.below(1000) as i128,
-                        _ => (rng.below(200) as i128 + lo.max(-100)).clamp(lo, hi),
-                    };
-                    v.clamp(lo, hi).to_string()
-                }
-                Ty::Slice(e) if **e == Ty::Int(IntTy::U8) => {
-                    if rng.below(3) == 0 {
-                        let n = rng.below(24) as usize;
-                        let mut s = String::from("hex:");
-                        for _ in 0..n {
-                            let b = match rng.below(4) {
-                                0 => 0x30 + rng.below(10) as u8,
-                                1 => 0,
-                                _ => rng.below(256) as u8,
-                            };
-                            s.push_str(&format!("{b:02x}"));
-                        }
-                        s
-                    } else {
-                        BYTES[rng.below(BYTES.len() as u64) as usize].to_string()
-                    }
-                }
-                _ => "0".into(),
-            }
-        };
+        let overridden = overrides.contains_key(&f.name);
+        let pick = |t: &Ty, rng: &mut Rng| pick_arg(t, &numbers, overridden, rng);
         // Exhaustive over small domains, sampled otherwise.
         let mut seen = std::collections::HashSet::new();
         let mut tries = 0;
