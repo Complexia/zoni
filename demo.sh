@@ -74,7 +74,8 @@ tmp=$(mktemp -d)
 cp examples/ledger/transfer.zn "$tmp/t.zn"
 $zoni verify "$tmp/t.zn" --save "$tmp/e.json" >/dev/null 2>&1
 expect "fresh evidence is current" "current" $zoni evidence "$tmp/e.json"
-sed -i 's/memo.len() <= MAX_MEMO/memo.len() < MAX_MEMO/' "$tmp/t.zn"
+# Only the helper's body: the contracts mention the same bound.
+sed -i 's/^    memo.len() <= MAX_MEMO$/    memo.len() < MAX_MEMO/' "$tmp/t.zn"
 expect "editing a helper makes its callers stale" "outcome .*STALE.*callee .memo_ok." $zoni evidence "$tmp/e.json"
 rm -rf "$tmp"
 
@@ -88,7 +89,7 @@ if [ -n "${ZONI_RATTLE:-}" ] && [ -n "${ZONI_BAZEL:-}" ]; then
     $zoni build --backend rattle --proved examples/packet/packet.ts -o out/demo-proved
   expect "the signed variant's false contract is not proved" "readLengthSigned.: 1 ensures clause.s. left out" \
     $zoni build --backend rattle --proved examples/packet/packet.ts -o out/demo-proved
-  expect "Rattle proves the ledger transfer's six clauses" "transfer.: Rattle proved 6 ensures clause" \
+  expect "Rattle proves the ledger transfer's nine clauses" "transfer.: Rattle proved 9 ensures clause" \
     $zoni build --backend rattle --proved examples/ledger/transfer.zn -o out/demo-ledger
   expect "the HTTP parser's loop contracts are proved" "parse_uint.: Rattle proved 1 ensures clause" \
     $zoni build --backend rattle --proved bench/http/headers.zn -o out/demo-headers

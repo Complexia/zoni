@@ -241,7 +241,8 @@ fn rattle_proves_contracts() {
     let out_dir = std::env::temp_dir().join(format!("zoni-rattle-contracts-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&out_dir);
     let cases = [
-        ("examples/ledger/transfer.zn", "`transfer`: Rattle proved 6 ensures clause(s) (1 implied by the declaration)"),
+        ("examples/ledger/transfer.zn", "`transfer`: Rattle proved 9 ensures clause(s) (1 implied by the declaration)"),
+        ("examples/ledger/transfer.zn", "`outcome`: Rattle proved 4 ensures clause(s)"),
         ("examples/ledger/mistakes/omitted-credit.zn", "`transfer`: 6 ensures clause(s) (1 implied by the declaration) left out"),
         ("examples/ledger/mistakes/rejects-all.zn", "`transfer`: 6 ensures clause(s) (1 implied by the declaration) left out"),
         ("examples/ledger/mistakes/allocating-helper.zn", "`transfer`: 6 ensures clause(s) (1 implied by the declaration) left out"),
