@@ -1,0 +1,16 @@
+[package]
+name = "zoni-ts"
+description = "Zoni TypeScript: native eligibility checks and translation to Zoni Core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zoni-core.workspace = true
+oxc_parser.workspace = true
+oxc_ast.workspace = true
+oxc_allocator.workspace = true
+oxc_span.workspace = true
+
+[dev-dependencies]
+zoni-interp.workspace = true

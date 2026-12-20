@@ -1,0 +1,4 @@
+/target
+/out
+*.o
+/benchmarks/results/*.tmp

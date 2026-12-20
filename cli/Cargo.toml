@@ -1,0 +1,16 @@
+[package]
+name = "zoni"
+description = "The Zoni command line: check, run, build and verify native TypeScript"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zoni"
+path = "src/main.rs"
+
+[dependencies]
+zoni-core.workspace = true
+zoni-interp.workspace = true
+zoni-ts.workspace = true
+clap.workspace = true

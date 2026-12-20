@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = [
+  "compiler/core",
+  "compiler/interpreter",
+  "compiler/typescript",
+  "cli",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/Complexia/zoni"
+
+[workspace.dependencies]
+zoni-core = { path = "compiler/core" }
+zoni-interp = { path = "compiler/interpreter" }
+zoni-ts = { path = "compiler/typescript" }
+zoni-verify = { path = "compiler/verification" }
+zoni-codegen = { path = "compiler/codegen" }
+zoni-backend-c = { path = "backends/c" }
+zoni-backend-rattle = { path = "backends/rattle" }
+oxc_parser = "0.163.0"
+oxc_ast = "0.163.0"
+oxc_allocator = "0.163.0"
+oxc_span = "0.163.0"
+clap = { version = "4", features = ["derive"] }

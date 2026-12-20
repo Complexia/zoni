@@ -1,0 +1,544 @@
+//! The reference interpreter for Zoni Core.
+//!
+//! This is the executable definition of Core semantics. It is written for
+//! clarity, not speed: every operation is evaluated exactly as `docs/SPEC.md`
+//! describes, every trap is reported with its location, and allocations are
+//! counted so that resource contracts can be tested dynamically.
+
+use std::rc::Rc;
+use zoni_core::ir::*;
+use zoni_core::{IntTy, Span, Ty};
+
+pub mod js;
+
+#[derive(Clone, Debug)]
+pub enum Value {
+    Unit,
+    Bool(bool),
+    Int(i128),
+    F64(f64),
+    /// A view `[start, start + len)` into a shared buffer.
+    Slice(Rc<Vec<Value>>, usize, usize),
+    Vec(Rc<Vec<Value>>),
+    Opt(Option<Box<Value>>),
+    Struct(Rc<Vec<Value>>),
+}
+
+impl Value {
+    pub fn bytes(b: &[u8]) -> Value {
+        let v: Vec<Value> = b.iter().map(|&x| Value::Int(x as i128)).collect();
+        let n = v.len();
+        Value::Slice(Rc::new(v), 0, n)
+    }
+    pub fn as_int(&self) -> i128 {
+        match self {
+            Value::Int(v) => *v,
+            _ => panic!("expected an integer value, found {self:?}"),
+        }
+    }
+    pub fn as_f64(&self) -> f64 {
+        match self {
+            Value::F64(v) => *v,
+            _ => panic!("expected an f64 value, found {self:?}"),
+        }
+    }
+    pub fn as_bool(&self) -> bool {
+        match self {
+            Value::Bool(b) => *b,
+            _ => panic!("expected a bool value, found {self:?}"),
+        }
+    }
+    fn slice_parts(&self) -> (&Rc<Vec<Value>>, usize, usize) {
+        match self {
+            Value::Slice(b, s, l) => (b, *s, *l),
+            _ => panic!("expected a slice value, found {self:?}"),
+        }
+    }
+    /// Structural equality where floats compare by bit pattern (so NaN equals
+    /// NaN and -0 differs from +0). Used by differential tests.
+    pub fn same(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::Unit, Value::Unit) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::F64(a), Value::F64(b)) => a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+            (Value::Opt(a), Value::Opt(b)) => match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same(b),
+                _ => false,
+            },
+            (Value::Slice(..), Value::Slice(..)) | (Value::Vec(_), Value::Vec(_)) => {
+                let a = self.elements();
+                let b = other.elements();
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same(y))
+            }
+            (Value::Struct(a), Value::Struct(b)) => a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.same(y)),
+            _ => false,
+        }
+    }
+    pub fn elements(&self) -> &[Value] {
+        match self {
+            Value::Slice(b, s, l) => &b[*s..*s + *l],
+            Value::Vec(b) => &b[..],
+            _ => &[],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrapKind {
+    Overflow,
+    DivisionByZero,
+    OutOfBounds,
+    ShiftOverflow,
+    UnwrapNone,
+    CastOutOfRange,
+    StackExhausted,
+    FuelExhausted,
+}
+
+impl TrapKind {
+    pub fn describe(self) -> &'static str {
+        match self {
+            TrapKind::Overflow => "arithmetic overflow",
+            TrapKind::DivisionByZero => "division by zero",
+            TrapKind::OutOfBounds => "index out of bounds",
+            TrapKind::ShiftOverflow => "shift amount too large",
+            TrapKind::UnwrapNone => "unwrap of None",
+            TrapKind::CastOutOfRange => "value does not fit the target type",
+            TrapKind::StackExhausted => "call depth limit exceeded",
+            TrapKind::FuelExhausted => "step limit exceeded",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Trap {
+    pub kind: TrapKind,
+    pub span: Span,
+    pub function: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub steps: u64,
+    pub allocations: u64,
+    pub allocated_elements: u64,
+    pub max_depth: u32,
+}
+
+pub struct Interpreter<'m> {
+    pub module: &'m Module,
+    pub fuel: u64,
+    pub max_depth: u32,
+    pub stats: Stats,
+    depth: u32,
+}
+
+enum Flow {
+    Normal,
+    Break,
+    Continue,
+    Return(Value),
+}
+
+type R<T> = Result<T, Trap>;
+
+impl<'m> Interpreter<'m> {
+    pub fn new(module: &'m Module) -> Self {
+        Interpreter { module, fuel: 1_000_000_000, max_depth: 1_000, stats: Stats::default(), depth: 0 }
+    }
+
+    pub fn call_by_name(&mut self, name: &str, args: Vec<Value>) -> R<Value> {
+        let (fid, _) = self.module.function(name).unwrap_or_else(|| panic!("no function named `{name}`"));
+        self.call(fid, args, Span::DUMMY)
+    }
+
+    pub fn call(&mut self, fid: FnId, args: Vec<Value>, span: Span) -> R<Value> {
+        let f = &self.module.functions[fid as usize];
+        if self.depth >= self.max_depth {
+            return Err(Trap { kind: TrapKind::StackExhausted, span, function: f.name.clone() });
+        }
+        self.depth += 1;
+        self.stats.max_depth = self.stats.max_depth.max(self.depth);
+        let mut frame = Frame { f, locals: vec![None; f.locals.len()] };
+        for (&p, a) in f.params.iter().zip(args) {
+            frame.locals[p as usize] = Some(a);
+        }
+        let flow = self.block(&mut frame, &f.body);
+        self.depth -= 1;
+        match flow? {
+            Flow::Return(v) => Ok(v),
+            _ => Ok(Value::Unit),
+        }
+    }
+
+    fn tick(&mut self, frame: &Frame, span: Span) -> R<()> {
+        self.stats.steps += 1;
+        if self.stats.steps > self.fuel {
+            return Err(Trap { kind: TrapKind::FuelExhausted, span, function: frame.f.name.clone() });
+        }
+        Ok(())
+    }
+
+    fn block(&mut self, frame: &mut Frame, b: &Block) -> R<Flow> {
+        for s in b {
+            match self.stmt(frame, s)? {
+                Flow::Normal => {}
+                other => return Ok(other),
+            }
+        }
+        Ok(Flow::Normal)
+    }
+
+    fn stmt(&mut self, frame: &mut Frame, s: &Stmt) -> R<Flow> {
+        self.tick(frame, s.span)?;
+        match &s.kind {
+            StmtKind::Let { var, init } | StmtKind::Assign { var, value: init } => {
+                let v = self.expr(frame, init)?;
+                frame.locals[*var as usize] = Some(v);
+                Ok(Flow::Normal)
+            }
+            StmtKind::If { cond, then_, else_ } => {
+                if self.expr(frame, cond)?.as_bool() {
+                    self.block(frame, then_)
+                } else {
+                    self.block(frame, else_)
+                }
+            }
+            StmtKind::While { cond, body, step } => {
+                loop {
+                    self.tick(frame, s.span)?;
+                    if !self.expr(frame, cond)?.as_bool() {
+                        break;
+                    }
+                    match self.block(frame, body)? {
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        Flow::Normal | Flow::Continue => {}
+                    }
+                    match self.block(frame, step)? {
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        Flow::Break => break,
+                        _ => {}
+                    }
+                }
+                Ok(Flow::Normal)
+            }
+            StmtKind::Break => Ok(Flow::Break),
+            StmtKind::Continue => Ok(Flow::Continue),
+            StmtKind::Return(e) => {
+                let v = match e {
+                    Some(e) => self.expr(frame, e)?,
+                    None => Value::Unit,
+                };
+                Ok(Flow::Return(v))
+            }
+            StmtKind::Expr(e) => {
+                self.expr(frame, e)?;
+                Ok(Flow::Normal)
+            }
+        }
+    }
+
+    fn trap<T>(&self, frame: &Frame, kind: TrapKind, span: Span) -> R<T> {
+        Err(Trap { kind, span, function: frame.f.name.clone() })
+    }
+
+    fn int_result(&self, frame: &Frame, t: IntTy, v: Option<i128>, span: Span) -> R<Value> {
+        match v {
+            Some(v) if t.contains(v) => Ok(Value::Int(v)),
+            _ => self.trap(frame, TrapKind::Overflow, span),
+        }
+    }
+
+    fn expr(&mut self, frame: &mut Frame, e: &Expr) -> R<Value> {
+        match &e.kind {
+            ExprKind::Lit(l) => Ok(match l {
+                Lit::Unit => Value::Unit,
+                Lit::Bool(b) => Value::Bool(*b),
+                Lit::Int(v) => Value::Int(*v),
+                Lit::F64(v) => Value::F64(*v),
+            }),
+            ExprKind::Var(v) => Ok(frame.locals[*v as usize].clone().expect("unbound local")),
+            ExprKind::Unary(op, a) => {
+                let x = self.expr(frame, a)?;
+                match (op, &a.ty) {
+                    (UnOp::Neg, Ty::F64) => Ok(Value::F64(-x.as_f64())),
+                    (UnOp::Neg, Ty::Int(t)) => self.int_result(frame, *t, x.as_int().checked_neg(), e.span),
+                    (UnOp::Not, _) => Ok(Value::Bool(!x.as_bool())),
+                    (UnOp::BitNot, Ty::Int(t)) => Ok(Value::Int(t.wrap(!x.as_int()))),
+                    _ => unreachable!("ill-typed unary"),
+                }
+            }
+            ExprKind::Binary(op, a, b) => {
+                if op.is_logic() {
+                    let l = self.expr(frame, a)?.as_bool();
+                    let short = match op {
+                        BinOp::And => !l,
+                        _ => l,
+                    };
+                    if short {
+                        return Ok(Value::Bool(l));
+                    }
+                    return Ok(Value::Bool(self.expr(frame, b)?.as_bool()));
+                }
+                let l = self.expr(frame, a)?;
+                let r = self.expr(frame, b)?;
+                self.binary(frame, *op, &a.ty, l, r, e.span)
+            }
+            ExprKind::Cond(c, a, b) => {
+                if self.expr(frame, c)?.as_bool() {
+                    self.expr(frame, a)
+                } else {
+                    self.expr(frame, b)
+                }
+            }
+            ExprKind::Call(fid, args) => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.expr(frame, a)?);
+                }
+                self.call(*fid, vals, e.span)
+            }
+            ExprKind::Len(a) => {
+                let s = self.expr(frame, a)?;
+                Ok(Value::Int(s.slice_parts().2 as i128))
+            }
+            ExprKind::Index(a, i) | ExprKind::Get(a, i) => {
+                let s = self.expr(frame, a)?;
+                let i = self.expr(frame, i)?.as_int();
+                let (buf, start, len) = s.slice_parts();
+                let hit = if i >= 0 && (i as u128) < len as u128 { Some(buf[start + i as usize].clone()) } else { None };
+                match (&e.kind, hit) {
+                    (ExprKind::Index(..), Some(v)) => Ok(v),
+                    (ExprKind::Index(..), None) => self.trap(frame, TrapKind::OutOfBounds, e.span),
+                    (_, h) => Ok(Value::Opt(h.map(Box::new))),
+                }
+            }
+            ExprKind::Cast(a) => {
+                let x = self.expr(frame, a)?;
+                match (&a.ty, &e.ty) {
+                    (Ty::Int(_), Ty::Int(t)) => {
+                        let v = x.as_int();
+                        if t.contains(v) { Ok(Value::Int(v)) } else { self.trap(frame, TrapKind::CastOutOfRange, e.span) }
+                    }
+                    (Ty::Int(_), Ty::F64) => Ok(Value::F64(x.as_int() as f64)),
+                    (Ty::F64, Ty::Int(t)) => {
+                        let v = x.as_f64();
+                        if v.is_finite() && v.trunc() == v && v >= t.min_value() as f64 && v <= t.max_value() as f64 {
+                            let iv = v as i128;
+                            if t.contains(iv) {
+                                return Ok(Value::Int(iv));
+                            }
+                        }
+                        self.trap(frame, TrapKind::CastOutOfRange, e.span)
+                    }
+                    (Ty::F64, Ty::F64) => Ok(x),
+                    _ => unreachable!("ill-typed cast"),
+                }
+            }
+            ExprKind::Some(a) => Ok(Value::Opt(Some(Box::new(self.expr(frame, a)?)))),
+            ExprKind::None => Ok(Value::Opt(None)),
+            ExprKind::Intrinsic(i, args) => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.expr(frame, a)?);
+                }
+                self.intrinsic(frame, *i, args, vals, e)
+            }
+            ExprKind::StructLit(_, fields) => {
+                let mut vals = Vec::with_capacity(fields.len());
+                for a in fields {
+                    vals.push(self.expr(frame, a)?);
+                }
+                Ok(Value::Struct(Rc::new(vals)))
+            }
+            ExprKind::Field(a, idx) => match self.expr(frame, a)? {
+                Value::Struct(fs) => Ok(fs[*idx as usize].clone()),
+                _ => unreachable!("ill-typed field access"),
+            },
+            ExprKind::Let(v, init, body) => {
+                let x = self.expr(frame, init)?;
+                frame.locals[*v as usize] = Some(x);
+                self.expr(frame, body)
+            }
+            ExprKind::Result | ExprKind::Old(_) => unreachable!("contract-only expression in a body"),
+        }
+    }
+
+    fn binary(&mut self, frame: &Frame, op: BinOp, ty: &Ty, l: Value, r: Value, span: Span) -> R<Value> {
+        match ty {
+            Ty::F64 => {
+                let (a, b) = (l.as_f64(), r.as_f64());
+                Ok(match op {
+                    BinOp::Add => Value::F64(a + b),
+                    BinOp::Sub => Value::F64(a - b),
+                    BinOp::Mul => Value::F64(a * b),
+                    BinOp::Div => Value::F64(a / b),
+                    BinOp::Rem => Value::F64(a % b),
+                    BinOp::Eq => Value::Bool(a == b),
+                    BinOp::Ne => Value::Bool(a != b),
+                    BinOp::Lt => Value::Bool(a < b),
+                    BinOp::Le => Value::Bool(a <= b),
+                    BinOp::Gt => Value::Bool(a > b),
+                    BinOp::Ge => Value::Bool(a >= b),
+                    _ => unreachable!("ill-typed f64 op"),
+                })
+            }
+            Ty::Bool => {
+                let (a, b) = (l.as_bool(), r.as_bool());
+                Ok(Value::Bool(match op {
+                    BinOp::Eq => a == b,
+                    BinOp::Ne => a != b,
+                    _ => unreachable!("ill-typed bool op"),
+                }))
+            }
+            Ty::Int(t) => {
+                let t = *t;
+                let (a, b) = (l.as_int(), r.as_int());
+                match op {
+                    BinOp::Add => self.int_result(frame, t, a.checked_add(b), span),
+                    BinOp::Sub => self.int_result(frame, t, a.checked_sub(b), span),
+                    BinOp::Mul => self.int_result(frame, t, a.checked_mul(b), span),
+                    BinOp::Div | BinOp::Rem => {
+                        if b == 0 {
+                            return self.trap(frame, TrapKind::DivisionByZero, span);
+                        }
+                        let v = if op == BinOp::Div { a / b } else { a % b };
+                        // MIN / -1 overflows; MIN % -1 is also rejected, as in Rust.
+                        if t.signed() && a == t.min_value() && b == -1 {
+                            return self.trap(frame, TrapKind::Overflow, span);
+                        }
+                        self.int_result(frame, t, Some(v), span)
+                    }
+                    BinOp::BitAnd => Ok(Value::Int(t.wrap(a & b))),
+                    BinOp::BitOr => Ok(Value::Int(t.wrap(a | b))),
+                    BinOp::BitXor => Ok(Value::Int(t.wrap(a ^ b))),
+                    BinOp::Shl | BinOp::Shr => {
+                        if b < 0 || b >= t.bits() as i128 {
+                            return self.trap(frame, TrapKind::ShiftOverflow, span);
+                        }
+                        let v = if op == BinOp::Shl { t.wrap(a << b) } else { a >> b };
+                        Ok(Value::Int(v))
+                    }
+                    BinOp::Eq => Ok(Value::Bool(a == b)),
+                    BinOp::Ne => Ok(Value::Bool(a != b)),
+                    BinOp::Lt => Ok(Value::Bool(a < b)),
+                    BinOp::Le => Ok(Value::Bool(a <= b)),
+                    BinOp::Gt => Ok(Value::Bool(a > b)),
+                    BinOp::Ge => Ok(Value::Bool(a >= b)),
+                    BinOp::And | BinOp::Or => unreachable!(),
+                }
+            }
+            _ => unreachable!("ill-typed binary op on {ty}"),
+        }
+    }
+
+    fn intrinsic(&mut self, frame: &Frame, i: Intrinsic, args: &[Expr], vals: Vec<Value>, e: &Expr) -> R<Value> {
+        use Intrinsic::*;
+        let int_ty = |k: usize| args[k].ty.as_int().unwrap();
+        Ok(match i {
+            JsIndex => {
+                let (buf, start, len) = vals[0].slice_parts();
+                let idx = vals[1].as_f64();
+                match js::integer_index(idx, len) {
+                    Some(k) => Value::Opt(Some(Box::new(buf[start + k].clone()))),
+                    None => Value::Opt(None),
+                }
+            }
+            JsToNumber => match &vals[0] {
+                Value::Opt(Some(v)) => Value::F64(v.as_int() as f64),
+                Value::Opt(None) => Value::F64(f64::NAN),
+                _ => unreachable!(),
+            },
+            JsToInt32 => Value::Int(js::to_int32(vals[0].as_f64()) as i128),
+            JsToUint32 => Value::Int(js::to_uint32(vals[0].as_f64()) as i128),
+            WrappingAdd => Value::Int(int_ty(0).wrap(vals[0].as_int() + vals[1].as_int())),
+            WrappingSub => Value::Int(int_ty(0).wrap(vals[0].as_int() - vals[1].as_int())),
+            WrappingMul => {
+                let t = int_ty(0);
+                // Reduce first so the product cannot overflow i128.
+                let m = 1i128 << t.bits();
+                let a = vals[0].as_int().rem_euclid(m) as u128;
+                let b = vals[1].as_int().rem_euclid(m) as u128;
+                Value::Int(t.wrap((a.wrapping_mul(b) & (u128::MAX >> (128 - t.bits()))) as i128))
+            }
+            WrappingShl | WrappingShr => {
+                let t = int_ty(0);
+                let amt = vals[1].as_int() % t.bits() as i128;
+                let a = vals[0].as_int();
+                Value::Int(if i == WrappingShl { t.wrap(a << amt) } else { a >> amt })
+            }
+            SaturatingAdd | SaturatingSub => {
+                let t = int_ty(0);
+                let v = if i == SaturatingAdd { vals[0].as_int() + vals[1].as_int() } else { vals[0].as_int() - vals[1].as_int() };
+                Value::Int(v.clamp(t.min_value(), t.max_value()))
+            }
+            IsSome => Value::Bool(matches!(vals[0], Value::Opt(Some(_)))),
+            Unwrap => match &vals[0] {
+                Value::Opt(Some(v)) => (**v).clone(),
+                _ => return self.trap(frame, TrapKind::UnwrapNone, e.span),
+            },
+            UnwrapOr => match &vals[0] {
+                Value::Opt(Some(v)) => (**v).clone(),
+                _ => vals[1].clone(),
+            },
+            SliceToVec => {
+                let els = vals[0].elements().to_vec();
+                self.stats.allocations += 1;
+                self.stats.allocated_elements += els.len() as u64;
+                Value::Vec(Rc::new(els))
+            }
+            VecAsSlice => match &vals[0] {
+                Value::Vec(b) => Value::Slice(b.clone(), 0, b.len()),
+                _ => unreachable!(),
+            },
+            SubSlice => {
+                let (buf, start, len) = vals[0].slice_parts();
+                let lo = vals[1].as_int();
+                let hi = vals[2].as_int();
+                if lo < 0 || hi < lo || hi as usize > len {
+                    return self.trap(frame, TrapKind::OutOfBounds, e.span);
+                }
+                Value::Slice(buf.clone(), start + lo as usize, (hi - lo) as usize)
+            }
+            JsSubarray => {
+                let (buf, start, len) = vals[0].slice_parts();
+                let (lo, hi) = js::relative_range(vals[1].as_f64(), vals[2].as_f64(), len);
+                Value::Slice(buf.clone(), start + lo, hi - lo)
+            }
+            AsciiLower => {
+                let b = vals[0].as_int();
+                Value::Int(if (65..=90).contains(&b) { b + 32 } else { b })
+            }
+            F64Floor => Value::F64(vals[0].as_f64().floor()),
+            F64Trunc => Value::F64(vals[0].as_f64().trunc()),
+            F64Abs => Value::F64(vals[0].as_f64().abs()),
+            F64Min => Value::F64(js::math_min(vals[0].as_f64(), vals[1].as_f64())),
+            F64Max => Value::F64(js::math_max(vals[0].as_f64(), vals[1].as_f64())),
+        })
+    }
+}
+
+struct Frame<'m> {
+    f: &'m Function,
+    locals: Vec<Option<Value>>,
+}
+
+/// Render a value the way JavaScript's `String(v)` would for the value's
+/// TypeScript type. `undefined` stands for `None`.
+pub fn display_js(v: &Value) -> String {
+    match v {
+        Value::Unit => "undefined".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Int(i) => i.to_string(),
+        Value::F64(f) => js::number_to_string(*f),
+        Value::Opt(None) => "undefined".into(),
+        Value::Opt(Some(v)) => display_js(v),
+        Value::Slice(..) | Value::Vec(_) => {
+            v.elements().iter().map(display_js).collect::<Vec<_>>().join(",")
+        }
+        Value::Struct(fs) => format!("{{{}}}", fs.iter().map(display_js).collect::<Vec<_>>().join(",")),
+    }
+}

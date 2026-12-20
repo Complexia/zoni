@@ -1,0 +1,171 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use zoni_core::{SourceFile, Ty};
+use zoni_interp::{Interpreter, Value};
+
+#[derive(Parser)]
+#[command(name = "zoni", version, about = "Native TypeScript with inspectable evidence")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Check which functions are eligible for native compilation.
+    Check {
+        file: PathBuf,
+        /// Emit diagnostics as JSON lines.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the Zoni Core translation of the native functions.
+    Core { file: PathBuf },
+    /// Run a native function in the reference interpreter.
+    ///
+    /// Arguments: a number (`42`, `-1.5`, `NaN`), a boolean, or bytes as
+    /// `hex:0001ff`, `@path` (file contents) or `-` (stdin).
+    Run {
+        file: PathBuf,
+        function: String,
+        args: Vec<String>,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Check { file, json } => {
+            let Some(src) = load(&file) else { return ExitCode::from(2) };
+            let out = zoni_ts::lower(&src);
+            report(&src, &out.diagnostics, json);
+            if out.has_errors() {
+                return ExitCode::FAILURE;
+            }
+            if !json {
+                for f in &out.module.functions {
+                    println!("native  {}", f.name);
+                }
+                for s in &out.skipped {
+                    println!("skipped {s} (no \"use native\")");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Cmd::Core { file } => {
+            let Some(src) = load(&file) else { return ExitCode::from(2) };
+            let out = zoni_ts::lower(&src);
+            report(&src, &out.diagnostics, false);
+            if out.has_errors() {
+                return ExitCode::FAILURE;
+            }
+            print!("{}", zoni_core::print::module_to_string(&out.module));
+            ExitCode::SUCCESS
+        }
+        Cmd::Run { file, function, args } => {
+            let Some(src) = load(&file) else { return ExitCode::from(2) };
+            let out = zoni_ts::lower(&src);
+            report(&src, &out.diagnostics, false);
+            if out.has_errors() {
+                return ExitCode::FAILURE;
+            }
+            let Some((_, f)) = out.module.function(&function) else {
+                eprintln!("error: no native function named `{function}`");
+                return ExitCode::from(2);
+            };
+            let tys = f.param_tys();
+            if tys.len() != args.len() {
+                eprintln!("error: `{function}` takes {} arguments, got {}", tys.len(), args.len());
+                return ExitCode::from(2);
+            }
+            let mut vals = vec![];
+            for (t, a) in tys.iter().zip(&args) {
+                match parse_arg(t, a) {
+                    Ok(v) => vals.push(v),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            let mut it = Interpreter::new(&out.module);
+            match it.call_by_name(&function, vals) {
+                Ok(v) => {
+                    println!("{}", zoni_interp::display_js(&v));
+                    ExitCode::SUCCESS
+                }
+                Err(t) => {
+                    let (l, c) = src.line_col(t.span.lo);
+                    eprintln!("trap: {} in `{}` at {}:{l}:{c}", t.kind.describe(), t.function, src.name);
+                    ExitCode::from(3)
+                }
+            }
+        }
+    }
+}
+
+fn load(path: &PathBuf) -> Option<SourceFile> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => Some(SourceFile::new(path.display().to_string(), t)),
+        Err(e) => {
+            eprintln!("error: cannot read {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+fn report(src: &SourceFile, diags: &[zoni_core::Diagnostic], json: bool) {
+    for d in diags {
+        if json {
+            println!("{}", d.to_json(src));
+        } else {
+            eprint!("{}", d.render(src));
+        }
+    }
+}
+
+pub fn parse_arg(t: &Ty, a: &str) -> Result<Value, String> {
+    match t {
+        Ty::F64 => parse_js_number(a).map(Value::F64).ok_or_else(|| format!("`{a}` is not a number")),
+        Ty::Bool => match a {
+            "true" => Ok(Value::Bool(true)),
+            "false" => Ok(Value::Bool(false)),
+            _ => Err(format!("`{a}` is not a boolean")),
+        },
+        Ty::Slice(e) if **e == Ty::Int(zoni_core::IntTy::U8) => {
+            let bytes = if let Some(h) = a.strip_prefix("hex:") {
+                decode_hex(h).ok_or_else(|| format!("`{a}` is not valid hex"))?
+            } else if let Some(p) = a.strip_prefix('@') {
+                std::fs::read(p).map_err(|e| format!("cannot read {p}: {e}"))?
+            } else if a == "-" {
+                use std::io::Read;
+                let mut b = vec![];
+                std::io::stdin().read_to_end(&mut b).map_err(|e| e.to_string())?;
+                b
+            } else {
+                return Err(format!("bytes must be `hex:..`, `@file` or `-`, got `{a}`"));
+            };
+            Ok(Value::bytes(&bytes))
+        }
+        other => Err(format!("cannot pass an argument of type {other}")),
+    }
+}
+
+fn decode_hex(h: &str) -> Option<Vec<u8>> {
+    let h: String = h.chars().filter(|c| !c.is_whitespace() && *c != '_').collect();
+    if h.len() % 2 != 0 {
+        return None;
+    }
+    (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).ok()).collect()
+}
+
+fn parse_js_number(a: &str) -> Option<f64> {
+    match a {
+        "NaN" => Some(f64::NAN),
+        "Infinity" => Some(f64::INFINITY),
+        "-Infinity" => Some(f64::NEG_INFINITY),
+        _ => a.parse::<f64>().ok().filter(|_| !a.contains(['i', 'n', 'I', 'N'])),
+    }
+}
