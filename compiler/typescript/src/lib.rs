@@ -200,6 +200,19 @@ struct FnCx {
     loop_depth: u32,
     /// While lowering an `ensures` clause: the type of `result`.
     result_ty: Option<TsTy>,
+    /// Bindings known not to be `undefined` here (TypeScript's narrowing).
+    narrowed: Vec<Narrow>,
+    /// Narrowing established by the statement just lowered, for the rest
+    /// of its block.
+    narrowed_after: Vec<Narrow>,
+}
+
+/// A `number | undefined` binding narrowed to `number` by a test such as
+/// `x !== undefined`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Narrow {
+    Var(VarId),
+    Result,
 }
 
 type TExpr = (Expr, TsTy);
@@ -308,6 +321,8 @@ impl Lowerer<'_> {
             conditional_depth: 0,
             loop_depth: 0,
             result_ty: None,
+            narrowed: vec![],
+            narrowed_after: vec![],
         };
         let mut params = vec![];
         for (p, t) in f.params.items.iter().zip(&sig.params) {
@@ -465,8 +480,11 @@ impl Lowerer<'_> {
         cx.scopes.push(scope);
         let mut out = vec![];
         let mut ok = true;
+        let mark = cx.narrowed.len();
         for s in stmts {
-            match self.stmt(cx, s) {
+            let r = self.stmt(cx, s);
+            cx.narrowed.append(&mut cx.narrowed_after);
+            match r {
                 Some(mut b) => {
                     out.append(&mut cx.pre);
                     out.append(&mut b);
@@ -488,8 +506,63 @@ impl Lowerer<'_> {
                 }
             }
         }
+        cx.narrowed.truncate(mark);
         cx.scopes.pop();
         ok.then_some(out)
+    }
+
+    /// The bindings narrowed to `number` when `e` evaluates to `when`.
+    /// `x === undefined` (`Some((x, true))`) or `x !== undefined`
+    /// (`Some((x, false))`), for a binding that TypeScript narrows: a
+    /// `const`, or `result` in an `ensures` clause.
+    fn narrowings(&mut self, cx: &FnCx, e: &Expression, when: bool) -> Vec<Narrow> {
+        let e = e.without_parentheses();
+        match e {
+            Expression::LogicalExpression(l) if (l.operator == ast::LogicalOperator::And) == when && l.operator != ast::LogicalOperator::Coalesce => {
+                let mut v = self.narrowings(cx, &l.left, when);
+                v.extend(self.narrowings(cx, &l.right, when));
+                v
+            }
+            Expression::UnaryExpression(u) if u.operator == ast::UnaryOperator::LogicalNot => self.narrowings(cx, &u.argument, !when),
+            _ => match self.undefined_test(cx, e) {
+                Some((t, eq)) if eq != when => vec![t],
+                _ => vec![],
+            },
+        }
+    }
+
+    fn undefined_test(&mut self, cx: &FnCx, e: &Expression) -> Option<(Narrow, bool)> {
+        use ast::BinaryOperator as B;
+        let e = e.without_parentheses();
+        let Expression::BinaryExpression(b) = e else { return None };
+        let eq = match b.operator {
+            B::StrictEquality | B::Equality => true,
+            B::StrictInequality | B::Inequality => false,
+            _ => return None,
+        };
+        let is_undef = |x: &Expression| matches!(x.without_parentheses(), Expression::Identifier(id) if id.name == "undefined");
+        let other = if is_undef(&b.right) {
+            &b.left
+        } else if is_undef(&b.left) {
+            &b.right
+        } else {
+            return None;
+        };
+        let Expression::Identifier(id) = other.without_parentheses() else { return None };
+        let name = id.name.as_str();
+        let maybe = |t: TsTy| matches!(t, TsTy::NumberOrUndefined | TsTy::ByteOrUndefined);
+        for scope in cx.scopes.iter().rev() {
+            if let Some(b) = scope.names.get(name) {
+                return (!b.mutable && maybe(b.ty)).then_some((Narrow::Var(b.var), eq));
+            }
+            if scope.pending.contains(name) {
+                return None;
+            }
+        }
+        match (name, cx.result_ty) {
+            ("result", Some(t)) if maybe(t) => Some((Narrow::Result, eq)),
+            _ => None,
+        }
     }
 
     fn sub_block(&mut self, cx: &mut FnCx, s: &Statement) -> Option<Block> {
@@ -531,11 +604,24 @@ impl Lowerer<'_> {
             Statement::IfStatement(i) => {
                 let cond = self.expr(cx, &i.test)?;
                 let cond = self.truthy(cx, cond)?;
-                let then_ = self.sub_block(cx, &i.consequent)?;
+                let (yes, no) = (self.narrowings(cx, &i.test, true), self.narrowings(cx, &i.test, false));
+                let mark = cx.narrowed.len();
+                cx.narrowed.extend(yes.iter().copied());
+                let then_ = self.sub_block(cx, &i.consequent);
+                cx.narrowed.truncate(mark);
+                cx.narrowed.extend(no.iter().copied());
                 let else_ = match &i.alternate {
-                    Some(a) => self.sub_block(cx, a)?,
-                    None => vec![],
+                    Some(a) => self.sub_block(cx, a),
+                    None => Some(vec![]),
                 };
+                cx.narrowed.truncate(mark);
+                let (then_, else_) = (then_?, else_?);
+                // `if (x === undefined) return ..`: `x` is a number after it.
+                if always_exits(&i.consequent) {
+                    cx.narrowed_after.extend(no);
+                } else if i.alternate.as_ref().is_some_and(always_exits) {
+                    cx.narrowed_after.extend(yes);
+                }
                 one(StmtKind::If { cond, then_, else_ })
             }
             Statement::WhileStatement(w) => {
@@ -800,7 +886,8 @@ impl Lowerer<'_> {
                 let shadowed = cx.scopes.iter().any(|s| s.names.contains_key(name) || s.pending.contains(name));
                 if !shadowed {
                     if let (Some(t), "result") = (cx.result_ty, name) {
-                        return Some((Expr::new(ExprKind::Result, t.core(), span), t));
+                        let r = Expr::new(ExprKind::Result, t.core(), span);
+                        return Some(if cx.narrowed.contains(&Narrow::Result) { narrowed(r, t, span) } else { (r, t) });
                     }
                     match name {
                         "undefined" => return Some((Expr::new(ExprKind::Lit(Lit::Unit), Ty::Unit, span), TsTy::Undefined)),
@@ -810,7 +897,8 @@ impl Lowerer<'_> {
                     }
                 }
                 let b = self.lookup(cx, name, id.span)?;
-                Some((Expr::var(b.var, b.ty.core(), span), b.ty))
+                let v = Expr::var(b.var, b.ty.core(), span);
+                Some(if cx.narrowed.contains(&Narrow::Var(b.var)) { narrowed(v, b.ty, span) } else { (v, b.ty) })
             }
             Expression::UnaryExpression(u) => {
                 use ast::UnaryOperator as U;
@@ -846,9 +934,15 @@ impl Lowerer<'_> {
             Expression::ConditionalExpression(c) => {
                 let test = self.expr(cx, &c.test)?;
                 let test = self.truthy(cx, test)?;
+                let (yes, no) = (self.narrowings(cx, &c.test, true), self.narrowings(cx, &c.test, false));
+                let mark = cx.narrowed.len();
                 cx.conditional_depth += 1;
+                cx.narrowed.extend(yes);
                 let a = self.expr(cx, &c.consequent);
+                cx.narrowed.truncate(mark);
+                cx.narrowed.extend(no);
                 let b = self.expr(cx, &c.alternate);
+                cx.narrowed.truncate(mark);
                 cx.conditional_depth -= 1;
                 let (a, b) = (a?, b?);
                 let ty = match (a.1, b.1) {
@@ -960,9 +1054,18 @@ impl Lowerer<'_> {
     fn logical(&mut self, cx: &mut FnCx, l: &ast::LogicalExpression) -> Option<TExpr> {
         let span = sp(l.span);
         let a = self.expr(cx, &l.left)?;
+        // `x !== undefined && ..x..` and `x === undefined || ..x..`.
+        let n = match l.operator {
+            ast::LogicalOperator::And => self.narrowings(cx, &l.left, true),
+            ast::LogicalOperator::Or => self.narrowings(cx, &l.left, false),
+            _ => vec![],
+        };
+        let mark = cx.narrowed.len();
+        cx.narrowed.extend(n);
         cx.conditional_depth += 1;
         let b = self.expr(cx, &l.right);
         cx.conditional_depth -= 1;
+        cx.narrowed.truncate(mark);
         let b = b?;
         match l.operator {
             ast::LogicalOperator::And | ast::LogicalOperator::Or => {
@@ -1389,6 +1492,26 @@ fn new_local(cx: &mut FnCx, name: &str, t: TsTy, mutable: bool, span: Span) -> V
     cx.locals.push(Local { name: name.to_string(), ty: t.core(), mutable, span });
     cx.scopes.last_mut().unwrap().names.insert(name.to_string(), Binding { var: v, ty: t, mutable });
     v
+}
+
+/// A narrowed `number | undefined` read as a `number`. The test that
+/// narrowed it guarantees the value is present.
+fn narrowed(e: Expr, t: TsTy, span: Span) -> TExpr {
+    match t {
+        TsTy::NumberOrUndefined => (Expr::intrinsic(Intrinsic::Unwrap, vec![e], Ty::F64, span), TsTy::Number),
+        TsTy::ByteOrUndefined => (Expr::intrinsic(Intrinsic::JsToNumber, vec![e], Ty::F64, span), TsTy::Number),
+        _ => (e, t),
+    }
+}
+
+/// A statement after which control never continues to the next one.
+fn always_exits(s: &Statement) -> bool {
+    match s {
+        Statement::ReturnStatement(_) | Statement::BreakStatement(_) | Statement::ContinueStatement(_) | Statement::ThrowStatement(_) => true,
+        Statement::BlockStatement(b) => b.body.last().is_some_and(always_exits),
+        Statement::IfStatement(i) => always_exits(&i.consequent) && i.alternate.as_ref().is_some_and(always_exits),
+        _ => false,
+    }
 }
 
 fn new_hidden_local(cx: &mut FnCx, ty: Ty, span: Span) -> VarId {

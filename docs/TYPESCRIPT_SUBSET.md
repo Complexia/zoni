@@ -22,6 +22,8 @@ A function opts in by starting its body with the directive `"use native"`. Every
 | Bytes | `.length`, `bytes[i]`, `bytes.subarray(begin?, end?)` (a view, no copy), `bytes.slice(begin?, end?)` (a copy: an allocation) |
 | Math | `Math.floor`, `Math.trunc`, `Math.abs`, `Math.min(a, b)`, `Math.max(a, b)` |
 | Calls | Other `"use native"` functions in the same file, including recursion |
+| Narrowing | `x !== undefined && ..x..`, `x === undefined \|\| ..x..`, `x !== undefined ? ..x.. : ..`, and `if (x === undefined) return ..` before uses of `x`. These narrow a `const` or, in `ensures`, `result` |
+| Contracts | Directives after `"use native"`: `"requires <expr>"`, `"ensures <expr>"` (with `result`), `"allocations N"`, `"effects { .. }"`, `"panics never"`. `zoni prove` checks them with Z3 under exact IEEE-754 semantics |
 
 ## Rejected (for now)
 
@@ -39,6 +41,12 @@ Strings and template literals, objects, arrays, classes, closures, `null`, BigIn
 | `x ?? d` | `is_some(x) ? x : d`, where `d` runs only if needed |
 | `do { B } while (c)` | `while true { B } step { if !c { break } }`, so `continue` re-tests `c` |
 | Falling off the end of a `number \| undefined` function | `return None` |
+
+## Proofs
+
+`zoni prove file.ts` encodes `number` exactly, as IEEE-754 binary64 in Z3's floating-point theory, together with JavaScript's conversions (`ToInt32`, `ToUint32`, integer-indexed reads, `subarray` clamping, `%` as `fmod`, `Math.min`/`max` with `-0 < +0`). Counterexamples use real doubles (NaN, infinities, `-0`) and are replayed in the interpreter before they are reported.
+
+The encoding keeps a value that is provably an exact integer (|v| ≤ 2^53, never `-0`, possibly NaN behind a flag) in linear integer arithmetic. Byte arithmetic and comparisons, such as the four-byte reader, therefore prove in milliseconds. Floating-point division and products of arbitrary doubles are bit-blasted and can time out (reported as unknown, never as proved). `tests/soundness/ts_numbers.ts` collects the edges.
 
 ## Temporal dead zone
 

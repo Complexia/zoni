@@ -4,7 +4,7 @@
 
 Zoni is a research compiler. It takes individual TypeScript functions that opt in with a `"use native"` directive, translates them into **Zoni Core** (a small language with a precisely defined meaning and a reference interpreter), and compiles Core to standalone native executables. Every result carries a record of what was proved, checked, tested, assumed or left unknown.
 
-It also has `.zn`, a small systems language with contracts for code agents maintain ([docs/ZN.md](docs/ZN.md)). It lowers to the same Core, and `zoni prove` checks its contracts with Z3, replaying every counterexample in the interpreter before calling it a bug. See [examples/ledger](examples/ledger) for a proved credit transfer and three planted mistakes.
+It also has `.zn`, a small systems language with contracts for code agents maintain ([docs/ZN.md](docs/ZN.md)). It lowers to the same Core. `zoni prove` checks contracts in both languages with Z3, including exact IEEE-754 `number` semantics for TypeScript. It replays every counterexample in the interpreter before calling it a bug. See [examples/ledger](examples/ledger) for a proved credit transfer and three planted mistakes.
 
 > Status: early research prototype. Nothing here is production ready. See [docs/STATUS.md](docs/STATUS.md) for what works today and [docs/JOURNAL.md](docs/JOURNAL.md) for the experiment log.
 

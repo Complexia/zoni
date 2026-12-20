@@ -20,8 +20,10 @@
 //!
 //! The encoding is sound with respect to the reference interpreter for the
 //! supported fragment (integers, bools, structs, options, byte slices).
-//! Functions using `f64` are reported as unsupported.
+//! `f64` is encoded exactly in Z3's FloatingPoint theory (`fp.rs`), with
+//! JavaScript's number conversions. Slices of non-integers are unsupported.
 
+pub mod fp;
 pub mod z3;
 
 use std::collections::{BTreeSet, HashMap};
@@ -138,7 +140,7 @@ pub fn prove_module(m: &Module, opts: &Options) -> Vec<FnProof> {
 pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
     let f = &m.functions[fid as usize];
     let mut proof = FnProof { name: f.name.clone(), span: f.span, unsupported: None, vacuous: false, obligations: vec![], assumed: vec![] };
-    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid] };
+    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new() };
     // Parameters.
     let mut env: Env = vec![None; f.locals.len()];
     let mut param_vals = vec![];
@@ -156,6 +158,7 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
         cx.assert(&t);
         pre = and(&pre, &t);
     }
+    let requires = pre.clone();
     let flows = cx.block(&mut frame, &f.body, "true".into());
     let mut rets = flows.ret;
     if let Some(n) = flows.normal {
@@ -203,19 +206,40 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
             return proof;
         }
     };
-    z.send(&cx.s);
-    proof.vacuous = z.check() == z3::Sat::Unsat;
     let mut obs = std::mem::take(&mut cx.obs);
     dedup(&mut obs);
+    let slicer = Slicer::new(&cx.s);
+    // Vacuity: the precondition (with the facts it depends on) is unsatisfiable.
+    if !obs.is_empty() && requires != "true" {
+        z.send("(push 1)");
+        z.send(&slicer.slice(&[&requires]));
+        z.send(&format!("(assert {requires})"));
+        proof.vacuous = z.check() == z3::Sat::Unsat;
+        z.send("(pop 1)");
+    }
     for ob in &mut obs {
-        if proof.vacuous {
+        if proof.vacuous || slicer.conjunct_of(&ob.cond, &ob.reach) {
             ob.status = Status::Proved;
             continue;
         }
+        // First the obligation's cone of influence; the full context only
+        // if that is not enough. Dropping facts is sound: it can only turn
+        // a proof into a failure.
+        let sliced = slicer.slice(&[&ob.reach, &ob.cond]);
         z.send("(push 1)");
+        z.send(&sliced);
         z.send(&format!("(assert {})", ob.reach));
         z.send(&format!("(assert (not {}))", ob.cond));
-        ob.status = match z.check() {
+        let mut answer = z.check();
+        if answer == z3::Sat::Sat && sliced.len() < cx.s.len() {
+            z.send("(pop 1)");
+            z.send("(push 1)");
+            z.send(&cx.s);
+            z.send(&format!("(assert {})", ob.reach));
+            z.send(&format!("(assert (not {}))", ob.cond));
+            answer = z.check();
+        }
+        ob.status = match answer {
             z3::Sat::Unsat => Status::Proved,
             z3::Sat::Unknown => Status::Unknown,
             z3::Sat::Sat => {
@@ -225,10 +249,16 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
                 for v in &param_vals {
                     int_leaves(v, &mut leaves);
                 }
-                let small = and_all(leaves.iter().map(|x| format!("(and (<= (- 1000) {x}) (<= {x} 1000))")).collect());
+                let small = |b: u32| and_all(leaves.iter().map(|x| format!("(and (<= (- {b}) {x}) (<= {x} {b}))")).collect());
                 z.send("(push 1)");
-                z.send(&format!("(assert {small})"));
-                let minimized = z.check() == z3::Sat::Sat;
+                z.send(&format!("(assert {})", small(16)));
+                let mut minimized = z.check() == z3::Sat::Sat;
+                if !minimized {
+                    z.send("(pop 1)");
+                    z.send("(push 1)");
+                    z.send(&format!("(assert {})", small(1000)));
+                    minimized = z.check() == z3::Sat::Sat;
+                }
                 let show = |a: &Vec<zoni_interp::Value>| -> Vec<String> {
                     a.iter()
                         .zip(&f.params)
@@ -285,6 +315,117 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
     proof
 }
 
+/// The facts each symbol depends on, for solving an obligation against only
+/// its cone of influence.
+struct Slicer<'a> {
+    lines: Vec<&'a str>,
+    /// Symbols mentioned by each line.
+    syms: Vec<Vec<&'a str>>,
+    /// The line declaring each symbol and the line defining it, if any.
+    decl: HashMap<&'a str, usize>,
+    def: HashMap<&'a str, usize>,
+    /// Non-definition facts mentioning each symbol.
+    facts: HashMap<&'a str, Vec<usize>>,
+}
+
+fn symbols(t: &str) -> Vec<&str> {
+    t.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|w| w.contains('!')).collect()
+}
+
+impl<'a> Slicer<'a> {
+    fn new(s: &'a str) -> Slicer<'a> {
+        let lines: Vec<&str> = s.lines().collect();
+        let mut sl = Slicer { syms: vec![], decl: HashMap::new(), def: HashMap::new(), facts: HashMap::new(), lines: vec![] };
+        for (i, l) in lines.iter().enumerate() {
+            let syms = symbols(l);
+            if let Some(rest) = l.strip_prefix("(declare-const ") {
+                if let Some(name) = rest.split_whitespace().next() {
+                    sl.decl.insert(name, i);
+                }
+            } else if let Some(name) = l.strip_prefix("(assert (= ").and_then(|r| r.split_whitespace().next()).filter(|n| n.contains('!') && !sl.def.contains_key(n)) {
+                sl.def.insert(name, i);
+            } else {
+                for &x in &syms {
+                    sl.facts.entry(x).or_default().push(i);
+                }
+            }
+            sl.syms.push(syms);
+        }
+        sl.lines = lines;
+        sl
+    }
+
+    /// The declarations and facts the terms depend on, in their original order.
+    fn slice(&self, terms: &[&str]) -> String {
+        let mut keep = BTreeSet::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut work: Vec<&str> = terms.iter().flat_map(|t| symbols(t)).collect();
+        while let Some(x) = work.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            let lines = self.decl.get(x).into_iter().chain(self.def.get(x)).copied().chain(self.facts.get(x).into_iter().flatten().copied());
+            for i in lines {
+                if keep.insert(i) {
+                    work.extend(self.syms[i].iter().copied());
+                }
+            }
+        }
+        let mut out = String::new();
+        for i in keep {
+            out.push_str(self.lines[i]);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Whether `c` is syntactically one of the conjuncts of `reach`,
+    /// looking through named definitions.
+    fn conjunct_of(&self, c: &str, reach: &str) -> bool {
+        let mut work = vec![reach.to_string()];
+        let mut steps = 0;
+        while let Some(t) = work.pop() {
+            steps += 1;
+            if t == c || steps > 64 {
+                return t == c;
+            }
+            if let Some(inner) = t.strip_prefix("(and ").and_then(|r| r.strip_suffix(')')) {
+                work.extend(top_level_args(inner));
+            } else if let Some(&i) = self.def.get(t.as_str()) {
+                let l = self.lines[i];
+                if let Some(body) = l.strip_prefix(&format!("(assert (= {t} ")).and_then(|r| r.strip_suffix("))")) {
+                    work.push(body.to_string());
+                }
+            }
+        }
+        false
+    }
+}
+
+fn top_level_args(s: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut depth = 0;
+    let mut cur = String::new();
+    for ch in s.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if ch.is_whitespace() && depth == 0 {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 fn dedup(obs: &mut Vec<Obligation>) {
     let mut seen = std::collections::HashSet::new();
     obs.retain(|o| seen.insert((format!("{:?}", o.kind), o.span, o.reach.clone(), o.cond.clone())));
@@ -297,6 +438,13 @@ enum SVal {
     Unit,
     Bool(String),
     Int(String),
+    /// An IEEE binary64 term.
+    F64(String),
+    /// An `f64` known to be NaN when `nan` holds and otherwise exactly the
+    /// integer `int`, with `lo <= int <= hi` and `|lo|, |hi| <= 2^53`. It is
+    /// never `-0`. Arithmetic on these stays in linear integer arithmetic;
+    /// they become `Float64` terms only when they meet one.
+    Num { nan: String, int: String, lo: i128, hi: i128 },
     Struct(Vec<SVal>),
     Opt(String, Box<SVal>),
     Slice { arr: String, off: String, len: String },
@@ -315,6 +463,19 @@ impl SVal {
             _ => "0".into(),
         }
     }
+    fn f64(&self) -> String {
+        match self {
+            SVal::F64(x) => x.clone(),
+            SVal::Num { nan, int, .. } => {
+                let v = fp::from_int(int);
+                match nan.as_str() {
+                    "false" => v,
+                    _ => format!("(ite {nan} {} {v})", fp::nan()),
+                }
+            }
+            _ => fp::zero(),
+        }
+    }
 }
 
 fn ite(c: &str, a: &SVal, b: &SVal) -> SVal {
@@ -327,6 +488,14 @@ fn ite(c: &str, a: &SVal, b: &SVal) -> SVal {
     match (a, b) {
         (SVal::Bool(x), SVal::Bool(y)) => SVal::Bool(if x == y { x.clone() } else { format!("(ite {c} {x} {y})") }),
         (SVal::Int(x), SVal::Int(y)) => SVal::Int(if x == y { x.clone() } else { format!("(ite {c} {x} {y})") }),
+        (SVal::F64(x), SVal::F64(y)) => SVal::F64(if x == y { x.clone() } else { format!("(ite {c} {x} {y})") }),
+        (SVal::Num { nan: n1, int: i1, lo: l1, hi: h1 }, SVal::Num { nan: n2, int: i2, lo: l2, hi: h2 }) => SVal::Num {
+            nan: if n1 == n2 { n1.clone() } else { format!("(ite {c} {n1} {n2})") },
+            int: if i1 == i2 { i1.clone() } else { format!("(ite {c} {i1} {i2})") },
+            lo: *l1.min(l2),
+            hi: *h1.max(h2),
+        },
+        (SVal::Num { .. } | SVal::F64(_), SVal::Num { .. } | SVal::F64(_)) => SVal::F64(format!("(ite {c} {} {})", a.f64(), b.f64())),
         (SVal::Struct(xs), SVal::Struct(ys)) => SVal::Struct(xs.iter().zip(ys).map(|(x, y)| ite(c, x, y)).collect()),
         (SVal::Opt(sx, vx), SVal::Opt(sy, vy)) => {
             SVal::Opt(if sx == sy { sx.clone() } else { format!("(ite {c} {sx} {sy})") }, Box::new(ite(c, vx, vy)))
@@ -424,6 +593,8 @@ struct Cx<'m> {
     inline_depth: u32,
     assumed: BTreeSet<String>,
     stack: Vec<FnId>,
+    /// Integer names defined from a bit-vector term (see `bv_of`).
+    bvs: HashMap<String, String>,
 }
 
 impl<'m> Cx<'m> {
@@ -431,6 +602,30 @@ impl<'m> Cx<'m> {
         if self.unsupported.is_none() {
             self.unsupported = Some(why.into());
         }
+    }
+
+    /// `x` as a bit-vector: the bit-vector it was computed from, when it
+    /// came out of a bitwise operation, so chains stay in bit-vectors.
+    fn bv_of(&mut self, t: IntTy, x: &str) -> String {
+        match self.bvs.get(x) {
+            Some(b) => b.clone(),
+            None => to_bv(t, x),
+        }
+    }
+
+    fn int_of_bv(&mut self, t: IntTy, b: &str) -> SVal {
+        let b = self.define(&format!("(_ BitVec {})", t.bits()), b, "bv");
+        let i = self.define("Int", &from_bv(t, &b), "i");
+        self.bvs.insert(i.clone(), b);
+        SVal::Int(i)
+    }
+
+    /// A shift by a constant `k < bits`, wrapping like the interpreter.
+    fn shift_bv(&mut self, t: IntTy, left: bool, x: &str, k: i128) -> SVal {
+        let b = self.bv_of(t, x);
+        let n = t.bits();
+        let f = if left { "bvshl" } else if t.signed() { "bvashr" } else { "bvlshr" };
+        self.int_of_bv(t, &format!("({f} {b} (_ bv{k} {n}))"))
     }
 
     fn assert(&mut self, t: &str) {
@@ -461,6 +656,8 @@ impl<'m> Cx<'m> {
         match v {
             SVal::Int(t) => SVal::Int(self.define("Int", &t, hint)),
             SVal::Bool(t) => SVal::Bool(self.define("Bool", &t, hint)),
+            SVal::F64(t) => SVal::F64(self.define(fp::SORT, &t, hint)),
+            SVal::Num { nan, int, lo, hi } => SVal::Num { nan: self.define("Bool", &nan, hint), int: self.define("Int", &int, hint), lo, hi },
             SVal::Struct(fs) => SVal::Struct(fs.into_iter().map(|x| self.name_val(x, hint)).collect()),
             SVal::Opt(s, v) => {
                 let s = self.define("Bool", &s, hint);
@@ -486,10 +683,7 @@ impl<'m> Cx<'m> {
                 self.assert(&in_range(*it, &x));
                 SVal::Int(x)
             }
-            Ty::F64 => {
-                self.unsupported("f64 values are not supported by the prover yet");
-                SVal::Int("0".into())
-            }
+            Ty::F64 => SVal::F64(self.sym(fp::SORT, hint)),
             Ty::Struct(id) => {
                 let fields = self.m.structs[*id as usize].fields.clone();
                 SVal::Struct(fields.iter().map(|(n, ft)| self.fresh(ft, &format!("{hint}.{n}"))).collect())
@@ -515,7 +709,8 @@ impl<'m> Cx<'m> {
         match t {
             Ty::Unit => SVal::Unit,
             Ty::Bool => SVal::Bool("false".into()),
-            Ty::Int(_) | Ty::F64 => SVal::Int("0".into()),
+            Ty::Int(_) => SVal::Int("0".into()),
+            Ty::F64 => num_lit(0),
             Ty::Struct(id) => SVal::Struct(self.m.structs[*id as usize].fields.iter().map(|(_, ft)| self.default(ft)).collect()),
             Ty::Option(inner) => SVal::Opt("false".into(), Box::new(self.default(inner))),
             Ty::Slice(_) | Ty::Vec(_) => SVal::Slice { arr: "((as const (Array Int Int)) 0)".into(), off: "0".into(), len: "0".into() },
@@ -703,10 +898,8 @@ impl<'m> Cx<'m> {
                 Lit::Unit => SVal::Unit,
                 Lit::Bool(b) => SVal::Bool(b.to_string()),
                 Lit::Int(v) => SVal::Int(lit(*v)),
-                Lit::F64(_) => {
-                    self.unsupported("f64 values are not supported by the prover yet");
-                    SVal::Int("0".into())
-                }
+                Lit::F64(v) if v.trunc() == *v && v.abs() <= EXACT as f64 && !(*v == 0.0 && v.is_sign_negative()) => num_lit(*v as i128),
+                Lit::F64(v) => SVal::F64(fp::lit(*v)),
             },
             ExprKind::Var(v) => fr.env[*v as usize].clone().unwrap_or_else(|| self.default(&e.ty)),
             ExprKind::Old(v) => fr.entry[*v as usize].clone().unwrap_or_else(|| self.default(&e.ty)),
@@ -722,10 +915,18 @@ impl<'m> Cx<'m> {
                         }
                         SVal::Int(r)
                     }
-                    (UnOp::BitNot, Ty::Int(t)) => SVal::Int(from_bv(*t, &format!("(bvnot {})", to_bv(*t, &x.int())))),
+                    (UnOp::BitNot, Ty::Int(t)) => {
+                        let b = self.bv_of(*t, &x.int());
+                        self.int_of_bv(*t, &format!("(bvnot {b})"))
+                    }
+                    (UnOp::Neg, Ty::F64) => match x {
+                        // `-0` is not an integer here: only when 0 is excluded.
+                        SVal::Num { nan, int, lo, hi } if lo > 0 || hi < 0 => SVal::Num { nan, int: format!("(- {int})"), lo: -hi, hi: -lo },
+                        x => SVal::F64(fp::neg(&x.f64())),
+                    },
                     _ => {
-                        self.unsupported("f64 negation");
-                        SVal::Int("0".into())
+                        self.unsupported(format!("`{op:?}` on {}", e.ty));
+                        self.default(&e.ty)
                     }
                 }
             }
@@ -798,9 +999,24 @@ impl<'m> Cx<'m> {
                         }
                         x
                     }
+                    // Lengths are below 2^53, so exact.
+                    (Ty::Int(_), Ty::F64) if matches!(a.kind, ExprKind::Len(_)) => SVal::Num { nan: "false".into(), int: x.int(), lo: 0, hi: MAX_SLICE },
+                    (Ty::Int(it), Ty::F64) => int_to_num("false", &x.int(), *it),
+                    (Ty::F64, Ty::Int(t)) if matches!(x, SVal::Num { .. }) => {
+                        let SVal::Num { nan, int, .. } = x else { unreachable!() };
+                        self.ob(fr, ObKind::Cast, sp, reach, and(&not(&nan), &in_range(*t, &int)));
+                        SVal::Int(int)
+                    }
+                    (Ty::F64, Ty::Int(t)) => {
+                        let v = self.define(fp::SORT, &x.f64(), "cast");
+                        self.ob(fr, ObKind::Cast, sp, reach, fp::cast_ok(&v, &lit(t.min_value()), &lit(t.max_value())));
+                        let r = self.define("Int", &fp::to_int(&v), "cast");
+                        SVal::Int(r)
+                    }
+                    (Ty::F64, Ty::F64) => x,
                     _ => {
-                        self.unsupported("conversions involving f64 are not supported by the prover yet");
-                        SVal::Int("0".into())
+                        self.unsupported(format!("conversion from {} to {}", a.ty, e.ty));
+                        self.default(&e.ty)
                     }
                 }
             }
@@ -836,8 +1052,20 @@ impl<'m> Cx<'m> {
         let xv = self.expr_m(fr, a, reach, math);
         let yv = self.expr_m(fr, b, reach, math);
         if a.ty == Ty::F64 {
-            self.unsupported("f64 arithmetic is not supported by the prover yet");
-            return SVal::Bool("false".into());
+            if let Some(r) = num_binary(op, &xv, &yv) {
+                return self.name_val(r, "n");
+            }
+            let (x, y) = (xv.f64(), yv.f64());
+            let sym = op.symbol();
+            if op.is_comparison() {
+                return SVal::Bool(fp::cmp(sym, &x, &y));
+            }
+            if !matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem) {
+                self.unsupported(format!("`{sym}` on f64"));
+                return self.default(ty);
+            }
+            let r = fp::arith(sym, &x, &y);
+            return SVal::F64(self.define(fp::SORT, &r, "f"));
         }
         if op.is_comparison() {
             let r = match (&xv, &yv) {
@@ -885,11 +1113,15 @@ impl<'m> Cx<'m> {
                     BinOp::BitOr => "bvor",
                     _ => "bvxor",
                 };
-                return SVal::Int(from_bv(t, &format!("({f} {} {})", to_bv(t, &x), to_bv(t, &y))));
+                let (bx, by) = (self.bv_of(t, &x), self.bv_of(t, &y));
+                return self.int_of_bv(t, &format!("({f} {bx} {by})"));
             }
             BinOp::Shl | BinOp::Shr => {
                 { // also in contracts: well-definedness
                     self.ob(fr, ObKind::Shift, sp, reach, format!("(and (<= 0 {y}) (< {y} {}))", t.bits()));
+                }
+                if let Some(k) = z3::parse_int(&y).filter(|k| (0..t.bits() as i128).contains(k)) {
+                    return self.shift_bv(t, op == BinOp::Shl, &x, k);
                 }
                 let p = pow2(&y, t.bits());
                 return SVal::Int(if op == BinOp::Shl { wrap(t, &format!("(* {x} {p})")) } else { format!("(div {x} {p})") });
@@ -920,6 +1152,9 @@ impl<'m> Cx<'m> {
             }
             WrappingShl | WrappingShr => {
                 let t = it.unwrap();
+                if let Some(k) = z3::parse_int(&vals[1].int()) {
+                    return self.shift_bv(t, i == WrappingShl, &vals[0].int(), k.rem_euclid(t.bits() as i128));
+                }
                 let amt = format!("(mod {} {})", vals[1].int(), t.bits());
                 let p = pow2(&amt, t.bits());
                 SVal::Int(if i == WrappingShl { wrap(t, &format!("(* {} {p})", vals[0].int())) } else { format!("(div {} {p})", vals[0].int()) })
@@ -961,9 +1196,89 @@ impl<'m> Cx<'m> {
                 let x = vals[0].int();
                 SVal::Int(format!("(ite (and (<= 65 {x}) (<= {x} 90)) (+ {x} 32) {x})"))
             }
-            JsIndex | JsToNumber | JsToInt32 | JsToUint32 | JsSubarray | F64Floor | F64Trunc | F64Abs | F64Min | F64Max => {
-                self.unsupported(format!("`{}` (JavaScript number semantics) is not supported by the prover yet", i.name()));
-                self.default(ty)
+            JsIndex => {
+                let SVal::Slice { arr, off, len } = &vals[0] else { return self.default(ty) };
+                let (ok, k) = match &vals[1] {
+                    SVal::Num { nan, int, .. } => (format!("(and {} (<= 0 {int}) (< {int} {len}))", not(nan)), int.clone()),
+                    v => {
+                        let x = self.define(fp::SORT, &v.f64(), "idx");
+                        fp::index(&x, len)
+                    }
+                };
+                let ok = self.define("Bool", &ok, "inb");
+                let r = self.sym("Int", "elem");
+                self.assert(&format!("(= {r} (select {arr} (+ {off} {k})))"));
+                if let Ty::Option(t) = ty {
+                    if let Ty::Int(it) = **t {
+                        self.assert(&in_range(it, &r));
+                    }
+                }
+                SVal::Opt(ok, Box::new(SVal::Int(r)))
+            }
+            JsToNumber => match &vals[0] {
+                SVal::Opt(s, v) => match args[0].ty.clone() {
+                    Ty::Option(t) if matches!(*t, Ty::Int(_)) => int_to_num(&not(s), &v.int(), t.as_int().unwrap()),
+                    _ => SVal::F64(format!("(ite {s} {} {})", fp::from_int(&v.int()), fp::nan())),
+                },
+                _ => SVal::F64(fp::nan()),
+            },
+            JsToInt32 | JsToUint32 if matches!(vals[0], SVal::Num { .. }) => {
+                let SVal::Num { nan, int, lo, hi } = &vals[0] else { unreachable!() };
+                let (lo, hi) = (*lo, *hi);
+                let r = if let Some(v) = z3::parse_int(int) {
+                    let u = v.rem_euclid(1 << 32);
+                    lit(if i == JsToInt32 && u >= 1 << 31 { u - (1 << 32) } else { u })
+                } else if (i == JsToInt32 && lo >= -(1 << 31) && hi < 1 << 31) || (i == JsToUint32 && lo >= 0 && hi < 1 << 32) {
+                    // Already in range: the conversion is the identity.
+                    int.clone()
+                } else {
+                    let u = format!("(mod {int} 4294967296)");
+                    if i == JsToInt32 { format!("(let ((u {u})) (ite (>= u 2147483648) (- u 4294967296) u))") } else { u }
+                };
+                if nan == "false" {
+                    return SVal::Int(r);
+                }
+                SVal::Int(self.define("Int", &format!("(ite {nan} 0 {r})"), "int32"))
+            }
+            JsToInt32 | JsToUint32 => {
+                let x = self.define(fp::SORT, &vals[0].f64(), "num");
+                let r = if i == JsToInt32 { fp::to_int32(&x) } else { fp::to_uint32(&x) };
+                SVal::Int(self.define("Int", &r, "int32"))
+            }
+            JsSubarray => {
+                let SVal::Slice { arr, off, len } = &vals[0] else { return self.default(ty) };
+                let len = self.define("Int", len, "len");
+                let clamp = |v: &SVal| match v {
+                    SVal::Num { nan, int, .. } => {
+                        format!("(ite {nan} 0 (ite (< {int} 0) (ite (< (+ {len} {int}) 0) 0 (+ {len} {int})) (ite (> {int} {len}) {len} {int})))")
+                    }
+                    v => fp::clamp_relative(&v.f64(), &len),
+                };
+                let lo = self.define("Int", &clamp(&vals[1]), "lo");
+                let hi = self.define("Int", &clamp(&vals[2]), "hi");
+                let hi = format!("(ite (< {hi} {lo}) {lo} {hi})");
+                SVal::Slice { arr: arr.clone(), off: format!("(+ {off} {lo})"), len: format!("(- {hi} {lo})") }
+            }
+            F64Floor | F64Trunc if matches!(vals[0], SVal::Num { .. }) => vals[0].clone(),
+            F64Abs => match &vals[0] {
+                SVal::Num { nan, int, lo, hi } => {
+                    let (lo2, hi2) = if *lo >= 0 { (*lo, *hi) } else if *hi <= 0 { (-hi, -lo) } else { (0, (-lo).max(*hi)) };
+                    SVal::Num { nan: nan.clone(), int: format!("(ite (< {int} 0) (- {int}) {int})"), lo: lo2, hi: hi2 }
+                }
+                v => SVal::F64(fp::abs(&v.f64())),
+            },
+            F64Floor => SVal::F64(fp::floor(&vals[0].f64())),
+            F64Trunc => SVal::F64(fp::trunc(&vals[0].f64())),
+            F64Min | F64Max if matches!((&vals[0], &vals[1]), (SVal::Num { .. }, SVal::Num { .. })) => {
+                let (SVal::Num { nan: n1, int: x, lo: l1, hi: h1 }, SVal::Num { nan: n2, int: y, lo: l2, hi: h2 }) = (&vals[0], &vals[1]) else { unreachable!() };
+                let max = i == F64Max;
+                let pick = if max { format!("(ite (> {x} {y}) {x} {y})") } else { format!("(ite (< {x} {y}) {x} {y})") };
+                let (lo, hi) = if max { (*l1.max(l2), *h1.max(h2)) } else { (*l1.min(l2), *h1.min(h2)) };
+                SVal::Num { nan: or(n1, n2), int: pick, lo, hi }
+            }
+            F64Min | F64Max => {
+                let (x, y) = (self.define(fp::SORT, &vals[0].f64(), "a"), self.define(fp::SORT, &vals[1].f64(), "b"));
+                SVal::F64(fp::min_max(i == F64Max, &x, &y))
             }
         }
     }
@@ -1035,6 +1350,57 @@ impl<'m> Cx<'m> {
         let finals = finals.into_iter().map(|v| self.name_val(v, "final")).collect();
         (result, finals)
     }
+}
+
+/// Integers up to 2^53 are exactly representable as `f64`.
+const EXACT: i128 = 1 << 53;
+
+fn num_lit(v: i128) -> SVal {
+    SVal::Num { nan: "false".into(), int: lit(v), lo: v, hi: v }
+}
+
+/// An integer of type `t` as an `f64` (NaN when `nan`).
+fn int_to_num(nan: &str, x: &str, t: IntTy) -> SVal {
+    let (lo, hi) = (t.min_value(), t.max_value());
+    if lo >= -EXACT && hi <= EXACT {
+        SVal::Num { nan: nan.into(), int: x.into(), lo, hi }
+    } else {
+        let v = fp::from_int(x);
+        SVal::F64(if nan == "false" { v } else { format!("(ite {nan} {} {v})", fp::nan()) })
+    }
+}
+
+/// `f64` arithmetic and comparisons on exact integers, when the result is
+/// still an exact integer that is not `-0`. `None` means: use `Float64`.
+fn num_binary(op: BinOp, a: &SVal, b: &SVal) -> Option<SVal> {
+    let (SVal::Num { nan: na, int: x, lo: l1, hi: h1 }, SVal::Num { nan: nb, int: y, lo: l2, hi: h2 }) = (a, b) else { return None };
+    let (l1, h1, l2, h2) = (*l1, *h1, *l2, *h2);
+    let nan = or(na, nb);
+    let ok = not(&nan);
+    let cmp = |o: &str| SVal::Bool(and(&ok, &format!("({o} {x} {y})")));
+    let (int, lo, hi) = match op {
+        BinOp::Eq => return Some(cmp("=")),
+        BinOp::Ne => return Some(SVal::Bool(or(&nan, &format!("(not (= {x} {y}))")))),
+        BinOp::Lt => return Some(cmp("<")),
+        BinOp::Le => return Some(cmp("<=")),
+        BinOp::Gt => return Some(cmp(">")),
+        BinOp::Ge => return Some(cmp(">=")),
+        // Neither side is -0, so neither is the sum or difference.
+        BinOp::Add => (format!("(+ {x} {y})"), l1 + l2, h1 + h2),
+        BinOp::Sub => (format!("(- {x} {y})"), l1 - h2, h1 - l2),
+        // A zero product is -0 when the other side is negative.
+        BinOp::Mul if (l1 >= 0 && l2 >= 0) || ((l1 > 0 || h1 < 0) && (l2 > 0 || h2 < 0)) => {
+            let ps = [l1 * l2, l1 * h2, h1 * l2, h1 * h2];
+            (format!("(* {x} {y})"), *ps.iter().min().unwrap(), *ps.iter().max().unwrap())
+        }
+        // fmod of a non-negative dividend by a non-zero divisor.
+        BinOp::Rem if l1 >= 0 && (l2 > 0 || h2 < 0) => {
+            let m = l2.abs().max(h2.abs());
+            (format!("(mod {x} {y})"), 0, h1.min(m - 1))
+        }
+        _ => return None,
+    };
+    (lo >= -EXACT && hi <= EXACT).then(|| SVal::Num { nan, int, lo, hi })
 }
 
 fn int_leaves(v: &SVal, out: &mut Vec<String>) {
@@ -1181,6 +1547,14 @@ fn model_value(z: &mut z3::Z3, m: &Module, t: &Ty, v: &SVal) -> Option<zoni_inte
         (Ty::Unit, _) => Value::Unit,
         (Ty::Bool, SVal::Bool(b)) => Value::Bool(z.values(std::slice::from_ref(b)).first()? == "true"),
         (Ty::Int(_), SVal::Int(x)) => Value::Int(z3::parse_int(z.values(std::slice::from_ref(x)).first()?)?),
+        (Ty::F64, SVal::Num { nan, int, .. }) => {
+            let v = z.values(&[nan.clone(), int.clone()]);
+            if v.first()? == "true" { Value::F64(f64::NAN) } else { Value::F64(z3::parse_int(v.get(1)?)? as f64) }
+        }
+        (Ty::F64, SVal::F64(x)) => {
+            let v = z.values(&[format!("(fp.isNaN {x})"), format!("(fp.to_ieee_bv {x})")]);
+            if v.first()? == "true" { Value::F64(f64::NAN) } else { Value::F64(fp::parse_bits(v.get(1)?)?) }
+        }
         (Ty::Struct(id), SVal::Struct(fs)) => {
             let defs = m.structs[*id as usize].fields.clone();
             let mut vals = vec![];
@@ -1305,6 +1679,9 @@ pub fn show_result(m: &Module, f: &Function, v: &zoni_interp::Value) -> String {
                 },
             };
         }
+    }
+    if f.origin == zoni_core::ir::Origin::TypeScript {
+        return zoni_interp::display_js(v);
     }
     show_typed(m, &f.ret, v)
 }

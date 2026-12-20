@@ -135,3 +135,36 @@ The lower-severity findings were also addressed:
 **Regression tests.** Each repro is in `tests/soundness/` with a per-function expectation (`proved`, `refuted` or `unproved`), checked by `soundness_regressions`. The frontend repro is `tests/reject/zn_sibling_write.zn`.
 
 **Lesson.** All seven bugs were in path handling: what holds where, and which writes happen on which path. The ledger, `headers.zn` and the loop suite never exercised these paths, so none of them caught the bugs. Adversarial review found them in one pass. It should be repeated after any change to the encoding.
+
+## 2026-12-20 · E9: Z3 evidence for TypeScript numbers
+
+**Hypothesis.** TypeScript contracts can be proved or refuted under exact JavaScript number semantics, fast enough for byte-level code.
+
+**Encoding.** `number` is an IEEE-754 binary64 term (`Float64`). JavaScript's conversions are written out: `ToInt32`/`ToUint32`, integer-indexed reads (where `-0` reads element 0), `subarray` clamping, `%` as exact `fmod` (IEEE remainder corrected by one divisor), and `Math.min`/`max` with NaN propagation and `-0 < +0`. A unit test runs every operation on 25 edge values (NaN, ±0, ±∞, subnormals, 2^53+1, …) and compares each result with the interpreter bit for bit: about 8,000 checks.
+
+**First result.** Everything encoded, but the four-byte reader timed out. Every byte went through a bit-blasted int→float conversion and float multiplication.
+
+**Change.** A value that is provably an exact integer is kept in linear integer arithmetic:
+- The value has a static interval within ±2^53.
+- It is never `-0`.
+- It may be NaN behind a boolean flag, which is how an out-of-range `bytes[i]` reads.
+
+`+ - * %` stay exact when the interval allows and no `-0` can arise. For example, a product with a possibly negative factor that can be zero falls back to floats. Results of bitwise operations keep their bit-vector form, so `(b0 << 24) | (b1 << 16) | …` never crosses Z3's weak `int2bv` bridge. Two more changes support this:
+- Obligations are solved against their cone of influence first. The full context is used only if the slice is satisfiable.
+- An obligation that is a conjunct of its own path condition is discharged without the solver.
+
+**TypeScript narrowing.** `result !== undefined && result >= 0` did not type-check. The frontend now narrows `const` bindings and `result` after `!== undefined` / `=== undefined` tests, in `&&`, `||`, `?:`, `if`, and after an `if (x === undefined) return`.
+
+**Result** (`tests/soundness/ts_numbers.ts`):
+
+| Function | Claim | Result |
+| --- | --- | --- |
+| `readLength` | 4+ bytes give an integer in [0, 2^32−1]; fewer give `undefined` | proved |
+| `readLengthSigned` | the same with `\|` and `<<` | refuted: `bytes = bf 43 23 e7` returns −1086118937 |
+| `mid(lo, hi)` | `lo <= result <= hi` | refuted: `lo = hi = −∞` returns NaN |
+| `clampByte(x)` | result in [0, 255] | refuted: `x = NaN` passes both guards |
+| `clampByteFixed` | the same with `!(x >= 0)` | proved |
+| `doubled` | even, after early-return narrowing | proved |
+| `1 / (bytes[0] * -1)` | never −∞ | not proved (unknown: FP division). The integer shortcut would have wrongly proved it, because `0 * −1` is `−0` |
+
+**Caveats.** FP division and products of arbitrary doubles are bit-blasted and often time out. TypeScript has no loop-invariant syntax, so loops over `number` counters lose their facts.

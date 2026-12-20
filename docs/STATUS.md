@@ -12,7 +12,7 @@ Last updated 2026-12-20.
 | Differential testing | `zoni diff` across Node, Core, lowered Core and native |
 | C backend → native executable | Working, unverified |
 | Effects, allocation budgets | Working: `zoni verify`, call-path diagnostics, evidence report |
-| SMT proofs | Working for integer code: `zoni prove` (Z3), with loop invariants, modular calls, small counterexamples and replay in the interpreter. `f64` is not encoded yet |
+| SMT proofs | Working: `zoni prove` (Z3), with loop invariants (`.zn`), modular calls, small counterexamples and replay in the interpreter. `f64` is exact IEEE-754 with JavaScript conversions. Exact-integer values stay in linear arithmetic. FP division can time out. TypeScript has no loop-invariant syntax yet |
 | Evidence freshness | Working: `zoni verify --save`, `zoni evidence` |
 | Rattle backend | Waiting on the Rattle bootstrap (Bazel, several hours) |
 

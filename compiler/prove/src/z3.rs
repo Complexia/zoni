@@ -2,13 +2,34 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub struct Z3 {
-    child: Child,
+    child: Arc<Mutex<Child>>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
-    /// Everything sent, for `--smt` dumps.
+    /// Every declaration, assertion and scope change sent, for `--smt`
+    /// dumps and for restarting after a hard timeout.
     pub transcript: String,
+    path: String,
+    timeout_ms: u32,
+}
+
+fn spawn(path: &str, timeout_ms: u32) -> std::io::Result<(Child, ChildStdin, BufReader<ChildStdout>)> {
+    let mut child = Command::new(path).args(["-in", "-smt2"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    for cmd in [
+        "(set-option :print-success false)".to_string(),
+        "(set-option :produce-models true)".to_string(),
+        format!("(set-option :timeout {timeout_ms})"),
+        "(set-logic ALL)".to_string(),
+    ] {
+        writeln!(stdin, "{cmd}")?;
+    }
+    Ok((child, stdin, stdout))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,15 +58,8 @@ pub fn find() -> Option<String> {
 
 impl Z3 {
     pub fn start(path: &str, timeout_ms: u32) -> std::io::Result<Z3> {
-        let mut child = Command::new(path).args(["-in", "-smt2"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-        let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut z = Z3 { child, stdin, stdout, transcript: String::new() };
-        z.send("(set-option :print-success false)");
-        z.send("(set-option :produce-models true)");
-        z.send(&format!("(set-option :timeout {timeout_ms})"));
-        z.send("(set-logic ALL)");
-        Ok(z)
+        let (child, stdin, stdout) = spawn(path, timeout_ms)?;
+        Ok(Z3 { child: Arc::new(Mutex::new(child)), stdin, stdout, transcript: String::new(), path: path.to_string(), timeout_ms })
     }
 
     pub fn send(&mut self, cmd: &str) {
@@ -54,13 +68,50 @@ impl Z3 {
         let _ = writeln!(self.stdin, "{cmd}");
     }
 
+    /// `(check-sat)`. Z3's own timeout is soft, and floating-point
+    /// bit-blasting can ignore it; past twice the timeout the process is
+    /// killed, restarted with the same assertions, and the answer is unknown.
     pub fn check(&mut self) -> Sat {
-        self.send("(check-sat)");
+        let _ = writeln!(self.stdin, "(check-sat)");
         let _ = self.stdin.flush();
-        match self.read_sexpr().trim() {
+        let done = Arc::new(AtomicBool::new(false));
+        let killed = Arc::new(AtomicBool::new(false));
+        let limit = Duration::from_millis(2 * self.timeout_ms as u64 + 2000);
+        let watchdog = {
+            let (done, killed, child) = (done.clone(), killed.clone(), self.child.clone());
+            std::thread::spawn(move || {
+                let start = Instant::now();
+                while !done.load(Ordering::SeqCst) {
+                    if start.elapsed() > limit {
+                        killed.store(true, Ordering::SeqCst);
+                        let _ = child.lock().unwrap().kill();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            })
+        };
+        let answer = self.read_sexpr();
+        done.store(true, Ordering::SeqCst);
+        let _ = watchdog.join();
+        if killed.load(Ordering::SeqCst) {
+            self.restart();
+            return Sat::Unknown;
+        }
+        match answer.trim() {
             "sat" => Sat::Sat,
             "unsat" => Sat::Unsat,
             _ => Sat::Unknown,
+        }
+    }
+
+    fn restart(&mut self) {
+        let _ = self.child.lock().unwrap().wait();
+        if let Ok((child, mut stdin, stdout)) = spawn(&self.path, self.timeout_ms) {
+            let _ = stdin.write_all(self.transcript.as_bytes());
+            *self.child.lock().unwrap() = child;
+            self.stdin = stdin;
+            self.stdout = stdout;
         }
     }
 
@@ -69,7 +120,7 @@ impl Z3 {
         if terms.is_empty() {
             return vec![];
         }
-        self.send(&format!("(get-value ({}))", terms.join(" ")));
+        let _ = writeln!(self.stdin, "(get-value ({}))", terms.join(" "));
         let _ = self.stdin.flush();
         let out = self.read_sexpr();
         parse_values(&out, terms.len())
@@ -108,8 +159,10 @@ impl Z3 {
 impl Drop for Z3 {
     fn drop(&mut self) {
         let _ = writeln!(self.stdin, "(exit)");
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Ok(mut c) = self.child.lock() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 }
 

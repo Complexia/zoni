@@ -195,6 +195,8 @@ fn soundness_regressions() {
                 "proved" => statuses.iter().all(|s| *s == "proved"),
                 "refuted" => statuses.contains(&"refuted"),
                 "unproved" => !statuses.iter().all(|s| *s == "proved") && !statuses.contains(&"refuted"),
+                // Never proved; the solver may or may not find the counterexample.
+                "not-proved" => !statuses.iter().all(|s| *s == "proved"),
                 w => panic!("{rel}: unknown expectation {w}"),
             };
             assert!(ok, "{rel}: `{f}` should be {want}, got {statuses:?}");
