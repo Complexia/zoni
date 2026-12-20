@@ -451,3 +451,110 @@ Regression tests: `clampTo` and `scaled` in `tests/rattle/ts_contracts.ts` (in `
 **Also fixed.** `zoni prove` listed "proved: ensures clause 1" beside an UNPROVED well-definedness obligation for the same clause, as in `result - 1 + 2 > result` at 2^53. "Proved" there meant "true wherever defined". The line now says so: "only where the clause is defined: a well-definedness obligation for it is not proved".
 
 **Lesson.** The restatement's reasoning was sound, but it trusted that a retyped value is an exact integer, and lowering had a hole for parameters. A translation inherits every assumption of the passes before it. Here the cross-check with Z3 on the same clauses found the hole before any user did.
+
+## 2026-12-21 · E22: Specification challenge
+
+**Problem.** A proof shows that the code meets its contract. It does not show that the contract says enough. `readLength`'s contract from E1 only required an integer in `[0, 2^32)` for long inputs, and a `readLength` that always returns `0` proved just as well.
+
+**Built.** `zoni challenge FILE` (`cli/src/challenge.rs`, `cli/src/mutate.rs`). It is a subcommand rather than a `zoni verify` flag: it runs the prover once per mutant and takes minutes on the HTTP parser, and its exit status means "a mutant survived", not "verification failed". For each function with a contract, `panics never`, an allocation budget or declared effects, it plants mistakes in the Core body (mutants) and re-runs the original's obligations on each one.
+- Families: constant returns (one `return` gives `0`, `1`, `-1`, `true`/`false`, `None`, `Some(c)`, `Ok(())`, an `Err` variant or a parameter), always (every `return` gives the same constant), byte order (literal indices into the same slice swapped or reversed), off-by-one literals and comparisons, ignored parameters (a use reads a constant or another parameter of the same type), missing mutations (an assignment dropped), arithmetic (`+`/`-`, `*`/`+`, shifts and bitwise operators exchanged), swapped operands, conditions (negated, `&&`/`||` or `==`/`!=` exchanged), unexpected allocations (a `to_vec` of a slice parameter on entry or in a loop, when there is an allocation budget or declared effects without allocation), and loop termination (the condition negated, `false` or off by one, or the step dropped).
+- At most 100 mutants per function (`--max-mutants`), picked round-robin over the families, in body order within each. Syntactic duplicates and ill-typed mutants are dropped. Runs are deterministic for a given seed; a Z3 timeout under heavy machine load can still turn a "killed (unknown)" into a survivor.
+- A mutant is **killed** when an obligation of the original is refuted, unproved or unknown, or when `zoni verify` rejects its budget or effects. Obligations that the original itself does not prove are tolerated, so a function with one unknown overflow check still gets challenged. The prover stops at the first failed obligation (`Options::early_exit`). A function whose original is refuted, vacuous, unsupported or over its budget is skipped.
+- A mutant that survives is run against the original in the interpreter, on the file's `// @case` inputs and about 400 generated ones (the `zoni diff` generators, with byte strings sampled from the `// @case` inputs, the function's own literals, and index arguments related to the byte lengths). Inputs that break a `requires` are dropped. A survivor that differs is reported with the input and both results: a concrete gap in the specification. One that differs only by not finishing (fuel or stack exhausted) is marked `*`: contracts are partial correctness, so no proof can kill it. One that no input tells apart is **possibly equivalent**.
+- `--json` gives the same report as data.
+
+```
+$ zoni challenge tests/challenge/weak_read_length.ts
+readLength  tests/challenge/weak_read_length.ts:7:8
+  original: 6/6 obligations proved
+  44 mutants (45 candidates, 1 duplicate, 0 ill-typed): 26 killed by proof, 18 survived, 0 possibly equivalent; 358 cases
+  killed: 25 refuted, 1 unproved
+  SURVIVED    [constant-return] `return bytes[0] * 16777216 + bytes[1] * 65536 + bytes[2] ...` returns Some(0)  tests/challenge/weak_read_length.ts:12:3
+              differs on (bytes = hex:313233343536): original returns 825373492, mutant returns 0
+  …
+  SURVIVED    [byte-order] reverse the order of the indices 0..=3 into `bytes`  tests/challenge/weak_read_length.ts:12:16
+              differs on (bytes = hex:313233343536): original returns 825373492, mutant returns 875770417
+  …
+```
+
+**Contracts strengthened by hand.** Each new clause states the intended behavior, from the function's documentation, not from its code. Nothing was weakened.
+- `readLength` (`examples/packet/packet.ts`): the result is `bytes[0] * 16777216 + bytes[1] * 65536 + bytes[2] * 256 + bytes[3]`. The old contract is kept as `tests/challenge/weak_read_length.ts`.
+- `transfer` and `outcome` (`examples/ledger/transfer.zn`): which error each failure returns, and `outcome`'s code for each case. This needed `result.unwrap_err()` in an `ensures`, which the `.zn` frontend now accepts.
+- `bench/http/headers.zn`: every function. `next_line` lands just after a CRLF, at or after `from + 2`, and returns `None` near the end; `field_matches` only accepts a name followed by a colon, with matching first and last bytes; `value_start` lands after a colon and blanks; `value_end` stops at CR; `parse_uint` reads decimal digits (the last digit, and exact one- and two-digit values); `content_length_of` stays below 2^53 and finds nothing in a buffer too short for the name. Loop invariants carry these facts.
+- TypeScript `fieldMatches`, `parseUint` (in `examples/http/headers.ts`, `examples/http/tasks/case-insensitive.ts` and `bench/http/bench.ts`) and `lower`: the colon after the name, `undefined` for an empty range, and ASCII lowercasing (with `NaN` in, `NaN` out).
+- `tests/conformance/zn_loops.zn` (`fnv1a`, `sum`, `find`, `clamp_add`), and `total`, `bumped`, `ob`, `oi` in the Rattle fixtures.
+
+**Results.** Before is `main` at f5aa39e, after is this change. Both columns come from the same `zoni challenge` build (default options, seed 1). Survivors marked `*` differ only by not terminating. "Killed" and "survived" add up to the mutant count with the possibly equivalent ones.
+
+| File | Function | Mutants | Killed | Survived | Possibly equivalent |
+| --- | --- | --- | --- | --- | --- |
+| `examples/packet/packet.ts` | `readLength` | 44 | 26 → 44 | 18 → 0 | 0 |
+| `examples/ledger/transfer.zn` | `transfer` | 58 | 52 → 58 | 6 → 0 | 0 |
+|  | `outcome` | 25 | 7 → 23 | 16 → 0 | 2 |
+| `examples/ledger/mistakes/allocating-helper.zn` | `outcome` | 25 | 7 | 16 | 2 |
+| `examples/ledger/mistakes/omitted-credit.zn` | `outcome` | 25 | 7 | 16 | 2 |
+| `examples/ledger/mistakes/rejects-all.zn` | `outcome` | 25 | 7 | 4 | 14 |
+| `bench/http/headers.zn` | `next_line` | 58 | 24 → 52 | 12 (3*) → 3 (3*) | 22 → 3 |
+|  | `field_matches` | 61 | 34 → 59 | 22 (2*) → 2 (2*) | 5 → 0 |
+|  | `value_start` | 73 | 33 → 67 | 3 (1*) → 4 (4*) | 37 → 2 |
+|  | `value_end` | 26 | 14 → 23 | 12 (3*) → 3 (3*) | 0 |
+|  | `parse_uint` | 89 | 28 → 84 | 48 → 0 | 13 → 5 |
+|  | `content_length_of` | 14 | 5 → 8 | 4 → 6 | 5 → 0 |
+|  | `bench` | 49 | 26 → 34 | 6 (2*) → 1 | 17 → 14 |
+| `examples/http/headers.ts` | `nextLine` | 53 | 4 | 43 (6*) | 6 |
+|  | `fieldMatches` | 65 | 7 → 26 | 44 (3*) → 25 (3*) | 14 |
+|  | `valueStart` | 84 | 15 → 9 | 48 (4*) → 54 (6*) | 21 |
+|  | `valueEnd` | 27 | 2 | 25 (7*) | 0 |
+|  | `parseUint` | 100 | 8 → 33 | 80 (3*) → 55 (3*) | 12 |
+|  | `contentLengthOf` | 23 | 3 | 17 | 3 |
+| `examples/http/tasks/case-insensitive.ts` | `nextLine` | 53 | 4 | 43 (6*) | 6 |
+|  | `lower` | 32 | 0 → 32 | 32 → 0 | 0 |
+|  | `fieldMatches` | 69 | 7 → 26 | 23 (3*) → 8 (3*) | 39 → 35 |
+|  | `valueStart` | 84 | 15 → 9 | 48 (4*) → 54 (6*) | 21 |
+|  | `valueEnd` | 27 | 2 | 25 (7*) | 0 |
+|  | `parseUint` | 100 | 8 → 33 | 79 (3*) → 54 (3*) | 13 |
+|  | `contentLengthOf` | 23 | 3 | 17 | 3 |
+| `examples/http/tasks/case-insensitive-attempt.ts` | `nextLine` | 53 | 4 | 43 (6*) | 6 |
+|  | `valueEnd` | 27 | 2 | 25 (7*) | 0 |
+|  | `parseUint` | 100 | 8 | 79 (3*) | 13 |
+| `bench/http/bench.ts` | `nextLine` | 53 | 4 | 43 (6*) | 6 |
+|  | `fieldMatches` | 65 | 7 → 26 | 49 (3*) → 30 (3*) | 9 |
+|  | `valueStart` | 84 | 15 → 9 | 11 (1*) → 16 (5*) | 58 → 59 |
+|  | `valueEnd` | 27 | 2 | 25 (7*) | 0 |
+|  | `parseUint` | 100 | 8 → 33 | 75 → 52 | 17 → 15 |
+|  | `contentLengthOf` | 23 | 3 | 6 | 14 |
+|  | `bench` | 45 | 7 → 5 | 14 (6*) | 24 → 26 |
+| `tests/conformance/zn_loops.zn` | `fnv1a` | 23 | 9 → 17 | 14 (2*) → 6 | 0 |
+|  | `sum` | 19 | 14 → 19 | 5 → 0 | 0 |
+|  | `find` | 29 | 13 → 26 | 16 (3*) → 3 (3*) | 0 |
+|  | `isqrt` | 35 | 27 | 8 (8*) | 0 |
+|  | `clamp_add` | 71 | 48 → 69 | 21 → 0 | 2 |
+| `tests/rattle/loops.zn` | `total` | 19 | 14 → 19 | 5 → 0 | 0 |
+|  | `count_to` | 19 | 15 | 3 (3*) | 1 |
+|  | `bump_by` | 27 | 27 | 0 | 0 |
+|  | `bumped` | 6 | 0 → 6 | 6 → 0 | 0 |
+|  | `grid` | 40 | 40 | 0 | 0 |
+|  | `no_invariant` | 19 | 4 | 14 (3*) | 1 |
+| `tests/rattle/contracts.zn` | `ob` | 3 | 3 | 0 | 0 |
+|  | `oi` | 6 | 4 → 6 | 2 → 0 | 0 |
+| `tests/rattle/recovery.zn` | `first` | 19 | 15 | 3 (3*) | 1 |
+|  | `dead` | 25 | 6 | 0 | 19 |
+|  | `vb` | 22 | 17 | 3 (3*) | 2 |
+|  | `plain` | 2 | 2 | 0 | 0 |
+| `tests/rattle/ts_contracts.ts` | `readLength` | 44 | 26 | 18 | 0 |
+|  | `readLengthRounding` | 44 | 1 | 43 | 0 |
+
+Over all 55 challenged functions: 2,361 mutants; killed 693 → 1,100; survived 1,238 → 909 (121 → 128 only by not terminating); possibly equivalent 430 → 352. Eleven functions are skipped in both runs because the original is refuted or over budget: the planted mistakes (`readLengthSigned`, the ledger mistakes' `transfer`, `case-insensitive-attempt.ts`'s `valueStart` and `contentLengthOf`, and the refuted Rattle fixtures).
+
+**What is left, and why.**
+- **Contracts without quantifiers cannot say "first" or "every".** `find` can say the byte at the result matches and the first and previous bytes do not, but not that no earlier byte matches. `field_matches` can name the first and last bytes, not every byte. `content_length_of` can bound its result but cannot say which header it parsed (6 survivors). `value_start` states completeness only for a one-byte name on the first header line.
+- **Hashes and sums.** `fnv1a`'s contract states only the empty-input value. Z3 gave up on the one-byte instance (`xor` and `wrapping_mul` in a loop), so 6 survivors remain.
+- **TypeScript loops.** `nextLine`, `valueEnd` and `valueStart` in the three TypeScript copies have budgets but no contract. Clauses about their results need loop invariants over `number` indices, and Z3's floating-point theory timed out on every one tried, even with a 60 s timeout. Those functions stay weak, and the `.zn` port of the same parser carries the strong contracts.
+- **Callers of a newly specified callee prove less.** Once `fieldMatches` has a contract, `valueStart` assumes it instead of inlining the body. In the TypeScript copies this cost 6 kills in `valueStart` (15 → 9), 2 in `bench`, and Z3 exactness obligations that were proved by inlining and are now unknown: two in `valueStart` (`line + name.length`), and `bench` proves 1 of 15 instead of 4 of 24. Those obligations are preconditions of the encoding, not claims: `zoni verify` reports the same claims for `valueStart` as before, from interval analysis.
+- **Non-termination.** Mutants that drop a loop step or loop forever survive any partial-correctness contract (marked `*`). Ruling them out needs termination measures, which Zoni does not have.
+- **Planted mistakes are left as they are.** `examples/ledger/mistakes/*.zn`, `case-insensitive-attempt.ts` and `tests/rattle/ts_contracts.ts` keep their contracts, since tests and READMEs quote them. `readLength` in `ts_contracts.ts` still has 18 survivors, the same as the weak fixture.
+- **Rattle.** The new clauses about byte contents, `%` and division have no Rattle translation. They are proved on Core by Z3 only, and the build report counts them (for example, `total`: 2 proved, 3 untranslated). `next_line`'s `>= from + 2` was split from its byte clause so that Rattle keeps proving the arithmetic part. In the proved builds rerun for this entry (`packet.ts`, `transfer.zn`, `bench/http/headers.zn`, `zn_loops.zn` and the Rattle fixtures), every function that Rattle proved before is still proved, with more clauses where they translate (`transfer` 9, `outcome` 4, `parse_uint` 2). `readLength`'s new clause has no exact integer restatement after number lowering (E19), so Rattle proves the same 2 clauses as before and the report counts the third.
+
+**Regression tests.** `challenge_finds_weak_specifications` in `cli/tests/conformance.rs` runs the challenge twice on the weak `readLength` fixture. It checks that the constant-zero survivor is reported with a differing input, that a byte-order survivor is found, and that the two runs agree. On `examples/packet/packet.ts` it checks that every mutant is killed, none is possibly equivalent, and the main families are represented.
+
+**Lesson.** The challenge found weak contracts in most examples, including those that had already been through five adversarial reviews. The reviews asked whether a proof could be wrong. This asks whether a correct proof says anything. A survivor with a concrete input reads like a counterexample and is as easy to act on. "Possibly equivalent" is often a weak input generator, not an equivalent mutant: sampling bytes from the file's `// @case` lines turned many of the HTTP parser's from equivalent to killed or concrete.

@@ -1,6 +1,6 @@
 # Status
 
-Last updated 2026-12-20.
+Last updated 2026-12-21.
 
 | Component | State |
 | --- | --- |
@@ -13,6 +13,7 @@ Last updated 2026-12-20.
 | C backend → native executable | Working, unverified |
 | Effects, allocation budgets | Working: `zoni verify`, call-path diagnostics, evidence report |
 | SMT proofs | Working: `zoni prove` (Z3), with loop invariants (`.zn`), modular calls, small counterexamples and replay in the interpreter. `f64` is exact IEEE-754 with JavaScript conversions. Exact-integer values stay in linear arithmetic. FP division can time out. TypeScript loops take `"invariant …"` directives |
+| Specification challenge | Working: `zoni challenge` plants Core-level mutants (constant returns, byte order, off-by-one, ignored parameters, missing mutations, arithmetic, always success or failure, allocations, loop termination) and reports the ones the contract still accepts, with an input that tells them apart. Results and the contracts it strengthened are in journal E22 |
 | Reproducible demo | `./demo.sh` checks each headline claim (PASS/FAIL per step) |
 | Evidence freshness | Working: `zoni verify --save`, `zoni evidence` |
 | Rattle backend | Working. `zoni build --backend rattle` compiles with Rattle at `-O3` (no proofs). `--proved` builds through Rattle's Bazel rules, and Rattle proves the executable free of undefined behavior and every generated function `#[never_panics]`. Core contracts become Rattle `ensures` clauses, and loop invariants go to Rattle as `proofs/Invariants.antt`: the ledger's `transfer` contract, the HTTP parser's loop contracts and TypeScript's `readLength` contract (restated exactly over the lowered integer types) are proved about the compiled code, and none of the planted mistakes is. Every conformance and example program builds proved and agrees with Node, the interpreter, C and `rustc` (`zoni diff --rattle --rattle-proved`). The `.zn` HTTP parser runs at 0.74× Rust unproved and 0.77× proved |
