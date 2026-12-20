@@ -3,7 +3,8 @@
 # and the script exits non-zero if any step fails.
 #
 # Needs: cargo, z3 (on PATH or ZONI_Z3=/path/to/z3), clang. Optional: node,
-# rustc (steps that need them are skipped without them).
+# rustc, and a bootstrapped Rattle checkout (ZONI_RATTLE) with Bazel
+# (ZONI_BAZEL). Steps that need them are skipped without them.
 #
 #   ./demo.sh            # everything except the benchmark
 #   ./demo.sh --bench    # also the HTTP benchmark (about a minute)
@@ -77,8 +78,18 @@ sed -i 's/memo.len() <= MAX_MEMO/memo.len() < MAX_MEMO/' "$tmp/t.zn"
 expect "editing a helper makes its callers stale" "outcome .*STALE.*callee .memo_ok." $zoni evidence "$tmp/e.json"
 rm -rf "$tmp"
 
+if [ -n "${ZONI_RATTLE:-}" ] && [ -n "${ZONI_BAZEL:-}" ]; then
+  step "7. Rattle proves the native executable"
+  expect "packet.ts builds proved (no undefined behavior, never panics)" "built out/demo-proved" \
+    $zoni build --backend rattle --proved examples/packet/packet.ts -o out/demo-proved
+  expect "the proved executable reads 4294967295" "^4294967295$" out/demo-proved readLength hex:ffffffff
+  expect "the proved executable agrees with Node and the interpreter" " 0 mismatches" $zoni diff examples/packet/packet.ts --rattle-proved
+else
+  step "7. Rattle (skipped: set ZONI_RATTLE to a bootstrapped Rattle checkout and ZONI_BAZEL to bazel)"
+fi
+
 if [ "${1:-}" = "--bench" ]; then
-  step "7. HTTP header benchmark"
+  step "8. HTTP header benchmark"
   python3 bench/http/run.py 2000000 3 && pass "checksums agree" || fail "benchmark"
 fi
 
