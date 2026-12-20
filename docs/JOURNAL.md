@@ -569,7 +569,7 @@ The analysis is no longer trusted for these omissions. What is trusted is Z3, zo
 **Benchmark.** See `bench/sniff/README.md`.
 
 **Open.**
-- Proof budgets are wall-clock timeouts, so a heavily loaded machine could prove less and build slower code. Deterministic budgets (Z3 `rlimit`) are next.
+- Proof budgets were wall-clock timeouts, so a heavily loaded machine could prove less and build slower code. **Resolved:** build-time proofs now use Z3's per-query resource limit (`rlimit`, 2,000,000 per obligation), with a 30 s timeout as a backstop only. A budget ten times smaller proves the same functions in every example and conformance file tried. Two builds give byte-identical executables.
 - Exported functions with `number` parameters still get no ranges from callers. Guarded specialization is next.
 
 **Two adversarial reviews (the sixth and seventh).**

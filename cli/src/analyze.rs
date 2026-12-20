@@ -312,7 +312,7 @@ fn stages(src: &SourceFile, fa: &az::FileAnalysis, results: &mut [FnResult], o: 
     }
     if o.prove {
         if let Some(z3) = &tools.z3 {
-            let opts = zoni_prove::Options { z3: z3.clone(), timeout_ms: tools.timeout, inline_depth: 4, dump: None, stop_at_failure: false };
+            let opts = zoni_prove::Options { z3: z3.clone(), timeout_ms: tools.timeout, inline_depth: 4, dump: None, stop_at_failure: false, rlimit: 0 };
             for (fid, f) in module.functions.iter().enumerate() {
                 let Some(&i) = index.get(f.name.as_str()) else { continue };
                 let p = zoni_prove::prove_function(&module, fid as u32, &opts);

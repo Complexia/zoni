@@ -468,7 +468,7 @@ fn real_main() -> ExitCode {
             if let Some(p) = &smt {
                 let _ = std::fs::remove_file(p);
             }
-            let opts = zoni_prove::Options { z3, timeout_ms: timeout, inline_depth: 4, dump: smt, stop_at_failure: false };
+            let opts = zoni_prove::Options { z3, timeout_ms: timeout, inline_depth: 4, dump: smt, stop_at_failure: false, rlimit: 0 };
             let mut ok = true;
             for (i, f) in out.module.functions.iter().enumerate() {
                 if function.as_ref().is_some_and(|n| n != &f.name) {
@@ -540,6 +540,10 @@ impl Drop for RemoveOnDrop {
 }
 
 /// TypeScript -> Core -> (lowered) Core -> C -> executable.
+/// Z3's resource budget per obligation when a build decides which checks to
+/// omit.
+const BUILD_RLIMIT: u64 = 2_000_000;
+
 /// Functions Z3 proves free of every trap the C backend checks for, in the
 /// module the backend compiles. A function qualifies when every obligation
 /// of its proof is proved (traps, loop invariants, its own `ensures`, and
@@ -549,7 +553,9 @@ impl Drop for RemoveOnDrop {
 fn proved_trap_free(module: &zoni_core::Module) -> std::collections::BTreeSet<u32> {
     let mut out = std::collections::BTreeSet::new();
     let Some(z3) = zoni_prove::z3::find() else { return out };
-    let opts = zoni_prove::Options { z3, timeout_ms: 2000, inline_depth: 4, dump: None, stop_at_failure: true };
+    // The resource budget decides; the timeout is only a backstop well above
+    // it, so a loaded machine proves the same functions as an idle one.
+    let opts = zoni_prove::Options { z3, timeout_ms: 30_000, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: BUILD_RLIMIT };
     let proofs = zoni_prove::prove_module(module, &opts);
     for (i, p) in proofs.iter().enumerate() {
         if p.all_proved() && module.functions[i].contract.requires.is_empty() {
@@ -949,7 +955,7 @@ fn build_rattle(src: &SourceFile, output: &std::path::Path) -> Result<(), String
 /// Run the prover when Z3 is available and summarise per function.
 fn prove_summaries(m: &zoni_core::Module) -> (Vec<zoni_verify::report::ProofSummary>, Vec<zoni_core::Diagnostic>) {
     let Some(z3) = zoni_prove::z3::find() else { return (vec![], vec![]) };
-    let opts = zoni_prove::Options { z3, timeout_ms: 10000, inline_depth: 4, dump: None, stop_at_failure: false };
+    let opts = zoni_prove::Options { z3, timeout_ms: 10000, inline_depth: 4, dump: None, stop_at_failure: false, rlimit: 0 };
     let proofs = zoni_prove::prove_module(m, &opts);
     // No trap is reachable from `f` if its own obligations (including
     // inlined callees) are proved and every callee is trap-free too.

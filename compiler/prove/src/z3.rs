@@ -15,9 +15,10 @@ pub struct Z3 {
     pub transcript: String,
     path: String,
     timeout_ms: u32,
+    rlimit: u64,
 }
 
-fn spawn(path: &str, timeout_ms: u32) -> std::io::Result<(Child, ChildStdin, BufReader<ChildStdout>)> {
+fn spawn(path: &str, timeout_ms: u32, rlimit: u64) -> std::io::Result<(Child, ChildStdin, BufReader<ChildStdout>)> {
     let mut child = Command::new(path).args(["-in", "-smt2"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
     let mut stdin = child.stdin.take().unwrap();
     let stdout = BufReader::new(child.stdout.take().unwrap());
@@ -25,6 +26,9 @@ fn spawn(path: &str, timeout_ms: u32) -> std::io::Result<(Child, ChildStdin, Buf
         "(set-option :print-success false)".to_string(),
         "(set-option :produce-models true)".to_string(),
         format!("(set-option :timeout {timeout_ms})"),
+        // A resource budget per query (0: none). Unlike the timeout, it
+        // gives the same answer however loaded the machine is.
+        format!("(set-option :rlimit {rlimit})"),
         "(set-logic ALL)".to_string(),
     ] {
         writeln!(stdin, "{cmd}")?;
@@ -58,8 +62,13 @@ pub fn find() -> Option<String> {
 
 impl Z3 {
     pub fn start(path: &str, timeout_ms: u32) -> std::io::Result<Z3> {
-        let (child, stdin, stdout) = spawn(path, timeout_ms)?;
-        Ok(Z3 { child: Arc::new(Mutex::new(child)), stdin, stdout, transcript: String::new(), path: path.to_string(), timeout_ms })
+        Z3::start_with(path, timeout_ms, 0)
+    }
+
+    /// With a per-query resource limit (`rlimit`, 0 for none).
+    pub fn start_with(path: &str, timeout_ms: u32, rlimit: u64) -> std::io::Result<Z3> {
+        let (child, stdin, stdout) = spawn(path, timeout_ms, rlimit)?;
+        Ok(Z3 { child: Arc::new(Mutex::new(child)), stdin, stdout, transcript: String::new(), path: path.to_string(), timeout_ms, rlimit })
     }
 
     pub fn send(&mut self, cmd: &str) {
@@ -107,7 +116,7 @@ impl Z3 {
 
     fn restart(&mut self) {
         let _ = self.child.lock().unwrap().wait();
-        if let Ok((child, mut stdin, stdout)) = spawn(&self.path, self.timeout_ms) {
+        if let Ok((child, mut stdin, stdout)) = spawn(&self.path, self.timeout_ms, self.rlimit) {
             let _ = stdin.write_all(self.transcript.as_bytes());
             *self.child.lock().unwrap() = child;
             self.stdin = stdin;

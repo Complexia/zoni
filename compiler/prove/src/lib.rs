@@ -138,6 +138,9 @@ pub struct Options {
     /// rest `Unknown` (no counterexample search). For callers that only ask
     /// whether everything is proved.
     pub stop_at_failure: bool,
+    /// Z3's per-query resource limit (0: none). Builds use one, so what is
+    /// proved, and so which checks are omitted, does not depend on load.
+    pub rlimit: u64,
 }
 
 /// Prove every function in `m`.
@@ -230,7 +233,7 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
     }
     proof.assumed = cx.assumed.iter().cloned().collect();
     // Solve.
-    let mut z = match z3::Z3::start(&opts.z3, opts.timeout_ms) {
+    let mut z = match z3::Z3::start_with(&opts.z3, opts.timeout_ms, opts.rlimit) {
         Ok(z) => z,
         Err(e) => {
             proof.unsupported = Some(format!("cannot start z3 at {}: {e}", opts.z3));

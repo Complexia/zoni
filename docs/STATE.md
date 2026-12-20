@@ -19,8 +19,8 @@ TypeScript and `.zn` compiled to native code that competes with Rust and C++, wi
 | --- | --- | --- |
 | WS1 | Verification integrity: spec challenges, strict builds, evidence | `zoni verify --challenge` (mutants plus Z3) in progress on branch `challenge`. `--strict` and structured evidence are next |
 | WS2 | Translation verification gaps | Rattle proves the compiled code, and number-lowering restatements are exact (E19). The open gaps are listed in TRUST.md |
-| WS3 | TypeScript compatibility | `zoni analyze` scoreboard over a pinned corpus in progress on branch `analyze` |
-| WS4 | Performance | A difference-bound domain, integer `Math.min`/`max` and exact ratio comparisons (the first real workload, E22+). `bench/http` and `bench/sniff` |
+| WS3 | TypeScript compatibility | `zoni analyze` scoreboard over 9 pinned projects (E22, `docs/COMPATIBILITY.md`): 36 of 3,138 functions native. Top blockers in progress on branch `compat` |
+| WS4 | Performance | Difference bounds, integer `Math.min`/`max`, exact ratio comparisons, and checks omitted where Z3 proves them unreachable (E23). `bench/http` and `bench/sniff` |
 | WS5 | Adoption | `zoni check/core/diff/verify/prove/build/run` exist. Node/Bun bindings and `zoni.toml` are not started |
 | WS6 | `.zn` language | Structs, slices, options, loops and contracts. Generics, traits and ownership are not started |
 | WS7 | Portability | x86-64 Linux only. C, rustc-dialect and Rattle backends |
@@ -28,7 +28,7 @@ TypeScript and `.zn` compiled to native code that competes with Rust and C++, wi
 
 ## First real workload
 
-`isLikelyBinaryBytes`, from a private application, is used as a read-only workload. Its code is never committed here. The independently written public equivalent is `examples/binary/sniff.ts`, benchmarked in `bench/sniff`.
+A binary-content heuristic from a private application is used as a read-only workload. Its code is never committed here. The independently written public equivalent is `examples/binary/sniff.ts`, benchmarked in `bench/sniff`.
 
 - The loop index, counter and limit all lower to `i64`.
 - The byte read is proved in bounds.
@@ -38,17 +38,17 @@ TypeScript and `.zn` compiled to native code that competes with Rust and C++, wi
 
 ## Backlog (priority order)
 
-1. Land the number-lowering extensions after review, and record benchmark results.
-2. Merge the `challenge` and `analyze` branches.
-3. `zoni build --verified --strict`: fail on any omitted, unsupported, unproved, vacuous or weakened obligation. Emit structured evidence (JSON) for every build.
-4. Separate partial correctness, termination, memory safety and functional correctness in reports and evidence.
-5. TS compatibility: work the top blockers from the `zoni analyze` scoreboard (strings, arrays, objects, closures, classes).
-6. Node/Bun native bindings, plus an end-to-end demo importing a compiled function into a TypeScript app.
-7. A broad benchmark suite with distributions, verified and unverified results kept separate, and assembly comparisons.
-8. Interprocedural ranges for exported functions through guarded specialization (a fast integer path behind a runtime guard, with the general path as fallback).
-9. `.zn`: generics, traits, pattern matching, ownership.
-10. Bigger real workloads and demo projects: a JSON parser, a Git packfile reader, a B-tree.
+1. Merge the `challenge` branch (spec challenges) and the `compat` branch (TS blockers) after review.
+2. `zoni build --verified --strict`: fail on any omitted, unsupported, unproved, vacuous or weakened obligation. Emit structured evidence (JSON) for every build.
+3. Separate partial correctness, termination, memory safety and functional correctness in reports and evidence.
+4. TS compatibility: work the top blockers from the `zoni analyze` scoreboard (strings, arrays, objects, closures, classes).
+5. Node/Bun native bindings, plus an end-to-end demo importing a compiled function into a TypeScript app.
+6. A broad benchmark suite with distributions, verified and unverified results kept separate, and assembly comparisons.
+7. Interprocedural ranges for exported functions through guarded specialization (a fast integer path behind a runtime guard, with the general path as fallback).
+8. `.zn`: generics, traits, pattern matching, ownership.
+9. Bigger real workloads and demo projects: a JSON parser, a Git packfile reader, a B-tree.
+10. Rerun `bench/sniff` and `bench/http` on an idle machine (the E23 numbers were taken under load).
 
 ## Next actions
 
-See the backlog. The current commit and any open branches are given by `git log -1` and `git branch`. Background work (agents in worktrees under `/tmp/zoni-wt-*`) is listed in the latest JOURNAL entry, if any.
+See the backlog. The current commit and any open branches are given by `git log -1` and `git branch`. Background work (agents in worktrees under `~/.cache/zoni-wt-*` or `/tmp/zoni-wt-*`) is listed in the latest JOURNAL entry, if any.
