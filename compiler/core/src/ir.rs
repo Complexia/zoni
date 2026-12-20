@@ -76,6 +76,8 @@ pub struct Contract {
     /// `ensures` clauses that number lowering left out, since they had no
     /// exact restatement over the lowered types (see `zoni_codegen::restate`).
     pub unrestated: usize,
+    /// A `requires` had no exact restatement, so the whole contract was left out.
+    pub requires_unrestated: bool,
     pub span: Span,
 }
 

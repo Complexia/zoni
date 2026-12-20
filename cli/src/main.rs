@@ -802,7 +802,15 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
                 n if n > 0 && f.contract.implied > 0 => format!("{what} ({} implied by the declaration)", f.contract.implied),
                 _ => what,
             };
-            let rest = if t.untranslated > 0 { format!("; {} clause(s) have no Rattle translation", t.untranslated) } else { String::new() };
+            let mut rest = String::new();
+            if t.untranslated > 0 {
+                rest += &format!("; {} clause(s) have no Rattle translation", t.untranslated);
+            }
+            if t.unrestated > 0 && f.contract.requires_unrestated {
+                rest += &format!("; its {} clause(s) are left out, since a `requires` has no exact integer restatement after number lowering", t.unrestated);
+            } else if t.unrestated > 0 {
+                rest += &format!("; {} clause(s) have no exact integer restatement after number lowering", t.unrestated);
+            }
             if skip.contains(&f.name) {
                 let why = if rejected.contains(&f.name) { "Rattle rejected what was stated" } else { "Rattle could not prove all of them" };
                 eprintln!("  `{}`: {what} left out, since {why} (`zoni prove` checks the contract on Core){rest}", f.name);

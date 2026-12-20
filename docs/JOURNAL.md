@@ -430,3 +430,24 @@ The translation held. The findings were about completeness and the report:
 Regression tests: `tests/rattle/recovery.zn` in `rattle_proves_contracts`, and `ts_names.ts` in the conformance set.
 
 **Lesson.** Rattle's checking made invariants safe to hand over. The weak point was again the plumbing: mapping a failure back to its cause. One function's problem should cost one function's contract.
+
+## 2026-12-21 · E21: Fifth adversarial review (TypeScript restatement)
+
+**Setup.** A fresh agent attacked E19: when a TypeScript function is reported "Rattle proved", each clause should hold with its double semantics.
+
+**Results.**
+- It wrote 16 false clauses, and Rattle proved 5 of them.
+- All 5 came through parameters. The restatement rules in `restate.rs` held: division, `1/-result` (detecting `-0`), `|0`, `>>>`, rounding just past 2^53, Option returns, the length bound and an off-by-one loop bound were all either left unrestated or not proved.
+- Of 14 true clauses, 7 were proved.
+
+| Finding | Fix |
+| --- | --- |
+| **A parameter that is only ever assigned integers was retyped to `i64`** (`if (x > 255) x = 255`, or a parameter reused as a loop counter). Its value on entry is any double, so this was a miscompile in number lowering itself, older than E19: `clamp(0.5)` was rejected by the C, `rustc` and Rattle builds, and an internal `g(0.5)` trapped. E19 then restated `x === x` as an integer tautology, so Rattle "proved" a clause that NaN refutes | Lowering counts a parameter's entry as a definition with no integer form, unless call-site specialization gives it a range (`tests/conformance/ts_param_reassign.ts`) |
+| **Specialized parameters** of internal functions are integers only for the module's own calls. Restating them proved `result === Math.floor(x)` for those calls, not for every double the contract covers | `restate.rs` never restates a parameter |
+| Clauses dropped by restatement were counted as "no Rattle translation". When a `requires` caused the drop, the report did not say so | Separate counts and wording: "no exact integer restatement after number lowering", and "since a `requires` has no exact integer restatement" |
+
+Regression tests: `clampTo` and `scaled` in `tests/rattle/ts_contracts.ts` (in `rattle_proves_contracts`), and `ts_param_reassign.ts` in the conformance set.
+
+**Noted, not changed.** `zoni prove` lists "proved: ensures clause 1" beside an UNPROVED well-definedness obligation for that clause, as in `result - 1 + 2 > result` at 2^53. The function's summary (`k/n obligations proved`) is correct, and "proved" there means "true wherever defined". It could read better.
+
+**Lesson.** The restatement's reasoning was sound, but it trusted that a retyped value is an exact integer, and lowering had a hole for parameters. A translation inherits every assumption of the passes before it. Here the cross-check with Z3 on the same clauses found the hole before any user did.

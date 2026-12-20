@@ -26,6 +26,8 @@ pub struct Translated {
     pub from_core: usize,
     /// Core `ensures` clauses with no translation.
     pub untranslated: usize,
+    /// Core `ensures` clauses that number lowering could not restate.
+    pub unrestated: usize,
     /// Why there are no clauses at all, if that is not just a missing contract.
     pub why_none: Option<String>,
 }
@@ -39,7 +41,7 @@ pub fn ensures(m: &Module, f: &Function) -> Translated {
         match t.clause(r) {
             Some(p) => reqs.push(p),
             None => {
-                return Translated { untranslated: c.ensures.len() + c.unrestated, why_none: Some("a `requires` has no Rattle translation".into()), ..Default::default() };
+                return Translated { untranslated: c.ensures.len(), unrestated: c.unrestated, why_none: Some("a `requires` has no Rattle translation".into()), ..Default::default() };
             }
         }
     }
@@ -67,11 +69,15 @@ pub fn ensures(m: &Module, f: &Function) -> Translated {
     // Clauses that number lowering could not restate exactly over its
     // integer types count as untranslated too.
     let why_none = match (out.is_empty(), c.ensures.is_empty(), c.unrestated) {
+        _ if c.requires_unrestated && c.unrestated > 0 => Some(format!(
+            "a `requires` has no exact integer restatement after number lowering, so its {} `ensures` clause(s) are left out",
+            c.unrestated
+        )),
         (true, false, _) => Some("no `ensures` clause has a Rattle translation".to_string()),
-        (true, true, n) if n > 0 => Some(format!("number lowering found no exact integer restatement of its contract ({n} `ensures` clause(s))")),
+        (true, true, n) if n > 0 => Some(format!("number lowering found no exact integer restatement of its {n} `ensures` clause(s)")),
         _ => None,
     };
-    Translated { clauses: out, from_core, untranslated: skipped + c.unrestated, why_none }
+    Translated { clauses: out, from_core, untranslated: skipped, unrestated: c.unrestated, why_none }
 }
 
 /// A loop's invariant as a proposition about its state `now`, for

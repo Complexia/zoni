@@ -478,11 +478,15 @@ fn lower_function(
         }
     }
     let own = facts.get(&fid).cloned().unwrap_or_default();
-    for (i, r) in own.iter().enumerate() {
-        if let Some(r) = r {
-            let p = f.params[i];
-            env.ranges.insert(p, *r);
-            lw.note_def(p, true);
+    for (i, &p) in f.params.iter().enumerate() {
+        match own.get(i).copied().flatten() {
+            Some(r) => {
+                env.ranges.insert(p, r);
+                lw.note_def(p, true);
+            }
+            // The value on entry is any double, so a parameter that is only
+            // ever assigned integers still cannot be retyped.
+            None => lw.note_def(p, false),
         }
     }
     let entry = env.clone();
@@ -540,6 +544,7 @@ fn lower_function(
         }
         None => {
             nf.contract.unrestated = c.ensures.len();
+            nf.contract.requires_unrestated = true;
             nf.contract.requires.clear();
             nf.contract.ensures.clear();
             nf.contract.implied = 0;

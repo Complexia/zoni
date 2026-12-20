@@ -28,3 +28,26 @@ export function readLengthRounding(bytes: Uint8Array): number | undefined {
   if (bytes.length < 4) return undefined
   return bytes[0] * 16777216 + bytes[1] * 65536 + bytes[2] * 256 + bytes[3]
 }
+
+// Fifth review (journal E21). False for `x = NaN`: the reassigned parameter
+// is not an integer on entry, so the clause is not restated.
+export function clampTo(x: number): number {
+  "use native"
+  "ensures x === x"
+  if (x > 255) x = 255
+  return x
+}
+
+// `scaled` is only called with integers, so lowering specializes its
+// parameter, but its contract is about every double: false for 0.5, and not
+// restated.
+function scaled(x: number): number {
+  "use native"
+  "ensures result === Math.floor(x)"
+  return x
+}
+
+export function useScaled(n: number): number {
+  "use native"
+  return scaled(3) + n
+}

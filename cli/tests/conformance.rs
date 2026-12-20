@@ -268,6 +268,8 @@ fn rattle_proves_contracts() {
         ("tests/rattle/ts_contracts.ts", "`readLength`: Rattle proved 2 ensures clause(s)"),
         ("tests/rattle/ts_contracts.ts", "`readLengthOffByOne`: 1 ensures clause(s) left out"),
         ("tests/rattle/ts_contracts.ts", "`readLengthRounding`: contract not stated to Rattle: number lowering found no exact integer restatement"),
+        ("tests/rattle/ts_contracts.ts", "`clampTo`: contract not stated to Rattle"),
+        ("tests/rattle/ts_contracts.ts", "`scaled`: Rattle proved `result == body` about the compiled code, for every call that returns; 1 clause(s) have no exact integer restatement"),
         ("tests/soundness/ts_review2.ts", "`doWhileProved`: Rattle proved 1 ensures clause(s)"),
         ("tests/soundness/ts_review2.ts", "`doWhileExit`: 1 ensures clause(s) left out"),
     ];

@@ -14,7 +14,8 @@
 //!   here can tell them apart.
 //!
 //! Anything else (division, other conversions, `f64` values that were not
-//! retyped) has no restatement, and the clause is left out.
+//! retyped, and parameters, which are retyped only by specialization to the
+//! module's own calls) has no restatement, and the clause is left out.
 
 use std::collections::BTreeSet;
 
@@ -101,7 +102,10 @@ impl Restate<'_> {
                 let i = *v as i128;
                 (v.fract() == 0.0 && v.is_finite() && (-MAX_EXACT..=MAX_EXACT).contains(&i)).then(|| (Expr::lit_int(i, IntTy::I64, sp), Range::point(i)))
             }
-            ExprKind::Var(v) | ExprKind::Old(v) if self.retyped.contains(v) => {
+            // A parameter is retyped only when every call in the module
+            // passes an integer (specialization). The contract is about every
+            // double its `requires` allows, so a parameter is not restated.
+            ExprKind::Var(v) | ExprKind::Old(v) if self.retyped.contains(v) && !self.f.params.contains(v) => {
                 let kind = if matches!(e.kind, ExprKind::Var(_)) { ExprKind::Var(*v) } else { ExprKind::Old(*v) };
                 Some((Expr::new(kind, I64, sp), any))
             }
