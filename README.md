@@ -12,6 +12,7 @@ It also has `.zn`, a small systems language with contracts for code agents maint
 // examples/packet/packet.ts
 export function readLength(bytes: Uint8Array): number | undefined {
   "use native"
+  "ensures bytes.length < 4 || (result !== undefined && result >= 0 && result <= 4294967295 && Math.floor(result) === result)"
   if (bytes.length < 4) return undefined
   return bytes[0] * 16777216 + bytes[1] * 65536
        + bytes[2] * 256 + bytes[3]
@@ -23,7 +24,9 @@ cargo build --release
 zoni check examples/packet/packet.ts         # which functions are eligible, and why not
 zoni core  examples/packet/packet.ts         # the Core translation
 zoni run   examples/packet/packet.ts readLength hex:ffffffff   # 4294967295
-zoni prove examples/ledger/transfer.zn       # needs z3 (or ZONI_Z3=/path/to/z3)
+zoni prove examples/packet/packet.ts         # needs z3 (or ZONI_Z3=/path/to/z3): readLength proved;
+                                             # the signed variant refuted with bytes bf 43 23 e7 → -1086118937
+zoni prove examples/ledger/transfer.zn
 ```
 
 ## Layout
