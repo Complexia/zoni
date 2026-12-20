@@ -56,6 +56,12 @@ def build():
         progs["Zoni (TypeScript → Rattle)"] = [os.path.join(OUT, "zoni-ts-rattle"), "bench"]
         sh([ZONI, "build", "--backend", "rattle", os.path.join(HERE, "headers.zn"), "-o", os.path.join(OUT, "zoni-zn-rattle")])
         progs["Zoni (.zn → Rattle)"] = [os.path.join(OUT, "zoni-zn-rattle"), "bench"]
+    if os.environ.get("ZONI_RATTLE") and shutil.which(os.environ.get("ZONI_BAZEL", "bazel")):
+        # Proved by Rattle (memory safety, no undefined behavior), then O3.
+        sh([ZONI, "build", "--backend", "rattle", "--proved", os.path.join(HERE, "bench.ts"), "-o", os.path.join(OUT, "zoni-ts-proved")])
+        progs["Zoni (TypeScript → Rattle, proved)"] = [os.path.join(OUT, "zoni-ts-proved"), "bench"]
+        sh([ZONI, "build", "--backend", "rattle", "--proved", os.path.join(HERE, "headers.zn"), "-o", os.path.join(OUT, "zoni-zn-proved")])
+        progs["Zoni (.zn → Rattle, proved)"] = [os.path.join(OUT, "zoni-zn-proved"), "bench"]
     if shutil.which("rustc"):
         sh(["rustc", "-C", "opt-level=3", "-C", "panic=abort", "-o", os.path.join(OUT, "rust"), os.path.join(HERE, "reference.rs")])
         progs["Rust (rustc -O3)"] = [os.path.join(OUT, "rust")]

@@ -10,25 +10,27 @@ One algorithm, six implementations: find `Content-Length` in a 334-byte request 
 | `reference.cpp` | C++20: `std::span` and `std::optional` |
 
 ```sh
-python3 bench/http/run.py 2000000 5   # ZONI_RATTLE=/path/to/rattle adds the Rattle rows
+python3 bench/http/run.py 2000000 5   # ZONI_RATTLE=/path/to/rattle adds the Rattle rows; ZONI_BAZEL too, the proved ones
 ```
 
 ## Results (2026-12-20)
 
-Intel Core i7-10750H, Linux, rustc 1.100.1, Clang 22.1.8, GCC 16.2.1, Node 26.8.2, Rattle at `3237c1496` (stage 2 compiler, `-O3`, no proofs). Wall time includes process start (about 1 ms for the native programs, about 40 ms for Node). Best of 3, while Rattle's bootstrap was still running on other cores.
+Intel Core i7-10750H, Linux, rustc 1.100.1, Clang 22.1.8, GCC 16.2.1, Node 26.8.2, Rattle at `3237c1496` (bootstrapped, `-O3`). Wall time includes process start (about 1 ms for the native programs, about 40 ms for Node). Best of 5.
 
 | Implementation | Time | ns/parse | vs Rust |
 | --- | --- | --- | --- |
-| Zoni (TypeScript → native) | 424 ms | 212 | 1.18× |
-| Zoni (.zn → native) | 270 ms | 135 | 0.75× |
-| Zoni (TypeScript → Rattle) | 683 ms | 341 | 1.89× |
-| Zoni (.zn → Rattle) | 270 ms | 135 | 0.75× |
-| Zoni (TypeScript → Rattle dialect, via rustc) | 436 ms | 218 | 1.21× |
-| Zoni (.zn → Rattle dialect, via rustc) | 340 ms | 170 | 0.94× |
-| Rust (rustc -O3) | 360 ms | 180 | 1.00× |
-| C++ (clang++ -O2) | 355 ms | 177 | 0.98× |
-| C++ (g++ -O2) | 332 ms | 166 | 0.92× |
-| JavaScript (Node, same TypeScript) | 1276 ms | 638 | 3.54× |
+| Zoni (TypeScript → native) | 405 ms | 202 | 1.19× |
+| Zoni (.zn → native) | 257 ms | 129 | 0.76× |
+| Zoni (TypeScript → Rattle) | 631 ms | 315 | 1.85× |
+| Zoni (.zn → Rattle) | 258 ms | 129 | 0.76× |
+| Zoni (TypeScript → Rattle, **proved**) | 629 ms | 314 | 1.85× |
+| Zoni (.zn → Rattle, **proved**) | 275 ms | 137 | 0.81× |
+| Zoni (TypeScript → Rattle dialect, via rustc) | 418 ms | 209 | 1.23× |
+| Zoni (.zn → Rattle dialect, via rustc) | 329 ms | 165 | 0.97× |
+| Rust (rustc -O3) | 341 ms | 170 | 1.00× |
+| C++ (clang++ -O2) | 336 ms | 168 | 0.99× |
+| C++ (g++ -O2) | 319 ms | 160 | 0.94× |
+| JavaScript (Node, same TypeScript) | 1186 ms | 593 | 3.48× |
 
 Before interprocedural specialization (see `docs/JOURNAL.md`, E7), TypeScript compiled natively took 2466 ms (6.35× Rust), about 2× slower than Node. Every index then went through a JavaScript number check on a `double`.
 
@@ -39,3 +41,4 @@ Before interprocedural specialization (see `docs/JOURNAL.md`, E7), TypeScript co
 - The "native" Zoni executables use the unverified C backend through Clang. Bounds and overflow checks the proofs did not remove are still in the code.
 - The "Rattle dialect" rows are the Rattle backend's source compiled by `rustc` instead of Rattle. That code never panics: every trap is an explicit `Result` error propagated with `?`, and the call depth is passed as a parameter. The cost is small, 0.94×–1.20× Rust.
 - The "Rattle" rows are compiled by Rattle itself: its `bodies`, `object -O3` and `link --unproved` steps, against a standard library compiled at O3 (`zoni build --backend rattle`). No proofs ran. The `.zn` parser matches the C backend. The TypeScript version is slower than through `rustc`; its code calls more small helpers (JavaScript number conversions), and Rattle's optimizer inlines less than LLVM. Rattle's baseline code generator, without `-O3`, is about 250× slower.
+- The "proved" rows are built with `--proved`: Rattle proves the program and its standard library free of undefined behavior before linking (Rattle's Bazel rules, `o3 = True`). The proof costs nothing at run time beyond a different code layout. The proved `.zn` parser is 6% slower than the unproved one.

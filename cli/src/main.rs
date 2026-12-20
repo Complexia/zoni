@@ -53,6 +53,9 @@ enum Cmd {
         /// Rattle (needs ZONI_RATTLE).
         #[arg(long)]
         rattle: bool,
+        /// Also compare a proved Rattle build (Bazel; slow the first time).
+        #[arg(long)]
+        rattle_proved: bool,
     },
     /// Check effect and resource budgets, and print the evidence report.
     Verify {
@@ -256,7 +259,7 @@ fn real_main() -> ExitCode {
             let built = match backend.as_str() {
                 "c" => build_native(&src, !no_lower, &output, emit_c, &cc, &opt),
                 "rust" => build_rust(&src, !no_lower, &output, emit_c),
-                "rattle" if proved => build_rattle_proved(&src, !no_lower, &output),
+                "rattle" if proved => build_rattle_proved(&src, !no_lower, &output, false),
                 "rattle" => emit_rattle(&src, !no_lower, &output.with_extension("rt"), &output),
                 other => Err(format!("error: unknown backend `{other}` (c, rust, rattle)")),
             };
@@ -271,7 +274,7 @@ fn real_main() -> ExitCode {
                 }
             }
         }
-        Cmd::Diff { file, cases, seed, no_node, native, rust, rattle } => {
+        Cmd::Diff { file, cases, seed, no_node, native, rust, rattle, rattle_proved } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
             let out = frontend(&src);
             report(&src, &out.diagnostics, false);
@@ -318,6 +321,15 @@ fn real_main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 engines.push(Box::new(diff::Process { label: "rattle".into(), program: exe, args: vec![] }));
+            }
+            if rattle_proved {
+                let exe = tmp.join("proved");
+                let _ = std::fs::create_dir_all(&tmp);
+                if let Err(e) = build_rattle_proved(&src, true, &exe, true) {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+                engines.push(Box::new(diff::Process { label: "proved".into(), program: exe, args: vec![] }));
             }
             match diff::compare(&mut engines, &cs) {
                 Ok(ms) => {
@@ -646,10 +658,10 @@ fn rattle_compile(rt: &std::path::Path, output: &std::path::Path) -> Result<(), 
     std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
 }
 
-/// A proved build: a Bazel module next to the output, with the generated
-/// crate as a `rattle_binary`. Bazel proves the crate and the standard
+/// A proved build: a Bazel module (cached under ~/.cache/zoni) with the
+/// generated crate as a `rattle_binary`. Bazel proves the crate and the standard
 /// library (cached after the first build) and compiles at O3.
-fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path) -> Result<(), String> {
+fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, quiet: bool) -> Result<(), String> {
     let module = lowered_module(src, lower)?;
     let rt = zoni_backend_rattle::emit(&module, zoni_backend_rattle::Flavor::Rattle).map_err(|e| format!("error: {}", e.0))?;
     let root = std::env::var_os("ZONI_RATTLE").map(std::path::PathBuf::from).ok_or("set ZONI_RATTLE to a bootstrapped Rattle checkout")?;
@@ -657,7 +669,10 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path) 
     if !root.join("build/rattle").is_file() {
         return Err(format!("{}/build/rattle is missing: finish Rattle's bootstrap.sh first", root.display()));
     }
-    let dir = output.with_extension("bazel");
+    // One module for every proved build, so Bazel proves the standard
+    // library once and later builds only prove the program.
+    let cache = std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")));
+    let dir = cache.ok_or("no HOME for the Rattle build cache")?.join("zoni/rattle-proved");
     let w = |name: &str, text: String| {
         let p = dir.join(name);
         if let Some(parent) = p.parent() {
@@ -674,13 +689,15 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path) 
     )?;
     w("src/main.rt", rt)?;
     let bazel = std::env::var_os("ZONI_BAZEL").unwrap_or_else(|| "bazel".into());
-    let status = std::process::Command::new(&bazel)
-        .args(["build", "//:prog"])
-        .current_dir(&dir)
-        .status()
-        .map_err(|e| format!("cannot run {}: {e}", bazel.to_string_lossy()))?;
-    if !status.success() {
-        return Err(format!("the proved Rattle build failed (see above; the module is {})", dir.display()));
+    let mut cmd = std::process::Command::new(&bazel);
+    cmd.args(["build", "//:prog"]).current_dir(&dir);
+    if quiet {
+        cmd.arg("--noshow_progress").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    }
+    let out = cmd.spawn().and_then(|c| c.wait_with_output()).map_err(|e| format!("cannot run {}: {e}", bazel.to_string_lossy()))?;
+    if !out.status.success() {
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+        return Err(format!("the proved Rattle build failed (see above; the crate is {})", dir.join("src/main.rt").display()));
     }
     let built = dir.join("bazel-bin/prog");
     let _ = std::fs::remove_file(output);

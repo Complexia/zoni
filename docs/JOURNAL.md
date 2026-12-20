@@ -240,3 +240,17 @@ The standard library is compiled at O3 once per compiler, in about four minutes,
 The TypeScript gap comes from the JavaScript number helpers at the exported boundary, which LLVM inlines and Rattle's optimizer does not always inline.
 
 **Still open.** A proved build. Rattle's Bazel rules prove a `rattle_binary` and its library before linking, and `zoni build --backend rattle --proved` writes such a module. That needs the finished `build/rattle`, and Rattle's automatic proofs may not yet cover all of the generated code.
+
+## 2026-12-20 · E13: Proved by Rattle
+
+**Setup.** The bootstrap finished after 359 minutes, with stages 4 and 5 byte-identical. `zoni build --backend rattle --proved` writes the generated crate into one Bazel module, cached under `~/.cache/zoni`, as a `rattle_binary` with `o3 = True`, and runs `bazel build`. Rattle proves the crate and every library crate below it, checks the typing, links the theorems into a verdict, and only then emits the executable.
+
+**First build.** Proving `core`, `os`, `access`, `heap`, `global`, `alloc` and `std` took 21 minutes with the stage 2 compiler and 8.6 minutes with the final one. After that, Bazel caches the library and a proved build of a Zoni program takes about 10 seconds. The generated code needed no changes: Rattle's automatic proofs covered all of it, including the `Result`-based trap handling, the labeled loops and the JavaScript number conversions.
+
+**Agreement.** Every conformance and example program, 16 files and 11,650 cases, builds proved. Each one gives 0 mismatches across Node, the interpreter, lowered Core, unproved Rattle and proved Rattle (`zoni diff --rattle --rattle-proved`).
+
+**Speed.** The proved `.zn` HTTP parser takes 294 ms for 2M parses, about 0.8× Rust. Unproved it takes 272 ms. The proved TypeScript build takes 680 ms.
+
+**What the proof says.** Rattle's threat model promises that every run of a verified executable has no undefined behavior, for any input and any thread schedule. That covers memory safety, in-bounds accesses and no data races, against its x86-64 and Linux models. Its trusted base is AnTT, Rattle's front end, its definitions, its machine model, the unverified `rattle` executable and Bazel. The proof does not say that the code computes what Core computes; Zoni tests that and does not prove it. Nor does it say the code never panics. The generated code avoids panicking operations by construction, but `main` has no contract yet.
+
+**Next.** `#[never_panics]` on the generated functions, so the absence of traps becomes part of Rattle's theorem. Then Core contracts translated to Rattle `ensures` clauses, so that a contract Z3 proves about Core is also proved about the machine code.

@@ -48,6 +48,10 @@ fn every_engine_agrees() {
         // A bootstrapped Rattle checkout (see `zoni build --backend rattle`).
         if std::env::var_os("ZONI_RATTLE").is_some() {
             cmd.arg("--rattle");
+            // Proved builds go through Bazel (ZONI_BAZEL).
+            if std::env::var_os("ZONI_BAZEL").is_some() {
+                cmd.arg("--rattle-proved");
+            }
         }
         let out = cmd.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
