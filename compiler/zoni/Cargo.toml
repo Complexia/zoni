@@ -1,0 +1,12 @@
+[package]
+name = "zoni-zn"
+description = "The .zn systems language frontend: parsing, typing, ownership checks and lowering to Zoni Core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zoni-core.workspace = true
+
+[dev-dependencies]
+zoni-interp.workspace = true

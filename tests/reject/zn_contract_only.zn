@@ -1,0 +1,8 @@
+// `old(..)` and `implies` belong in contracts; a literal must fit its type.
+// expect: ZN0301
+// expect: ZN0103
+pub fn f(x: u8) -> u8 {
+    let y: u8 = 300
+    if x > 1 implies x > 0 { return old(x) }
+    y
+}

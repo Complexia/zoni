@@ -1,0 +1,5 @@
+// Unbalanced braces are a syntax error.
+// expect: ZN0001
+pub fn f() -> u64 {
+    if true { 1
+}

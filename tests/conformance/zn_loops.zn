@@ -1,0 +1,93 @@
+// Loops, wrapping arithmetic and slices in .zn: compared across the
+// interpreter and the native build, and proved where contracts are given.
+
+// FNV-1a over bytes, with explicit wrapping.
+pub fn fnv1a(data: &[u8]) -> u32
+    panics never
+    allocations 0
+{
+    let mut h: u32 = 2166136261
+    for i in 0..data.len() {
+        h = (h ^ (data[i] as u32)).wrapping_mul(16777619)
+    }
+    h
+}
+
+// Sum of bytes cannot overflow u64 for any slice the runtime can hold.
+pub fn sum(data: &[u8]) -> u64
+    ensures result <= 255 * (data.len() as u64)
+    panics never
+{
+    let mut s: u64 = 0
+    for i in 0..data.len()
+        invariant s <= 255 * (i as u64)
+    {
+        s += data[i] as u64
+    }
+    s
+}
+
+// Index of the first byte equal to `b`, if any.
+pub fn find(data: &[u8], b: u8) -> Option<usize>
+    ensures result.is_some() implies result.unwrap() < data.len()
+    panics never
+{
+    let mut i = 0
+    while i < data.len()
+        invariant i <= data.len()
+    {
+        if data[i] == b {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+// Integer square root by binary search.
+pub fn isqrt(n: u64) -> u64
+    ensures result * result <= n
+    ensures (result + 1) * (result + 1) > n
+{
+    let mut lo: u64 = 0
+    let mut hi: u64 = 4294967296
+    while hi - lo > 1
+        invariant lo < hi and hi <= 4294967296
+        invariant lo * lo <= n
+        invariant hi * hi > n
+    {
+        let mid = lo + (hi - lo) / 2
+        if mid * mid <= n {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+// Signed arithmetic with explicit checks.
+pub fn clamp_add(a: i32, b: i32, lo: i32, hi: i32) -> i32
+    requires lo <= hi
+    ensures lo <= result and result <= hi
+{
+    let s = a.saturating_add(b)
+    if s < lo {
+        return lo
+    }
+    if s > hi {
+        return hi
+    }
+    s
+}
+
+// A deliberately unproved function: no invariant, so the bound on `n` is lost.
+pub fn count_zeros(data: &[u8]) -> u64 {
+    let mut n = 0
+    for i in 0..data.len() {
+        if data[i] == 0 {
+            n += 1
+        }
+    }
+    n
+}

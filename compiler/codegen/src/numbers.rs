@@ -257,6 +257,7 @@ fn callee_first_order(m: &Module) -> Vec<FnId> {
 }
 
 struct Lowerer<'a> {
+    #[allow(dead_code)]
     module: &'a Module,
     /// The partially lowered module: signatures of already-lowered callees.
     lowered: &'a Module,
@@ -397,6 +398,12 @@ impl Lowerer<'_> {
                 };
                 (mk(kind), env)
             }
+            StmtKind::AssignField { var, path, value } => {
+                let mut env = env;
+                let v = self.any(value, &env);
+                env.kill(*var);
+                (mk(StmtKind::AssignField { var: *var, path: path.clone(), value: v }), env)
+            }
             StmtKind::If { cond, then_, else_ } => {
                 let c = self.boolean(cond, &env);
                 let te = self.refine(&env, cond, true);
@@ -405,7 +412,7 @@ impl Lowerer<'_> {
                 let (eb, eo) = self.block(else_, ee);
                 (mk(StmtKind::If { cond: c, then_: tb, else_: eb }), to.join(&eo))
             }
-            StmtKind::While { cond, body, step } => {
+            StmtKind::While { cond, body, step, inv } => {
                 let was = self.rewriting;
                 // Fixpoint without rewriting.
                 self.rewriting = false;
@@ -421,7 +428,7 @@ impl Lowerer<'_> {
                 self.rewriting = was;
                 let (next, exit, (c, b2, s2)) = self.loop_once(cond, body, step, &head);
                 let _ = next;
-                (mk(StmtKind::While { cond: c, body: b2, step: s2 }), exit)
+                (mk(StmtKind::While { cond: c, body: b2, step: s2, inv: inv.clone() }), exit)
             }
             StmtKind::Break => {
                 if let Some((brk, _)) = self.loop_stack.last_mut() {
@@ -1073,14 +1080,17 @@ fn adapt(call: Expr, want: &Ty, span: Span, lw: &mut Lowerer) -> Expr {
 fn adapt_calls_block(m: &Module, b: &mut Block) {
     for s in b.iter_mut() {
         match &mut s.kind {
-            StmtKind::Let { init: e, .. } | StmtKind::Assign { value: e, .. } | StmtKind::Expr(e) => adapt_calls_expr(m, e),
+            StmtKind::Let { init: e, .. }
+            | StmtKind::Assign { value: e, .. }
+            | StmtKind::AssignField { value: e, .. }
+            | StmtKind::Expr(e) => adapt_calls_expr(m, e),
             StmtKind::Return(Some(e)) => adapt_calls_expr(m, e),
             StmtKind::If { cond, then_, else_ } => {
                 adapt_calls_expr(m, cond);
                 adapt_calls_block(m, then_);
                 adapt_calls_block(m, else_);
             }
-            StmtKind::While { cond, body, step } => {
+            StmtKind::While { cond, body, step, .. } => {
                 adapt_calls_expr(m, cond);
                 adapt_calls_block(m, body);
                 adapt_calls_block(m, step);

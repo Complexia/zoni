@@ -21,7 +21,7 @@ pub const RUNTIME: &str = include_str!("runtime.h");
 pub struct Unsupported(pub String);
 
 pub fn emit(m: &Module) -> Result<String, Unsupported> {
-    let mut e = Emitter { m, types: BTreeMap::new(), out: String::new(), tmp: 0, loops: vec![], f: None };
+    let mut e = Emitter { m, types: BTreeMap::new(), type_names: std::collections::HashSet::new(), out: String::new(), tmp: 0, loops: vec![], f: None };
     let mut fns = String::new();
     // Prototypes, so functions may call each other in any order.
     for f in &m.functions {
@@ -53,6 +53,7 @@ struct Emitter<'m> {
     m: &'m Module,
     /// Generated type definitions, keyed by C name.
     types: BTreeMap<String, String>,
+    type_names: std::collections::HashSet<String>,
     out: String,
     tmp: u32,
     loops: Vec<u32>,
@@ -121,12 +122,28 @@ impl<'m> Emitter<'m> {
             Ty::F64 => "double".into(),
             Ty::Slice(e) if **e == Ty::Int(IntTy::U8) => "zn_slice_u8".into(),
             Ty::Vec(e) if **e == Ty::Int(IntTy::U8) => "zn_vec_u8".into(),
+            Ty::Struct(sid) => {
+                let sd = &self.m.structs[*sid as usize];
+                let name = format!("zs_{}", sd.name);
+                if self.type_names.insert(name.clone()) {
+                    let mut fields = String::new();
+                    for (fname, ft) in &sd.fields {
+                        let t = self.ty(ft)?;
+                        fields.push_str(&format!(" {t} {fname};"));
+                    }
+                    // Keyed so that nested structs are defined before their users.
+                    let key = format!("{:04}_{name}", self.types.len());
+                    self.types.insert(key, format!("typedef struct {{{fields} }} {name};\n"));
+                }
+                name
+            }
             Ty::Option(inner) => {
                 let it = self.ty(inner)?;
                 let name = format!("zn_opt_{}", it.replace(' ', "_"));
-                self.types
-                    .entry(name.clone())
-                    .or_insert_with(|| format!("typedef struct {{ bool some; {it} val; }} {name};\n"));
+                if !self.types.values().any(|d| d.ends_with(&format!(" {name};\n"))) {
+                    let key = format!("{:04}_{name}", self.types.len());
+                    self.types.insert(key, format!("typedef struct {{ bool some; {it} val; }} {name};\n"));
+                }
                 name
             }
             other => return Err(Unsupported(format!("the C backend does not support {other} yet"))),
@@ -134,18 +151,42 @@ impl<'m> Emitter<'m> {
     }
 
     fn local(&self, v: VarId) -> String {
+        let raw = self.raw_local(v);
+        if self.is_inout(v) { format!("(*{raw})") } else { raw }
+    }
+
+    fn raw_local(&self, v: VarId) -> String {
         let f = self.f.unwrap();
         let name: String = f.locals[v as usize].name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
         format!("v{v}_{name}")
     }
 
+    fn is_inout(&self, v: VarId) -> bool {
+        let f = self.f.unwrap();
+        f.params.iter().position(|&p| p == v).is_some_and(|i| f.mode(i) == ParamMode::InOut)
+    }
+
+    /// The C lvalue for a place `x.f.g`.
+    fn place(&self, e: &Expr) -> Option<String> {
+        match &e.kind {
+            ExprKind::Var(v) => Some(self.local(*v)),
+            ExprKind::Field(a, i) => {
+                let base = self.place(a)?;
+                let Ty::Struct(sid) = &a.ty else { return None };
+                Some(format!("{base}.{}", self.m.structs[*sid as usize].fields[*i as usize].0))
+            }
+            _ => None,
+        }
+    }
+
     fn signature(&mut self, f: &Function, suffix: &str) -> Result<String, Unsupported> {
         let ret = self.ty(&f.ret)?;
         let mut ps = vec![];
-        for &p in &f.params {
+        for (i, &p) in f.params.iter().enumerate() {
             let l = &f.locals[p as usize];
             let name: String = l.name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-            ps.push(format!("{} v{p}_{name}", self.ty(&l.ty)?));
+            let star = if f.mode(i) == ParamMode::InOut { "*" } else { "" };
+            ps.push(format!("{}{star} v{p}_{name}", self.ty(&l.ty)?));
         }
         if ps.is_empty() {
             ps.push("void".into());
@@ -174,7 +215,7 @@ impl<'m> Emitter<'m> {
         writeln!(self.out, "static {sig} {{\n{body}}}\n").unwrap();
         // The wrapper enforces the same call-depth limit as the interpreter.
         let wsig = self.signature(f, "")?;
-        let args: Vec<String> = f.params.iter().map(|&p| self.local(p)).collect();
+        let args: Vec<String> = f.params.iter().map(|&p| self.raw_local(p)).collect();
         let ret = self.ty(&f.ret)?;
         writeln!(
             self.out,
@@ -201,6 +242,18 @@ impl<'m> Emitter<'m> {
                 let e = self.expr(init)?;
                 format!("{ind}{} = {e};\n", self.local(*var))
             }
+            StmtKind::AssignField { var, path, value } => {
+                let e = self.expr(value)?;
+                let mut lhs = self.local(*var);
+                let mut t = self.f.unwrap().locals[*var as usize].ty.clone();
+                for &i in path {
+                    let Ty::Struct(sid) = t else { return Err(Unsupported("field path".into())) };
+                    let (n, ft) = &self.m.structs[sid as usize].fields[i as usize];
+                    lhs = format!("{lhs}.{n}");
+                    t = ft.clone();
+                }
+                format!("{ind}{lhs} = {e};\n")
+            }
             StmtKind::If { cond, then_, else_ } => {
                 let c = self.expr(cond)?;
                 let t = self.block(then_, d + 1)?;
@@ -211,7 +264,7 @@ impl<'m> Emitter<'m> {
                     format!("{ind}if ({c}) {{\n{t}{ind}}} else {{\n{e}{ind}}}\n")
                 }
             }
-            StmtKind::While { cond, body, step } => {
+            StmtKind::While { cond, body, step, .. } => {
                 let id = self.tmp + 1;
                 self.tmp += 1;
                 let c = self.expr(cond)?;
@@ -280,9 +333,24 @@ impl<'m> Emitter<'m> {
                 format!("(({c}) ? ({a}) : ({b}))")
             }
             ExprKind::Call(fid, args) => {
-                let name = self.m.functions[*fid as usize].name.clone();
-                let refs: Vec<&Expr> = args.iter().collect();
-                self.ordered(&refs, |n| format!("zf_{name}({})", n.join(", ")))?
+                let callee = &self.m.functions[*fid as usize];
+                let name = callee.name.clone();
+                let mut decls = String::new();
+                let mut names = vec![];
+                for (i, a) in args.iter().enumerate() {
+                    let n = self.fresh();
+                    if callee.mode(i) == ParamMode::InOut {
+                        let p = self.place(a).ok_or_else(|| Unsupported("in-out argument is not a place".into()))?;
+                        let t = self.ty(&a.ty)?;
+                        decls.push_str(&format!("{t} *{n} = &{p}; "));
+                    } else {
+                        let t = self.ty(&a.ty)?;
+                        let v = self.expr(a)?;
+                        decls.push_str(&format!("{t} {n} = {v}; "));
+                    }
+                    names.push(n);
+                }
+                format!("({{ {decls}zf_{name}({}); }})", names.join(", "))
             }
             ExprKind::Len(s) => format!("(({}).len)", self.expr(s)?),
             ExprKind::Index(s, i) => {
@@ -309,8 +377,20 @@ impl<'m> Emitter<'m> {
                 let b = self.expr(body)?;
                 format!("({{ {} = {i}; {b}; }})", self.local(*v))
             }
-            ExprKind::StructLit(..) | ExprKind::Field(..) => {
-                return Err(Unsupported("structs are not supported by the C backend yet".into()));
+            ExprKind::StructLit(sid, fields) => {
+                let sd = &self.m.structs[*sid as usize];
+                let st = self.ty(&ty)?;
+                let names: Vec<String> = sd.fields.iter().map(|(n, _)| n.clone()).collect();
+                let refs: Vec<&Expr> = fields.iter().collect();
+                self.ordered(&refs, |n| {
+                    let inits: Vec<String> = names.iter().zip(n).map(|(f, v)| format!(".{f} = {v}")).collect();
+                    format!("({st}){{ {} }}", inits.join(", "))
+                })?
+            }
+            ExprKind::Field(a, i) => {
+                let Ty::Struct(sid) = &a.ty else { return Err(Unsupported("field of a non-struct".into())) };
+                let fname = self.m.structs[*sid as usize].fields[*i as usize].0.clone();
+                format!("(({}).{fname})", self.expr(a)?)
             }
             ExprKind::Result | ExprKind::Old(_) => return Err(Unsupported("contract expression in a body".into())),
         })
@@ -489,9 +569,21 @@ impl<'m> Emitter<'m> {
             for (i, &p) in f.params.iter().enumerate() {
                 let t = &f.locals[p as usize].ty;
                 let a = format!("a{i}");
+                if f.mode(i) == ParamMode::InOut {
+                    ok = false;
+                }
                 match t {
                     Ty::F64 => writeln!(parse, "    double {a}; if (!zn_parse_number(argv[{i}], &{a})) return 2;").unwrap(),
                     Ty::Bool => writeln!(parse, "    bool {a}; if (!zn_parse_bool(argv[{i}], &{a})) return 2;").unwrap(),
+                    Ty::Int(it) => writeln!(
+                        parse,
+                        "    __int128 {a}w; if (!zn_parse_int(argv[{i}], {}, {}, &{a}w)) return 2; {} {a} = ({}){a}w;",
+                        i128_c(it.min_value()),
+                        i128_c(it.max_value()),
+                        int_c(*it),
+                        int_c(*it)
+                    )
+                    .unwrap(),
                     Ty::Slice(e) if **e == Ty::Int(IntTy::U8) => {
                         writeln!(parse, "    zn_slice_u8 {a}; if (!zn_parse_bytes(argv[{i}], &{a})) return 2;").unwrap();
                         writeln!(frees, "    free((void *){a}.ptr);").unwrap();

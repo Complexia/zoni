@@ -95,6 +95,12 @@ pub enum TrapKind {
     CastOutOfRange,
     StackExhausted,
     FuelExhausted,
+    /// A `requires` clause was false on entry (contract checking only).
+    RequiresViolated,
+    /// An `ensures` clause was false on return (contract checking only).
+    EnsuresViolated,
+    /// A loop invariant was false at the loop head (contract checking only).
+    InvariantViolated,
 }
 
 impl TrapKind {
@@ -108,6 +114,9 @@ impl TrapKind {
             TrapKind::CastOutOfRange => "value does not fit the target type",
             TrapKind::StackExhausted => "call depth limit exceeded",
             TrapKind::FuelExhausted => "step limit exceeded",
+            TrapKind::RequiresViolated => "precondition violated",
+            TrapKind::EnsuresViolated => "postcondition violated",
+            TrapKind::InvariantViolated => "loop invariant violated",
         }
     }
 }
@@ -132,7 +141,11 @@ pub struct Interpreter<'m> {
     pub fuel: u64,
     pub max_depth: u32,
     pub stats: Stats,
+    /// Evaluate `requires` on entry and `ensures` on return.
+    pub check_contracts: bool,
     depth: u32,
+    /// Contract clauses use mathematical integers.
+    math: bool,
 }
 
 enum Flow {
@@ -146,7 +159,15 @@ type R<T> = Result<T, Trap>;
 
 impl<'m> Interpreter<'m> {
     pub fn new(module: &'m Module) -> Self {
-        Interpreter { module, fuel: 1_000_000_000, max_depth: 1_000, stats: Stats::default(), depth: 0 }
+        Interpreter {
+            module,
+            fuel: 1_000_000_000,
+            max_depth: 1_000,
+            stats: Stats::default(),
+            check_contracts: false,
+            depth: 0,
+            math: false,
+        }
     }
 
     pub fn call_by_name(&mut self, name: &str, args: Vec<Value>) -> R<Value> {
@@ -155,22 +176,55 @@ impl<'m> Interpreter<'m> {
     }
 
     pub fn call(&mut self, fid: FnId, args: Vec<Value>, span: Span) -> R<Value> {
+        self.call_full(fid, args, span).map(|(v, _)| v)
+    }
+
+    /// Call a function; also return the final values of its parameters, which
+    /// in-out parameters write back to the caller.
+    pub fn call_full(&mut self, fid: FnId, args: Vec<Value>, span: Span) -> R<(Value, Vec<Value>)> {
         let f = &self.module.functions[fid as usize];
         if self.depth >= self.max_depth {
             return Err(Trap { kind: TrapKind::StackExhausted, span, function: f.name.clone() });
         }
         self.depth += 1;
         self.stats.max_depth = self.stats.max_depth.max(self.depth);
-        let mut frame = Frame { f, locals: vec![None; f.locals.len()] };
+        let mut frame = Frame { f, locals: vec![None; f.locals.len()], result: None, old: vec![] };
         for (&p, a) in f.params.iter().zip(args) {
             frame.locals[p as usize] = Some(a);
         }
+        if self.check_contracts {
+            frame.old = frame.locals.clone();
+            for r in &f.contract.requires {
+                if !self.contract_clause(&mut frame, r)? {
+                    self.depth -= 1;
+                    return Err(Trap { kind: TrapKind::RequiresViolated, span: r.span, function: f.name.clone() });
+                }
+            }
+        }
         let flow = self.block(&mut frame, &f.body);
         self.depth -= 1;
-        match flow? {
-            Flow::Return(v) => Ok(v),
-            _ => Ok(Value::Unit),
+        let v = match flow? {
+            Flow::Return(v) => v,
+            _ => Value::Unit,
+        };
+        if self.check_contracts && !f.contract.ensures.is_empty() {
+            frame.result = Some(v.clone());
+            for e in &f.contract.ensures {
+                if !self.contract_clause(&mut frame, e)? {
+                    return Err(Trap { kind: TrapKind::EnsuresViolated, span: e.span, function: f.name.clone() });
+                }
+            }
         }
+        let finals = f.params.iter().map(|&p| frame.locals[p as usize].clone().unwrap_or(Value::Unit)).collect();
+        Ok((v, finals))
+    }
+
+    fn contract_clause(&mut self, frame: &mut Frame, e: &Expr) -> R<bool> {
+        let was = self.math;
+        self.math = true;
+        let r = self.expr(frame, e);
+        self.math = was;
+        Ok(r?.as_bool())
     }
 
     fn tick(&mut self, frame: &Frame, span: Span) -> R<()> {
@@ -199,6 +253,12 @@ impl<'m> Interpreter<'m> {
                 frame.locals[*var as usize] = Some(v);
                 Ok(Flow::Normal)
             }
+            StmtKind::AssignField { var, path, value } => {
+                let v = self.expr(frame, value)?;
+                let slot = frame.locals[*var as usize].as_mut().expect("unbound local");
+                set_path(slot, path, v);
+                Ok(Flow::Normal)
+            }
             StmtKind::If { cond, then_, else_ } => {
                 if self.expr(frame, cond)?.as_bool() {
                     self.block(frame, then_)
@@ -206,9 +266,16 @@ impl<'m> Interpreter<'m> {
                     self.block(frame, else_)
                 }
             }
-            StmtKind::While { cond, body, step } => {
+            StmtKind::While { cond, body, step, inv } => {
                 loop {
                     self.tick(frame, s.span)?;
+                    if self.check_contracts {
+                        for i in inv {
+                            if !self.contract_clause(frame, i)? {
+                                return Err(Trap { kind: TrapKind::InvariantViolated, span: i.span, function: frame.f.name.clone() });
+                            }
+                        }
+                    }
                     if !self.expr(frame, cond)?.as_bool() {
                         break;
                     }
@@ -246,6 +313,11 @@ impl<'m> Interpreter<'m> {
     }
 
     fn int_result(&self, frame: &Frame, t: IntTy, v: Option<i128>, span: Span) -> R<Value> {
+        if self.math {
+            if let Some(v) = v {
+                return Ok(Value::Int(v));
+            }
+        }
         match v {
             Some(v) if t.contains(v) => Ok(Value::Int(v)),
             _ => self.trap(frame, TrapKind::Overflow, span),
@@ -299,7 +371,17 @@ impl<'m> Interpreter<'m> {
                 for a in args {
                     vals.push(self.expr(frame, a)?);
                 }
-                self.call(*fid, vals, e.span)
+                let callee = &self.module.functions[*fid as usize];
+                let (v, finals) = self.call_full(*fid, vals, e.span)?;
+                for (i, a) in args.iter().enumerate() {
+                    if callee.mode(i) == ParamMode::InOut {
+                        if let Some((var, path)) = zoni_core::check::place_of(a) {
+                            let slot = frame.locals[var as usize].as_mut().expect("unbound local");
+                            set_path(slot, &path, finals[i].clone());
+                        }
+                    }
+                }
+                Ok(v)
             }
             ExprKind::Len(a) => {
                 let s = self.expr(frame, a)?;
@@ -363,7 +445,8 @@ impl<'m> Interpreter<'m> {
                 frame.locals[*v as usize] = Some(x);
                 self.expr(frame, body)
             }
-            ExprKind::Result | ExprKind::Old(_) => unreachable!("contract-only expression in a body"),
+            ExprKind::Result => Ok(frame.result.clone().expect("`result` outside an ensures clause")),
+            ExprKind::Old(v) => Ok(frame.old.get(*v as usize).cloned().flatten().expect("`old` outside a contract")),
         }
     }
 
@@ -524,6 +607,19 @@ impl<'m> Interpreter<'m> {
 struct Frame<'m> {
     f: &'m Function,
     locals: Vec<Option<Value>>,
+    result: Option<Value>,
+    /// Parameter values on entry, for `old(..)` (contract checking only).
+    old: Vec<Option<Value>>,
+}
+
+fn set_path(slot: &mut Value, path: &[u32], v: Value) {
+    match path.split_first() {
+        None => *slot = v,
+        Some((&i, rest)) => match slot {
+            Value::Struct(fs) => set_path(&mut Rc::make_mut(fs)[i as usize], rest, v),
+            _ => panic!("field assignment on a non-struct value"),
+        },
+    }
 }
 
 /// Render a value the way JavaScript's `String(v)` would for the value's

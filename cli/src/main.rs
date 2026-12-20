@@ -73,12 +73,33 @@ enum Cmd {
         #[arg(long, default_value = "-O2")]
         opt: String,
     },
+    /// Prove contracts and trap freedom with Z3 (`$ZONI_Z3` or `z3` on PATH).
+    ///
+    /// Counterexamples are replayed in the reference interpreter: a refuted
+    /// obligation comes with concrete arguments that make the code fail.
+    Prove {
+        file: PathBuf,
+        /// Only this function.
+        #[arg(long)]
+        function: Option<String>,
+        #[arg(long)]
+        json: bool,
+        /// Append the SMT-LIB queries to this file.
+        #[arg(long)]
+        smt: Option<PathBuf>,
+        /// Solver timeout per obligation, in milliseconds.
+        #[arg(long, default_value_t = 10000)]
+        timeout: u32,
+    },
     /// Run a native function in the reference interpreter.
     ///
     /// Arguments: a number (`42`, `-1.5`, `NaN`), a boolean, or bytes as
     /// `hex:0001ff`, `@path` (file contents) or `-` (stdin).
     Run {
         file: PathBuf,
+        /// Check `requires`, `ensures` and loop invariants while running.
+        #[arg(long)]
+        contracts: bool,
         function: String,
         args: Vec<String>,
     },
@@ -95,7 +116,7 @@ fn real_main() -> ExitCode {
     match cli.cmd {
         Cmd::Check { file, json } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
-            let out = zoni_ts::lower(&src);
+            let out = frontend(&src);
             report(&src, &out.diagnostics, json);
             if out.has_errors() {
                 return ExitCode::FAILURE;
@@ -112,7 +133,7 @@ fn real_main() -> ExitCode {
         }
         Cmd::Core { file, lower } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
-            let out = zoni_ts::lower(&src);
+            let out = frontend(&src);
             report(&src, &out.diagnostics, false);
             if out.has_errors() {
                 return ExitCode::FAILURE;
@@ -140,13 +161,23 @@ fn real_main() -> ExitCode {
         }
         Cmd::Verify { file, json } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
-            let out = zoni_ts::lower(&src);
+            let out = frontend(&src);
             report(&src, &out.diagnostics, json);
             if out.has_errors() {
                 return ExitCode::FAILURE;
             }
             let fx = zoni_verify::effects::analyze(&out.module);
-            let diags = zoni_verify::effects::check(&out.module, &fx, &src);
+            let mut diags = zoni_verify::effects::check(&out.module, &fx, &src);
+            let (proofs, proof_diags) = prove_summaries(&out.module);
+            diags.extend(proof_diags);
+            // Trap sites the solver proved unreachable discharge `panic`
+            // effect and `panics never` violations.
+            let safe: Vec<&str> = proofs.iter().filter(|p| p.no_traps == Some(true)).map(|p| p.name.as_str()).collect();
+            diags.retain(|d| {
+                let f = d.message.split('`').nth(1).unwrap_or("");
+                let panic_claim = d.code == "ZV0103" || (d.code == "ZV0101" && d.message.contains("`panic`"));
+                !(panic_claim && safe.contains(&f))
+            });
             report(&src, &diags, json);
             let violations: Vec<String> = diags
                 .iter()
@@ -162,13 +193,14 @@ fn real_main() -> ExitCode {
                 })
                 .collect();
             let (_, lowering) = zoni_codegen::numbers::lower_numbers(&out.module);
-            let ev = zoni_verify::report::build(&out.module, &fx, &lowering, &violations);
+            let ev = zoni_verify::report::build_with(&out.module, &fx, &lowering, &violations, &proofs);
             if json {
                 println!("{}", zoni_verify::report::to_json(&ev));
             } else {
                 print!("{}", zoni_verify::report::render(&ev));
             }
-            if diags.iter().any(|d| d.is_error()) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+            let violated = ev.iter().any(|f| f.claims.iter().any(|c| c.status == zoni_verify::report::Status::Violated));
+            if violated || diags.iter().any(|d| d.is_error()) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
         Cmd::Build { file, output, no_lower, emit_c, cc, opt } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
@@ -186,7 +218,7 @@ fn real_main() -> ExitCode {
         }
         Cmd::Diff { file, cases, seed, no_node, native } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
-            let out = zoni_ts::lower(&src);
+            let out = frontend(&src);
             report(&src, &out.diagnostics, false);
             if out.has_errors() {
                 return ExitCode::FAILURE;
@@ -199,7 +231,7 @@ fn real_main() -> ExitCode {
             }
             let cs = diff::generate_cases(&out.module, &src, cases, seed);
             let mut engines: Vec<Box<dyn diff::Engine>> = vec![];
-            if !no_node {
+            if !no_node && !src.name.ends_with(".zn") {
                 engines.push(Box::new(diff::node_engine(&file)));
             }
             engines.push(Box::new(diff::Interp { label: "core", module: &out.module }));
@@ -232,9 +264,39 @@ fn real_main() -> ExitCode {
                 }
             }
         }
-        Cmd::Run { file, function, args } => {
+        Cmd::Prove { file, function, json, smt, timeout } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
-            let out = zoni_ts::lower(&src);
+            let out = frontend(&src);
+            report(&src, &out.diagnostics, json);
+            if out.has_errors() {
+                return ExitCode::FAILURE;
+            }
+            let Some(z3) = zoni_prove::z3::find() else {
+                eprintln!("error: z3 not found; install it or set ZONI_Z3 to its path");
+                return ExitCode::from(2);
+            };
+            if let Some(p) = &smt {
+                let _ = std::fs::remove_file(p);
+            }
+            let opts = zoni_prove::Options { z3, timeout_ms: timeout, inline_depth: 4, dump: smt };
+            let mut ok = true;
+            for (i, f) in out.module.functions.iter().enumerate() {
+                if function.as_ref().is_some_and(|n| n != &f.name) {
+                    continue;
+                }
+                let p = zoni_prove::prove_function(&out.module, i as u32, &opts);
+                ok &= p.all_proved() || (p.unsupported.is_none() && p.obligations.is_empty() && !p.vacuous);
+                if json {
+                    println!("{}", prove_json(&src, &p));
+                } else {
+                    print!("{}", prove_text(&src, &p));
+                }
+            }
+            if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+        }
+        Cmd::Run { file, contracts, function, args } => {
+            let Some(src) = load(&file) else { return ExitCode::from(2) };
+            let out = frontend(&src);
             report(&src, &out.diagnostics, false);
             if out.has_errors() {
                 return ExitCode::FAILURE;
@@ -259,6 +321,7 @@ fn real_main() -> ExitCode {
                 }
             }
             let mut it = Interpreter::new(&out.module);
+            it.check_contracts = contracts;
             match it.call_by_name(&function, vals) {
                 Ok(v) => {
                     println!("{}", zoni_interp::display_js(&v));
@@ -276,7 +339,7 @@ fn real_main() -> ExitCode {
 
 /// TypeScript -> Core -> (lowered) Core -> C -> executable.
 fn build_native(src: &SourceFile, lower: bool, output: &std::path::Path, emit_c: bool, cc: &str, opt: &str) -> Result<(), String> {
-    let out = zoni_ts::lower(src);
+    let out = frontend(src);
     if out.has_errors() {
         let mut s = String::new();
         for d in &out.diagnostics {
@@ -308,6 +371,163 @@ fn build_native(src: &SourceFile, lower: bool, output: &std::path::Path, emit_c:
     Ok(())
 }
 
+/// Run the prover when Z3 is available and summarise per function.
+fn prove_summaries(m: &zoni_core::Module) -> (Vec<zoni_verify::report::ProofSummary>, Vec<zoni_core::Diagnostic>) {
+    let Some(z3) = zoni_prove::z3::find() else { return (vec![], vec![]) };
+    let opts = zoni_prove::Options { z3, timeout_ms: 10000, inline_depth: 4, dump: None };
+    let proofs = zoni_prove::prove_module(m, &opts);
+    // No trap is reachable from `f` if its own obligations (including
+    // inlined callees) are proved and every callee is trap-free too.
+    let n = m.functions.len();
+    let mut safe: Vec<bool> = proofs.iter().map(|p| p.traps_proved() && !p.vacuous).collect();
+    loop {
+        let mut changed = false;
+        for i in 0..n {
+            if !safe[i] {
+                continue;
+            }
+            let mut callees = vec![];
+            zoni_core::ir::walk_block_exprs(&m.functions[i].body, &mut |e| {
+                if let zoni_core::ExprKind::Call(g, _) = e.kind {
+                    callees.push(g as usize);
+                }
+            });
+            if callees.iter().any(|&g| !safe[g]) {
+                safe[i] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut diags = vec![];
+    for p in &proofs {
+        use zoni_core::Diagnostic;
+        if p.vacuous {
+            diags.push(
+                Diagnostic::error("ZP0003", p.span, format!("the preconditions of `{}` can never hold together", p.name))
+                    .with_help("every proof about this function is vacuous; weaken or fix its `requires`"),
+            );
+        }
+        for o in &p.obligations {
+            match &o.status {
+                zoni_prove::Status::Refuted { args, replay } => diags.push(
+                    Diagnostic::error("ZP0001", o.span, format!("`{}` can fail: {} is not guaranteed", p.name, o.kind.describe().trim_end_matches(" holds")))
+                        .with_note(format!("counterexample: {}", args.join(", ")))
+                        .with_note(format!("replayed in the interpreter: {replay}"))
+                        .with_help("fix the code, or the contract if it states the wrong thing; `zoni prove` lists every obligation"),
+                ),
+                zoni_prove::Status::Unproved { args, note } => diags.push(
+                    Diagnostic::warning("ZP0002", o.span, format!("could not prove that {} in `{}`", o.kind.describe(), p.name))
+                        .with_note(format!("solver model: {}", args.join(", ")))
+                        .with_note(note.clone()),
+                ),
+                _ => {}
+            }
+        }
+    }
+    let sums = proofs
+        .iter()
+        .zip(safe)
+        .map(|(p, safe)| {
+            let contract: Vec<_> = p.obligations.iter().filter(|o| !o.kind.is_trap()).collect();
+            zoni_verify::report::ProofSummary {
+                name: p.name.clone(),
+                no_traps: if p.unsupported.is_some() { None } else { Some(safe) },
+                contract_proved: contract.iter().filter(|o| o.status == zoni_prove::Status::Proved).count(),
+                contract_total: contract.len(),
+                contract_refuted: contract.iter().filter(|o| matches!(o.status, zoni_prove::Status::Refuted { .. })).count(),
+                unsupported: p.unsupported.clone(),
+                vacuous: p.vacuous,
+            }
+        })
+        .collect();
+    (sums, diags)
+}
+
+fn loc(src: &SourceFile, span: zoni_core::Span) -> String {
+    let (l, c) = src.line_col(span.lo);
+    format!("{}:{l}:{c}", src.name)
+}
+
+fn prove_text(src: &SourceFile, p: &zoni_prove::FnProof) -> String {
+    use zoni_prove::Status;
+    let mut s = format!("{}\n", p.name);
+    if let Some(u) = &p.unsupported {
+        s.push_str(&format!("  unsupported: {u}\n\n"));
+        return s;
+    }
+    if p.vacuous {
+        s.push_str("  VACUOUS  the preconditions are unsatisfiable, so every result below is meaningless\n");
+    }
+    for o in &p.obligations {
+        let via = o.via.as_ref().map(|v| format!(" (inlined from `{v}`)")).unwrap_or_default();
+        let (tag, extra) = match &o.status {
+            Status::Proved => ("proved ", String::new()),
+            Status::Unknown => ("UNKNOWN", " solver gave up".to_string()),
+            Status::Refuted { args, replay } => ("REFUTED", format!("\n           counterexample: ({})\n           replay: {replay}", args.join(", "))),
+            Status::Unproved { args, note } => ("UNPROVED", format!("\n           model: ({})\n           {note}", args.join(", "))),
+        };
+        s.push_str(&format!("  {tag}  {:<44} {}{via}{extra}\n", o.kind.describe(), loc(src, o.span)));
+        if !matches!(o.status, Status::Proved) {
+            let text = src.snippet(o.span).lines().next().unwrap_or("").trim();
+            if !text.is_empty() {
+                s.push_str(&format!("           clause: {text}\n"));
+            }
+        }
+    }
+    let n = p.obligations.len();
+    let k = p.obligations.iter().filter(|o| o.status == Status::Proved).count();
+    s.push_str(&format!("  {k}/{n} obligations proved"));
+    if !p.assumed.is_empty() {
+        s.push_str(&format!("; assumes the contracts of {}", p.assumed.iter().map(|a| format!("`{a}`")).collect::<Vec<_>>().join(", ")));
+    }
+    s.push_str("\n\n");
+    s
+}
+
+fn prove_json(src: &SourceFile, p: &zoni_prove::FnProof) -> String {
+    use zoni_core::diag::json_str;
+    use zoni_prove::Status;
+    let obs: Vec<String> = p
+        .obligations
+        .iter()
+        .map(|o| {
+            let (st, detail) = match &o.status {
+                Status::Proved => ("proved", String::new()),
+                Status::Unknown => ("unknown", String::new()),
+                Status::Refuted { args, replay } => (
+                    "refuted",
+                    format!(",\"counterexample\":[{}],\"replay\":{}", args.iter().map(|a| json_str(a)).collect::<Vec<_>>().join(","), json_str(replay)),
+                ),
+                Status::Unproved { args, note } => (
+                    "unproved",
+                    format!(",\"model\":[{}],\"note\":{}", args.iter().map(|a| json_str(a)).collect::<Vec<_>>().join(","), json_str(note)),
+                ),
+            };
+            format!("{{\"obligation\":{},\"at\":{},\"status\":\"{st}\"{detail}}}", json_str(&o.kind.describe()), json_str(&loc(src, o.span)))
+        })
+        .collect();
+    format!(
+        "{{\"function\":{},\"unsupported\":{},\"vacuous\":{},\"obligations\":[{}]}}",
+        json_str(&p.name),
+        p.unsupported.as_ref().map(|u| json_str(u)).unwrap_or("null".into()),
+        p.vacuous,
+        obs.join(",")
+    )
+}
+
+/// Pick the frontend by file extension: `.zn` or TypeScript.
+fn frontend(src: &SourceFile) -> zoni_ts::Lowered {
+    if src.name.ends_with(".zn") {
+        let out = zoni_zn::lower(src);
+        zoni_ts::Lowered { module: out.module, diagnostics: out.diagnostics, skipped: vec![] }
+    } else {
+        zoni_ts::lower(src)
+    }
+}
+
 fn load(path: &PathBuf) -> Option<SourceFile> {
     match std::fs::read_to_string(path) {
         Ok(t) => Some(SourceFile::new(path.display().to_string(), t)),
@@ -335,6 +555,10 @@ pub fn parse_arg(t: &Ty, a: &str) -> Result<Value, String> {
             "true" => Ok(Value::Bool(true)),
             "false" => Ok(Value::Bool(false)),
             _ => Err(format!("`{a}` is not a boolean")),
+        },
+        Ty::Int(it) => match a.parse::<i128>() {
+            Ok(v) if it.contains(v) => Ok(Value::Int(v)),
+            _ => Err(format!("`{a}` is not a `{}`", it.name())),
         },
         Ty::Slice(e) if **e == Ty::Int(zoni_core::IntTy::U8) => {
             let bytes = if let Some(h) = a.strip_prefix("hex:") {

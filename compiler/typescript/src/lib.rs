@@ -345,6 +345,7 @@ impl Lowerer<'_> {
         }
         Some(Function {
             name,
+            modes: vec![ParamMode::Value; params.len()],
             params,
             ret: sig.ret.core(),
             locals: cx.locals,
@@ -370,7 +371,7 @@ impl Lowerer<'_> {
             let end = (lit.end as usize).saturating_sub(1).max(start);
             let text = &self.file.text[start..end];
             let text_trim = text.trim();
-            let lead = text.len() - text.trim_start().len();
+            let _lead = text.len() - text.trim_start().len();
             let span = sp(d.span);
             if text_trim == "use native" {
                 c.span = span;
@@ -542,7 +543,7 @@ impl Lowerer<'_> {
                 cx.loop_depth += 1;
                 let body = self.sub_block(cx, &w.body);
                 cx.loop_depth -= 1;
-                one(StmtKind::While { cond, body: body?, step: vec![] })
+                one(StmtKind::While { cond, body: body?, step: vec![], inv: vec![] })
             }
             Statement::DoWhileStatement(w) => {
                 // do { body } while (c)  ==>  while (true) { body } step { if (!c) break }
@@ -556,7 +557,7 @@ impl Lowerer<'_> {
                     kind: StmtKind::If { cond: not_c, then_: vec![Stmt { kind: StmtKind::Break, span }], else_: vec![] },
                     span,
                 }];
-                one(StmtKind::While { cond: Expr::lit_bool(true, span), body, step })
+                one(StmtKind::While { cond: Expr::lit_bool(true, span), body, step, inv: vec![] })
             }
             Statement::ForStatement(f) => {
                 cx.scopes.push(Scope::default());
@@ -633,7 +634,7 @@ impl Lowerer<'_> {
             None => Some(vec![]),
         };
         cx.loop_depth -= 1;
-        out.push(Stmt { kind: StmtKind::While { cond, body: body?, step: step? }, span });
+        out.push(Stmt { kind: StmtKind::While { cond, body: body?, step: step?, inv: vec![] }, span });
         Some(out)
     }
 

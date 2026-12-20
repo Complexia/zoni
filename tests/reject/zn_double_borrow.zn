@@ -1,0 +1,13 @@
+// The same account is borrowed mutably twice in one call.
+// expect: ZN0205
+struct Account { balance: u64 }
+fn swap(a: &mut Account, b: &mut Account) {
+    let t = a.balance
+    a.balance = b.balance
+    b.balance = t
+}
+pub fn alias() -> u64 {
+    let mut x = Account { balance: 3 }
+    swap(&mut x, &mut x)
+    x.balance
+}

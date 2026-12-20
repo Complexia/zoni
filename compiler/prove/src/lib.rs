@@ -1,0 +1,1163 @@
+//! Static proof of Core contracts and trap freedom with an SMT solver.
+//!
+//! Each function is executed symbolically over mathematical integers.
+//! Every operation that can trap produces an *obligation* (the operands are
+//! in range, the index is in bounds, ...), as do callee preconditions, loop
+//! invariants and the function's own `ensures` clauses. An obligation is
+//! proved when `reach ∧ ¬condition` is unsatisfiable given the declared
+//! `requires`. Otherwise the solver's model is turned into concrete
+//! arguments and replayed in the reference interpreter: a counterexample
+//! that reproduces is a confirmed bug; one that does not is reported as
+//! unproved (typically a loop that needs an invariant).
+//!
+//! Integer values carry their type's range as a fact. Control flow merges
+//! at joins (`ite`), so the formula grows linearly with the function.
+//! Loops are cut with their invariants: variables the loop writes are
+//! havocked, the invariant is assumed at the head and re-proved after the
+//! step. Calls to functions with contracts are modular (prove `requires`,
+//! assume `ensures`); calls to functions without contracts are inlined up
+//! to a fixed depth.
+//!
+//! The encoding is sound with respect to the reference interpreter for the
+//! supported fragment (integers, bools, structs, options, byte slices).
+//! Functions using `f64` are reported as unsupported.
+
+pub mod z3;
+
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write;
+
+use zoni_core::ir::*;
+use zoni_core::{IntTy, Span, Ty};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObKind {
+    Overflow(&'static str),
+    DivZero,
+    Shift,
+    Bounds,
+    Unwrap,
+    SubSlice,
+    Cast,
+    CalleeRequires(String, usize),
+    InvariantEntry,
+    InvariantPreserved,
+    Ensures(usize),
+}
+
+impl ObKind {
+    pub fn is_trap(&self) -> bool {
+        !matches!(self, ObKind::CalleeRequires(..) | ObKind::InvariantEntry | ObKind::InvariantPreserved | ObKind::Ensures(_))
+    }
+    pub fn describe(&self) -> String {
+        match self {
+            ObKind::Overflow(op) => format!("`{op}` does not overflow"),
+            ObKind::DivZero => "the divisor is not zero".into(),
+            ObKind::Shift => "the shift amount is below the bit width".into(),
+            ObKind::Bounds => "the index is in bounds".into(),
+            ObKind::Unwrap => "the option is `Some`".into(),
+            ObKind::SubSlice => "the sub-slice range is valid".into(),
+            ObKind::Cast => "the conversion fits the target type".into(),
+            ObKind::CalleeRequires(f, i) => format!("precondition {} of `{f}` holds", i + 1),
+            ObKind::InvariantEntry => "the loop invariant holds on entry".into(),
+            ObKind::InvariantPreserved => "the loop invariant is preserved".into(),
+            ObKind::Ensures(i) => format!("postcondition {} holds", i + 1),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Proved,
+    /// The solver found a counterexample and the interpreter reproduced the
+    /// failure on it.
+    Refuted { args: Vec<String>, replay: String },
+    /// The solver found a model, but replaying it did not fail: the proof
+    /// needs more information (usually a loop invariant).
+    Unproved { args: Vec<String>, note: String },
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+pub struct Obligation {
+    pub kind: ObKind,
+    pub span: Span,
+    /// The callee this obligation was inlined from, if any.
+    pub via: Option<String>,
+    reach: String,
+    cond: String,
+    pub status: Status,
+}
+
+#[derive(Clone, Debug)]
+pub struct FnProof {
+    pub name: String,
+    pub span: Span,
+    /// Why the function could not be encoded.
+    pub unsupported: Option<String>,
+    /// `requires` is unsatisfiable: every other result is vacuous.
+    pub vacuous: bool,
+    pub obligations: Vec<Obligation>,
+    /// Callee contracts assumed by modular reasoning.
+    pub assumed: Vec<String>,
+}
+
+impl FnProof {
+    pub fn traps_proved(&self) -> bool {
+        self.unsupported.is_none() && self.obligations.iter().filter(|o| o.kind.is_trap()).all(|o| o.status == Status::Proved)
+    }
+    pub fn ensures_proved(&self) -> bool {
+        self.unsupported.is_none() && self.obligations.iter().filter(|o| !o.kind.is_trap()).all(|o| o.status == Status::Proved)
+    }
+    pub fn all_proved(&self) -> bool {
+        self.unsupported.is_none() && !self.vacuous && self.obligations.iter().all(|o| o.status == Status::Proved)
+    }
+}
+
+pub struct Options {
+    pub z3: String,
+    pub timeout_ms: u32,
+    pub inline_depth: u32,
+    /// Append the SMT transcript of each function.
+    pub dump: Option<std::path::PathBuf>,
+}
+
+/// Prove every function in `m`.
+pub fn prove_module(m: &Module, opts: &Options) -> Vec<FnProof> {
+    (0..m.functions.len()).map(|i| prove_function(m, i as FnId, opts)).collect()
+}
+
+pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
+    let f = &m.functions[fid as usize];
+    let mut proof = FnProof { name: f.name.clone(), span: f.span, unsupported: None, vacuous: false, obligations: vec![], assumed: vec![] };
+    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid] };
+    // Parameters.
+    let mut env: Env = vec![None; f.locals.len()];
+    let mut param_vals = vec![];
+    for &p in &f.params {
+        let t = f.locals[p as usize].ty.clone();
+        let v = cx.fresh(&t, &f.locals[p as usize].name);
+        env[p as usize] = Some(v.clone());
+        param_vals.push(v);
+    }
+    let entry = env.clone();
+    let mut frame = Frame { f, env, entry: entry.clone(), result: None, via: None, ret_ty: f.ret.clone() };
+    for r in &f.contract.requires {
+        let t = cx.contract_expr(&mut frame, r);
+        cx.assert(&t.bool());
+    }
+    let flows = cx.block(&mut frame, &f.body, "true".into());
+    let mut rets = flows.ret;
+    if let Some(n) = flows.normal {
+        if f.ret == Ty::Unit {
+            rets.push((n, SVal::Unit));
+        }
+    }
+    // One state for all return points: the result is an `ite` over them.
+    if !rets.is_empty() && !f.contract.ensures.is_empty() {
+        let mut result = rets[0].1.clone();
+        let mut sts = vec![rets[0].0.clone()];
+        for (st, v) in rets.iter().skip(1) {
+            let c = cx.define("Bool", &st.reach, "ret");
+            result = ite(&c, v, &result);
+            sts.push(St { reach: c, env: st.env.clone() });
+        }
+        let result = cx.name_val(result, "result");
+        let st = cx.merge(sts).expect("a reachable return");
+        let mut fr = Frame { f, env: st.env.clone(), entry: entry.clone(), result: Some(result), via: None, ret_ty: f.ret.clone() };
+        for (i, e) in f.contract.ensures.iter().enumerate() {
+            let t = cx.contract_expr(&mut fr, e);
+            cx.obs.push(Obligation { kind: ObKind::Ensures(i), span: e.span, via: None, reach: st.reach.clone(), cond: t.bool(), status: Status::Unknown });
+        }
+    }
+    if let Some(u) = cx.unsupported.take() {
+        proof.unsupported = Some(u);
+        return proof;
+    }
+    proof.assumed = cx.assumed.iter().cloned().collect();
+    // Solve.
+    let mut z = match z3::Z3::start(&opts.z3, opts.timeout_ms) {
+        Ok(z) => z,
+        Err(e) => {
+            proof.unsupported = Some(format!("cannot start z3 at {}: {e}", opts.z3));
+            return proof;
+        }
+    };
+    z.send(&cx.s);
+    proof.vacuous = z.check() == z3::Sat::Unsat;
+    let mut obs = std::mem::take(&mut cx.obs);
+    dedup(&mut obs);
+    for ob in &mut obs {
+        if proof.vacuous {
+            ob.status = Status::Proved;
+            continue;
+        }
+        z.send("(push 1)");
+        z.send(&format!("(assert {})", ob.reach));
+        z.send(&format!("(assert (not {}))", ob.cond));
+        ob.status = match z.check() {
+            z3::Sat::Unsat => Status::Proved,
+            z3::Sat::Unknown => Status::Unknown,
+            z3::Sat::Sat => {
+                // Prefer a small counterexample: it is easier to read and to
+                // turn into a regression test.
+                let mut leaves = vec![];
+                for v in &param_vals {
+                    int_leaves(v, &mut leaves);
+                }
+                let small = and_all(leaves.iter().map(|x| format!("(and (<= (- 1000) {x}) (<= {x} 1000))")).collect());
+                z.send("(push 1)");
+                z.send(&format!("(assert {small})"));
+                let minimized = z.check() == z3::Sat::Sat;
+                if !minimized {
+                    z.send("(pop 1)");
+                    z.check();
+                }
+                let args = model_args(&mut z, m, f, &param_vals);
+                if minimized {
+                    z.send("(pop 1)");
+                }
+                let (shown, replay) = match &args {
+                    Some(a) => (
+                        a.iter()
+                            .zip(&f.params)
+                            .map(|(v, &p)| format!("{} = {}", f.locals[p as usize].name, show_typed(m, &f.locals[p as usize].ty, v)))
+                            .collect(),
+                        replay(m, fid, a.clone()),
+                    ),
+                    None => (vec![], None),
+                };
+                match replay {
+                    Some(r) => Status::Refuted { args: shown, replay: r },
+                    None => Status::Unproved {
+                        args: shown,
+                        note: "the interpreter does not fail on this input; the proof needs more facts (for loops, an `invariant`)".into(),
+                    },
+                }
+            }
+        };
+        z.send("(pop 1)");
+    }
+    if let Some(d) = &opts.dump {
+        let mut text = format!("; ---- {}\n", f.name);
+        text.push_str(&cx.s);
+        for o in &obs {
+            let _ = writeln!(text, "; obligation: {}\n(push 1)\n(assert {})\n(assert (not {}))\n(check-sat)\n(pop 1)", o.kind.describe(), o.reach, o.cond);
+        }
+        let _ = std::fs::OpenOptions::new().create(true).append(true).open(d).and_then(|mut fh| std::io::Write::write_all(&mut fh, text.as_bytes()));
+    }
+    proof.obligations = obs;
+    proof
+}
+
+fn dedup(obs: &mut Vec<Obligation>) {
+    let mut seen = std::collections::HashSet::new();
+    obs.retain(|o| seen.insert((format!("{:?}", o.kind), o.span, o.reach.clone(), o.cond.clone())));
+}
+
+// ------------------------------------------------------------------ values
+
+#[derive(Clone, Debug)]
+enum SVal {
+    Unit,
+    Bool(String),
+    Int(String),
+    Struct(Vec<SVal>),
+    Opt(String, Box<SVal>),
+    Slice { arr: String, off: String, len: String },
+}
+
+impl SVal {
+    fn bool(&self) -> String {
+        match self {
+            SVal::Bool(b) => b.clone(),
+            _ => "false".into(),
+        }
+    }
+    fn int(&self) -> String {
+        match self {
+            SVal::Int(i) => i.clone(),
+            _ => "0".into(),
+        }
+    }
+}
+
+fn ite(c: &str, a: &SVal, b: &SVal) -> SVal {
+    if c == "true" {
+        return a.clone();
+    }
+    if c == "false" {
+        return b.clone();
+    }
+    match (a, b) {
+        (SVal::Bool(x), SVal::Bool(y)) => SVal::Bool(if x == y { x.clone() } else { format!("(ite {c} {x} {y})") }),
+        (SVal::Int(x), SVal::Int(y)) => SVal::Int(if x == y { x.clone() } else { format!("(ite {c} {x} {y})") }),
+        (SVal::Struct(xs), SVal::Struct(ys)) => SVal::Struct(xs.iter().zip(ys).map(|(x, y)| ite(c, x, y)).collect()),
+        (SVal::Opt(sx, vx), SVal::Opt(sy, vy)) => {
+            SVal::Opt(if sx == sy { sx.clone() } else { format!("(ite {c} {sx} {sy})") }, Box::new(ite(c, vx, vy)))
+        }
+        (SVal::Slice { arr: a1, off: o1, len: l1 }, SVal::Slice { arr: a2, off: o2, len: l2 }) => SVal::Slice {
+            arr: if a1 == a2 { a1.clone() } else { format!("(ite {c} {a1} {a2})") },
+            off: if o1 == o2 { o1.clone() } else { format!("(ite {c} {o1} {o2})") },
+            len: if l1 == l2 { l1.clone() } else { format!("(ite {c} {l1} {l2})") },
+        },
+        _ => a.clone(),
+    }
+}
+
+fn and(a: &str, b: &str) -> String {
+    if a == "true" {
+        return b.into();
+    }
+    if b == "true" {
+        return a.into();
+    }
+    format!("(and {a} {b})")
+}
+
+fn and_all(v: Vec<String>) -> String {
+    let v: Vec<String> = v.into_iter().filter(|s| s != "true").collect();
+    match v.len() {
+        0 => "true".into(),
+        1 => v[0].clone(),
+        _ => format!("(and {})", v.join(" ")),
+    }
+}
+
+fn or(a: &str, b: &str) -> String {
+    if a == "false" {
+        return b.into();
+    }
+    if b == "false" {
+        return a.into();
+    }
+    format!("(or {a} {b})")
+}
+
+fn not(a: &str) -> String {
+    match a {
+        "true" => "false".into(),
+        "false" => "true".into(),
+        _ => format!("(not {a})"),
+    }
+}
+
+fn lit(v: i128) -> String {
+    if v < 0 { format!("(- {})", -v) } else { v.to_string() }
+}
+
+fn in_range(t: IntTy, x: &str) -> String {
+    format!("(and (<= {} {x}) (<= {x} {}))", lit(t.min_value()), lit(t.max_value()))
+}
+
+const MAX_SLICE: i128 = (1i128 << 53) - 1;
+
+// ------------------------------------------------------------------ execution
+
+type Env = Vec<Option<SVal>>;
+
+#[derive(Clone)]
+struct St {
+    reach: String,
+    env: Env,
+}
+
+#[derive(Default)]
+struct Flows {
+    normal: Option<St>,
+    brk: Vec<St>,
+    cont: Vec<St>,
+    ret: Vec<(St, SVal)>,
+}
+
+struct Frame<'m> {
+    f: &'m Function,
+    env: Env,
+    entry: Env,
+    result: Option<SVal>,
+    via: Option<String>,
+    ret_ty: Ty,
+}
+
+struct Cx<'m> {
+    m: &'m Module,
+    /// Declarations and facts.
+    s: String,
+    n: u32,
+    obs: Vec<Obligation>,
+    unsupported: Option<String>,
+    inline_depth: u32,
+    assumed: BTreeSet<String>,
+    stack: Vec<FnId>,
+}
+
+impl<'m> Cx<'m> {
+    fn unsupported(&mut self, why: impl Into<String>) {
+        if self.unsupported.is_none() {
+            self.unsupported = Some(why.into());
+        }
+    }
+
+    fn assert(&mut self, t: &str) {
+        if t != "true" {
+            let _ = writeln!(self.s, "(assert {t})");
+        }
+    }
+
+    fn sym(&mut self, sort: &str, hint: &str) -> String {
+        self.n += 1;
+        let clean: String = hint.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+        let name = format!("{clean}!{}", self.n);
+        let _ = writeln!(self.s, "(declare-const {name} {sort})");
+        name
+    }
+
+    /// Name a term so later uses stay small.
+    fn define(&mut self, sort: &str, t: &str, hint: &str) -> String {
+        if !t.contains(' ') {
+            return t.to_string();
+        }
+        let n = self.sym(sort, hint);
+        self.assert(&format!("(= {n} {t})"));
+        n
+    }
+
+    fn name_val(&mut self, v: SVal, hint: &str) -> SVal {
+        match v {
+            SVal::Int(t) => SVal::Int(self.define("Int", &t, hint)),
+            SVal::Bool(t) => SVal::Bool(self.define("Bool", &t, hint)),
+            SVal::Struct(fs) => SVal::Struct(fs.into_iter().map(|x| self.name_val(x, hint)).collect()),
+            SVal::Opt(s, v) => {
+                let s = self.define("Bool", &s, hint);
+                SVal::Opt(s, Box::new(self.name_val(*v, hint)))
+            }
+            SVal::Slice { arr, off, len } => {
+                let arr = self.define("(Array Int Int)", &arr, hint);
+                let off = self.define("Int", &off, hint);
+                let len = self.define("Int", &len, hint);
+                SVal::Slice { arr, off, len }
+            }
+            SVal::Unit => SVal::Unit,
+        }
+    }
+
+    /// A fresh value of type `t` with its type's facts.
+    fn fresh(&mut self, t: &Ty, hint: &str) -> SVal {
+        match t {
+            Ty::Unit => SVal::Unit,
+            Ty::Bool => SVal::Bool(self.sym("Bool", hint)),
+            Ty::Int(it) => {
+                let x = self.sym("Int", hint);
+                self.assert(&in_range(*it, &x));
+                SVal::Int(x)
+            }
+            Ty::F64 => {
+                self.unsupported("f64 values are not supported by the prover yet");
+                SVal::Int("0".into())
+            }
+            Ty::Struct(id) => {
+                let fields = self.m.structs[*id as usize].fields.clone();
+                SVal::Struct(fields.iter().map(|(n, ft)| self.fresh(ft, &format!("{hint}.{n}"))).collect())
+            }
+            Ty::Option(inner) => {
+                let s = self.sym("Bool", &format!("{hint}.some"));
+                let v = self.fresh(inner, hint);
+                SVal::Opt(s, Box::new(v))
+            }
+            Ty::Slice(e) | Ty::Vec(e) => {
+                if !matches!(**e, Ty::Int(_)) {
+                    self.unsupported(format!("slices of {e} are not supported by the prover yet"));
+                }
+                let arr = self.sym("(Array Int Int)", hint);
+                let len = self.sym("Int", &format!("{hint}.len"));
+                self.assert(&format!("(and (<= 0 {len}) (<= {len} {MAX_SLICE}))"));
+                SVal::Slice { arr, off: "0".into(), len }
+            }
+        }
+    }
+
+    fn default(&self, t: &Ty) -> SVal {
+        match t {
+            Ty::Unit => SVal::Unit,
+            Ty::Bool => SVal::Bool("false".into()),
+            Ty::Int(_) | Ty::F64 => SVal::Int("0".into()),
+            Ty::Struct(id) => SVal::Struct(self.m.structs[*id as usize].fields.iter().map(|(_, ft)| self.default(ft)).collect()),
+            Ty::Option(inner) => SVal::Opt("false".into(), Box::new(self.default(inner))),
+            Ty::Slice(_) | Ty::Vec(_) => SVal::Slice { arr: "((as const (Array Int Int)) 0)".into(), off: "0".into(), len: "0".into() },
+        }
+    }
+
+    fn ob(&mut self, fr: &Frame, kind: ObKind, span: Span, reach: &str, cond: String) {
+        if cond == "true" || reach == "false" {
+            return;
+        }
+        self.obs.push(Obligation { kind, span, via: fr.via.clone(), reach: reach.to_string(), cond, status: Status::Unknown });
+    }
+
+    // ---- statements
+
+    fn block(&mut self, fr: &mut Frame, b: &Block, reach: String) -> Flows {
+        let mut flows = Flows::default();
+        let mut cur = Some(St { reach, env: fr.env.clone() });
+        for s in b {
+            let Some(st) = cur.take() else { break };
+            fr.env = st.env;
+            let mut fl = self.stmt(fr, s, st.reach);
+            flows.brk.append(&mut fl.brk);
+            flows.cont.append(&mut fl.cont);
+            flows.ret.append(&mut fl.ret);
+            cur = fl.normal;
+        }
+        flows.normal = cur;
+        flows
+    }
+
+    fn merge(&mut self, sts: Vec<St>) -> Option<St> {
+        let mut it = sts.into_iter().filter(|s| s.reach != "false");
+        let first = it.next()?;
+        let mut acc = first;
+        for s in it {
+            let c = self.define("Bool", &s.reach, "join");
+            let env = acc
+                .env
+                .iter()
+                .zip(&s.env)
+                .map(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => Some(ite(&c, b, a)),
+                    (a, None) => a.clone(),
+                    (None, b) => b.clone(),
+                })
+                .collect();
+            acc = St { reach: or(&acc.reach, &c), env };
+        }
+        // Name merged values to keep terms small.
+        let env = acc.env.into_iter().map(|v| v.map(|v| self.name_val(v, "v"))).collect();
+        let reach = self.define("Bool", &acc.reach, "reach");
+        Some(St { reach, env })
+    }
+
+    fn stmt(&mut self, fr: &mut Frame, s: &Stmt, reach: String) -> Flows {
+        let mut out = Flows::default();
+        match &s.kind {
+            StmtKind::Let { var, init } | StmtKind::Assign { var, value: init } => {
+                let v = self.expr(fr, init, &reach);
+                fr.env[*var as usize] = Some(v);
+                out.normal = Some(St { reach, env: fr.env.clone() });
+            }
+            StmtKind::AssignField { var, path, value } => {
+                let v = self.expr(fr, value, &reach);
+                let cur = fr.env[*var as usize].clone().unwrap_or(SVal::Unit);
+                fr.env[*var as usize] = Some(set_path(cur, path, v));
+                out.normal = Some(St { reach, env: fr.env.clone() });
+            }
+            StmtKind::Expr(e) => {
+                self.expr(fr, e, &reach);
+                out.normal = Some(St { reach, env: fr.env.clone() });
+            }
+            StmtKind::Return(e) => {
+                let v = match e {
+                    Some(e) => self.expr(fr, e, &reach),
+                    None => SVal::Unit,
+                };
+                out.ret.push((St { reach, env: fr.env.clone() }, v));
+            }
+            StmtKind::Break => out.brk.push(St { reach, env: fr.env.clone() }),
+            StmtKind::Continue => out.cont.push(St { reach, env: fr.env.clone() }),
+            StmtKind::If { cond, then_, else_ } => {
+                let c = self.expr(fr, cond, &reach).bool();
+                let c = self.define("Bool", &c, "cond");
+                let saved = fr.env.clone();
+                let mut t = self.block(fr, then_, and(&reach, &c));
+                fr.env = saved;
+                let mut e = self.block(fr, else_, and(&reach, &not(&c)));
+                out.brk.append(&mut t.brk);
+                out.brk.append(&mut e.brk);
+                out.cont.append(&mut t.cont);
+                out.cont.append(&mut e.cont);
+                out.ret.append(&mut t.ret);
+                out.ret.append(&mut e.ret);
+                let joins: Vec<St> = t.normal.into_iter().chain(e.normal).collect();
+                out.normal = self.merge(joins);
+                if let Some(n) = &out.normal {
+                    fr.env = n.env.clone();
+                }
+            }
+            StmtKind::While { cond, body, step, inv } => {
+                // Entry: the invariant holds.
+                for i in inv {
+                    let t = self.contract_expr(fr, i).bool();
+                    self.ob(fr, ObKind::InvariantEntry, i.span, &reach, t);
+                }
+                // Havoc what the loop writes.
+                let mut written = BTreeSet::new();
+                writes(body, self.m, &mut written);
+                writes(step, self.m, &mut written);
+                for v in &written {
+                    let t = fr.f.locals[*v as usize].ty.clone();
+                    let name = fr.f.locals[*v as usize].name.clone();
+                    fr.env[*v as usize] = Some(self.fresh(&t, &name));
+                }
+                let mut head = reach.clone();
+                for i in inv {
+                    let t = self.contract_expr(fr, i).bool();
+                    head = and(&head, &t);
+                }
+                let head = self.define("Bool", &head, "head");
+                let c = self.expr(fr, cond, &head).bool();
+                let c = self.define("Bool", &c, "loop");
+                let head_env = fr.env.clone();
+                let mut b = self.block(fr, body, and(&head, &c));
+                let mut to_step: Vec<St> = b.normal.take().into_iter().collect();
+                to_step.append(&mut b.cont);
+                if let Some(st) = self.merge(to_step) {
+                    fr.env = st.env.clone();
+                    let after = self.block(fr, step, st.reach);
+                    if let Some(a) = after.normal {
+                        fr.env = a.env.clone();
+                        for i in inv {
+                            let t = self.contract_expr(fr, i).bool();
+                            self.ob(fr, ObKind::InvariantPreserved, i.span, &a.reach, t);
+                        }
+                    }
+                    out.ret.extend(after.ret);
+                }
+                out.ret.append(&mut b.ret);
+                let mut exits = vec![St { reach: and(&head, &not(&c)), env: head_env }];
+                exits.append(&mut b.brk);
+                out.normal = self.merge(exits);
+                if let Some(n) = &out.normal {
+                    fr.env = n.env.clone();
+                }
+            }
+        }
+        out
+    }
+
+    // ---- contract expressions: mathematical integers, no obligations
+
+    fn contract_expr(&mut self, fr: &mut Frame, e: &Expr) -> SVal {
+        let before = self.obs.len();
+        let v = self.expr_m(fr, e, "true", true);
+        self.obs.truncate(before);
+        v
+    }
+
+    fn expr(&mut self, fr: &mut Frame, e: &Expr, reach: &str) -> SVal {
+        self.expr_m(fr, e, reach, false)
+    }
+
+    fn expr_m(&mut self, fr: &mut Frame, e: &Expr, reach: &str, math: bool) -> SVal {
+        let sp = e.span;
+        match &e.kind {
+            ExprKind::Lit(l) => match l {
+                Lit::Unit => SVal::Unit,
+                Lit::Bool(b) => SVal::Bool(b.to_string()),
+                Lit::Int(v) => SVal::Int(lit(*v)),
+                Lit::F64(_) => {
+                    self.unsupported("f64 values are not supported by the prover yet");
+                    SVal::Int("0".into())
+                }
+            },
+            ExprKind::Var(v) => fr.env[*v as usize].clone().unwrap_or_else(|| self.default(&e.ty)),
+            ExprKind::Old(v) => fr.entry[*v as usize].clone().unwrap_or_else(|| self.default(&e.ty)),
+            ExprKind::Result => fr.result.clone().unwrap_or(SVal::Unit),
+            ExprKind::Unary(op, a) => {
+                let x = self.expr_m(fr, a, reach, math);
+                match (op, &e.ty) {
+                    (UnOp::Not, _) => SVal::Bool(not(&x.bool())),
+                    (UnOp::Neg, Ty::Int(t)) => {
+                        let r = format!("(- {})", x.int());
+                        if !math {
+                            self.ob(fr, ObKind::Overflow("-"), sp, reach, in_range(*t, &r));
+                        }
+                        SVal::Int(r)
+                    }
+                    (UnOp::BitNot, Ty::Int(t)) => SVal::Int(from_bv(*t, &format!("(bvnot {})", to_bv(*t, &x.int())))),
+                    _ => {
+                        self.unsupported("f64 negation");
+                        SVal::Int("0".into())
+                    }
+                }
+            }
+            ExprKind::Binary(op, a, b) => self.binary(fr, *op, a, b, &e.ty, sp, reach, math),
+            ExprKind::Cond(c, a, b) => {
+                let c = self.expr_m(fr, c, reach, math).bool();
+                let x = self.expr_m(fr, a, &and(reach, &c), math);
+                let y = self.expr_m(fr, b, &and(reach, &not(&c)), math);
+                ite(&c, &x, &y)
+            }
+            ExprKind::Let(v, init, body) => {
+                let x = self.expr_m(fr, init, reach, math);
+                fr.env[*v as usize] = Some(x);
+                self.expr_m(fr, body, reach, math)
+            }
+            ExprKind::Call(fid, args) => {
+                let vals: Vec<SVal> = args.iter().map(|a| self.expr_m(fr, a, reach, math)).collect();
+                let (r, finals) = self.call(fr, *fid, vals, sp, reach);
+                // Write back in-out arguments.
+                let callee = &self.m.functions[*fid as usize];
+                for (i, a) in args.iter().enumerate() {
+                    if callee.mode(i) == ParamMode::InOut {
+                        if let Some((v, path)) = zoni_core::check::place_of(a) {
+                            let cur = fr.env[v as usize].clone().unwrap_or(SVal::Unit);
+                            fr.env[v as usize] = Some(set_path(cur, &path, finals[i].clone()));
+                        }
+                    }
+                }
+                r
+            }
+            ExprKind::Len(a) => match self.expr_m(fr, a, reach, math) {
+                SVal::Slice { len, .. } => SVal::Int(len),
+                _ => SVal::Int("0".into()),
+            },
+            ExprKind::Index(a, i) | ExprKind::Get(a, i) => {
+                let s = self.expr_m(fr, a, reach, math);
+                let i = self.expr_m(fr, i, reach, math).int();
+                let SVal::Slice { arr, off, len } = s else { return self.default(&e.ty) };
+                let ok = format!("(and (<= 0 {i}) (< {i} {len}))");
+                let elem_ty = match &e.ty {
+                    Ty::Option(t) => (**t).clone(),
+                    t => t.clone(),
+                };
+                let r = self.sym("Int", "elem");
+                self.assert(&format!("(= {r} (select {arr} (+ {off} {i})))"));
+                if let Ty::Int(it) = elem_ty {
+                    self.assert(&in_range(it, &r));
+                }
+                if matches!(e.kind, ExprKind::Index(..)) {
+                    if !math {
+                        self.ob(fr, ObKind::Bounds, sp, reach, ok);
+                    }
+                    SVal::Int(r)
+                } else {
+                    SVal::Opt(ok, Box::new(SVal::Int(r)))
+                }
+            }
+            ExprKind::Cast(a) => {
+                let x = self.expr_m(fr, a, reach, math);
+                match (&a.ty, &e.ty) {
+                    (Ty::Int(_), Ty::Int(t)) => {
+                        if !math {
+                            self.ob(fr, ObKind::Cast, sp, reach, in_range(*t, &x.int()));
+                        }
+                        x
+                    }
+                    _ => {
+                        self.unsupported("conversions involving f64 are not supported by the prover yet");
+                        SVal::Int("0".into())
+                    }
+                }
+            }
+            ExprKind::Some(a) => {
+                let x = self.expr_m(fr, a, reach, math);
+                SVal::Opt("true".into(), Box::new(x))
+            }
+            ExprKind::None => match &e.ty {
+                Ty::Option(t) => SVal::Opt("false".into(), Box::new(self.default(t))),
+                _ => SVal::Unit,
+            },
+            ExprKind::StructLit(_, fields) => SVal::Struct(fields.iter().map(|x| self.expr_m(fr, x, reach, math)).collect()),
+            ExprKind::Field(a, idx) => match self.expr_m(fr, a, reach, math) {
+                SVal::Struct(fs) => fs.get(*idx as usize).cloned().unwrap_or(SVal::Unit),
+                _ => self.default(&e.ty),
+            },
+            ExprKind::Intrinsic(i, args) => self.intrinsic(fr, *i, args, &e.ty, sp, reach, math),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn binary(&mut self, fr: &mut Frame, op: BinOp, a: &Expr, b: &Expr, ty: &Ty, sp: Span, reach: &str, math: bool) -> SVal {
+        if op.is_logic() {
+            let x = self.expr_m(fr, a, reach, math).bool();
+            let guard = if op == BinOp::And { and(reach, &x) } else { and(reach, &not(&x)) };
+            let y = self.expr_m(fr, b, &guard, math).bool();
+            return SVal::Bool(if op == BinOp::And { and(&x, &y) } else { or(&x, &y) });
+        }
+        let xv = self.expr_m(fr, a, reach, math);
+        let yv = self.expr_m(fr, b, reach, math);
+        if a.ty == Ty::F64 {
+            self.unsupported("f64 arithmetic is not supported by the prover yet");
+            return SVal::Bool("false".into());
+        }
+        if op.is_comparison() {
+            let r = match (&xv, &yv) {
+                (SVal::Bool(x), SVal::Bool(y)) => match op {
+                    BinOp::Eq => format!("(= {x} {y})"),
+                    _ => format!("(not (= {x} {y}))"),
+                },
+                _ => {
+                    let (x, y) = (xv.int(), yv.int());
+                    match op {
+                        BinOp::Eq => format!("(= {x} {y})"),
+                        BinOp::Ne => format!("(not (= {x} {y}))"),
+                        BinOp::Lt => format!("(< {x} {y})"),
+                        BinOp::Le => format!("(<= {x} {y})"),
+                        BinOp::Gt => format!("(> {x} {y})"),
+                        _ => format!("(>= {x} {y})"),
+                    }
+                }
+            };
+            return SVal::Bool(r);
+        }
+        let Ty::Int(t) = *ty else {
+            self.unsupported(format!("`{}` on {ty}", op.symbol()));
+            return SVal::Int("0".into());
+        };
+        let (x, y) = (xv.int(), yv.int());
+        let r = match op {
+            BinOp::Add => format!("(+ {x} {y})"),
+            BinOp::Sub => format!("(- {x} {y})"),
+            BinOp::Mul => format!("(* {x} {y})"),
+            BinOp::Div | BinOp::Rem => {
+                if !math {
+                    self.ob(fr, ObKind::DivZero, sp, reach, format!("(not (= {y} 0))"));
+                }
+                let q = tdiv(&x, &y);
+                if op == BinOp::Div { q } else { format!("(- {x} (* {y} {q}))") }
+            }
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                let f = match op {
+                    BinOp::BitAnd => "bvand",
+                    BinOp::BitOr => "bvor",
+                    _ => "bvxor",
+                };
+                return SVal::Int(from_bv(t, &format!("({f} {} {})", to_bv(t, &x), to_bv(t, &y))));
+            }
+            BinOp::Shl | BinOp::Shr => {
+                if !math {
+                    self.ob(fr, ObKind::Shift, sp, reach, format!("(and (<= 0 {y}) (< {y} {}))", t.bits()));
+                }
+                let p = pow2(&y, t.bits());
+                return SVal::Int(if op == BinOp::Shl { wrap(t, &format!("(* {x} {p})")) } else { format!("(div {x} {p})") });
+            }
+            _ => unreachable!(),
+        };
+        if !math {
+            let sym = op.symbol();
+            self.ob(fr, ObKind::Overflow(sym), sp, reach, in_range(t, &r));
+        }
+        let r = self.define("Int", &r, "t");
+        SVal::Int(r)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn intrinsic(&mut self, fr: &mut Frame, i: Intrinsic, args: &[Expr], ty: &Ty, sp: Span, reach: &str, math: bool) -> SVal {
+        use Intrinsic::*;
+        let vals: Vec<SVal> = args.iter().map(|a| self.expr_m(fr, a, reach, math)).collect();
+        let it = ty.as_int();
+        match i {
+            WrappingAdd | WrappingSub | WrappingMul => {
+                let f = match i {
+                    WrappingAdd => "+",
+                    WrappingSub => "-",
+                    _ => "*",
+                };
+                SVal::Int(wrap(it.unwrap(), &format!("({f} {} {})", vals[0].int(), vals[1].int())))
+            }
+            WrappingShl | WrappingShr => {
+                let t = it.unwrap();
+                let amt = format!("(mod {} {})", vals[1].int(), t.bits());
+                let p = pow2(&amt, t.bits());
+                SVal::Int(if i == WrappingShl { wrap(t, &format!("(* {} {p})", vals[0].int())) } else { format!("(div {} {p})", vals[0].int()) })
+            }
+            SaturatingAdd | SaturatingSub => {
+                let t = it.unwrap();
+                let f = if i == SaturatingAdd { "+" } else { "-" };
+                let r = format!("({f} {} {})", vals[0].int(), vals[1].int());
+                let (lo, hi) = (lit(t.min_value()), lit(t.max_value()));
+                SVal::Int(format!("(ite (< {r} {lo}) {lo} (ite (> {r} {hi}) {hi} {r}))"))
+            }
+            IsSome => match &vals[0] {
+                SVal::Opt(s, _) => SVal::Bool(s.clone()),
+                _ => SVal::Bool("false".into()),
+            },
+            Unwrap => match &vals[0] {
+                SVal::Opt(s, v) => {
+                    if !math {
+                        self.ob(fr, ObKind::Unwrap, sp, reach, s.clone());
+                    }
+                    (**v).clone()
+                }
+                _ => self.default(ty),
+            },
+            UnwrapOr => match &vals[0] {
+                SVal::Opt(s, v) => ite(s, v, &vals[1]),
+                _ => vals[1].clone(),
+            },
+            SliceToVec | VecAsSlice => vals[0].clone(),
+            SubSlice => {
+                let SVal::Slice { arr, off, len } = &vals[0] else { return self.default(ty) };
+                let (lo, hi) = (vals[1].int(), vals[2].int());
+                if !math {
+                    self.ob(fr, ObKind::SubSlice, sp, reach, format!("(and (<= {lo} {hi}) (<= {hi} {len}))"));
+                }
+                SVal::Slice { arr: arr.clone(), off: format!("(+ {off} {lo})"), len: format!("(- {hi} {lo})") }
+            }
+            AsciiLower => {
+                let x = vals[0].int();
+                SVal::Int(format!("(ite (and (<= 65 {x}) (<= {x} 90)) (+ {x} 32) {x})"))
+            }
+            JsIndex | JsToNumber | JsToInt32 | JsToUint32 | JsSubarray | F64Floor | F64Trunc | F64Abs | F64Min | F64Max => {
+                self.unsupported(format!("`{}` (JavaScript number semantics) is not supported by the prover yet", i.name()));
+                self.default(ty)
+            }
+        }
+    }
+
+    /// A call: modular when the callee has a contract, inlined otherwise.
+    fn call(&mut self, fr: &Frame, fid: FnId, args: Vec<SVal>, sp: Span, reach: &str) -> (SVal, Vec<SVal>) {
+        let g = &self.m.functions[fid as usize];
+        let has_contract = !g.contract.requires.is_empty() || !g.contract.ensures.is_empty();
+        let mut genv: Env = vec![None; g.locals.len()];
+        for (i, &p) in g.params.iter().enumerate() {
+            genv[p as usize] = args.get(i).cloned();
+        }
+        let recursive = self.stack.contains(&fid);
+        if has_contract || recursive || self.stack.len() as u32 > self.inline_depth {
+            if has_contract {
+                self.assumed.insert(g.name.clone());
+            }
+            let mut gf = Frame { f: g, env: genv.clone(), entry: genv.clone(), result: None, via: fr.via.clone(), ret_ty: g.ret.clone() };
+            for (k, r) in g.contract.requires.iter().enumerate() {
+                let t = self.contract_expr(&mut gf, r).bool();
+                self.ob(fr, ObKind::CalleeRequires(g.name.clone(), k), sp, reach, t);
+            }
+            let result = self.fresh(&g.ret, &format!("{}.result", g.name));
+            let mut finals = args.clone();
+            for (i, &p) in g.params.iter().enumerate() {
+                if g.mode(i) == ParamMode::InOut {
+                    let t = g.locals[p as usize].ty.clone();
+                    finals[i] = self.fresh(&t, &g.locals[p as usize].name);
+                    gf.env[p as usize] = Some(finals[i].clone());
+                }
+            }
+            gf.result = Some(result.clone());
+            for e in &g.contract.ensures {
+                let t = self.contract_expr(&mut gf, e).bool();
+                self.assert(&format!("(=> {reach} {t})"));
+            }
+            return (result, finals);
+        }
+        // Inline.
+        self.stack.push(fid);
+        let mut gf = Frame { f: g, env: genv.clone(), entry: genv, result: None, via: Some(fr.via.clone().unwrap_or_else(|| g.name.clone())), ret_ty: g.ret.clone() };
+        let flows = self.block(&mut gf, &g.body, reach.to_string());
+        self.stack.pop();
+        let mut rets = flows.ret;
+        if let Some(n) = flows.normal {
+            rets.push((n, SVal::Unit));
+        }
+        if rets.is_empty() {
+            return (self.default(&g.ret), args);
+        }
+        // Merge the returns into one result and one set of finals.
+        let mut result = rets[0].1.clone();
+        let mut finals: Vec<SVal> = g.params.iter().map(|&p| rets[0].0.env[p as usize].clone().unwrap_or(SVal::Unit)).collect();
+        for (st, v) in rets.iter().skip(1) {
+            let c = self.define("Bool", &st.reach, "ret");
+            result = ite(&c, v, &result);
+            for (i, &p) in g.params.iter().enumerate() {
+                let x = st.env[p as usize].clone().unwrap_or(SVal::Unit);
+                finals[i] = ite(&c, &x, &finals[i]);
+            }
+        }
+        let _ = &gf.ret_ty;
+        let result = self.name_val(result, &format!("{}.result", g.name));
+        let finals = finals.into_iter().map(|v| self.name_val(v, "final")).collect();
+        (result, finals)
+    }
+}
+
+fn int_leaves(v: &SVal, out: &mut Vec<String>) {
+    match v {
+        SVal::Int(x) => out.push(x.clone()),
+        SVal::Struct(fs) => fs.iter().for_each(|f| int_leaves(f, out)),
+        SVal::Opt(_, x) => int_leaves(x, out),
+        SVal::Slice { len, .. } => out.push(len.clone()),
+        _ => {}
+    }
+}
+
+fn set_path(cur: SVal, path: &[u32], v: SVal) -> SVal {
+    if path.is_empty() {
+        return v;
+    }
+    match cur {
+        SVal::Struct(mut fs) => {
+            let i = path[0] as usize;
+            let inner = std::mem::replace(&mut fs[i], SVal::Unit);
+            fs[i] = set_path(inner, &path[1..], v);
+            SVal::Struct(fs)
+        }
+        other => other,
+    }
+}
+
+/// Locals a block may write, including through in-out arguments.
+fn writes(b: &Block, m: &Module, out: &mut BTreeSet<VarId>) {
+    for s in b {
+        match &s.kind {
+            StmtKind::Let { var, .. } | StmtKind::Assign { var, .. } | StmtKind::AssignField { var, .. } => {
+                out.insert(*var);
+            }
+            StmtKind::If { then_, else_, .. } => {
+                writes(then_, m, out);
+                writes(else_, m, out);
+            }
+            StmtKind::While { body, step, .. } => {
+                writes(body, m, out);
+                writes(step, m, out);
+            }
+            _ => {}
+        }
+        walk_stmt_exprs(s, &mut |e| {
+            if let ExprKind::Call(fid, args) = &e.kind {
+                let g = &m.functions[*fid as usize];
+                for (i, a) in args.iter().enumerate() {
+                    if g.mode(i) == ParamMode::InOut {
+                        if let Some((v, _)) = zoni_core::check::place_of(a) {
+                            out.insert(v);
+                        }
+                    }
+                }
+            }
+            if let ExprKind::Let(v, ..) = &e.kind {
+                out.insert(*v);
+            }
+        });
+    }
+}
+
+/// Truncating division (toward zero), as in the interpreter.
+fn tdiv(x: &str, y: &str) -> String {
+    format!("(ite (>= {x} 0) (ite (> {y} 0) (div {x} {y}) (- (div {x} (- {y})))) (ite (> {y} 0) (- (div (- {x}) {y})) (div (- {x}) (- {y}))))")
+}
+
+fn wrap(t: IntTy, x: &str) -> String {
+    let m = 1i128 << t.bits();
+    if t.signed() {
+        let h = 1i128 << (t.bits() - 1);
+        format!("(- (mod (+ {x} {h}) {m}) {h})")
+    } else {
+        format!("(mod {x} {m})")
+    }
+}
+
+fn to_bv(t: IntTy, x: &str) -> String {
+    format!("((_ int2bv {}) {x})", t.bits())
+}
+
+fn from_bv(t: IntTy, b: &str) -> String {
+    if t.signed() {
+        format!("(let ((b {b})) (ite (bvslt b (_ bv0 {n})) (- (bv2nat b) {m}) (bv2nat b)))", n = t.bits(), m = 1i128 << t.bits())
+    } else {
+        format!("(bv2nat {b})")
+    }
+}
+
+/// `2^y` for `0 <= y < bits`, as a case split.
+fn pow2(y: &str, bits: u32) -> String {
+    let mut s = "1".to_string();
+    for k in (1..bits).rev() {
+        s = format!("(ite (= {y} {k}) {} {s})", 1i128 << k);
+    }
+    s
+}
+
+// ------------------------------------------------------------------ counterexamples
+
+fn model_args(z: &mut z3::Z3, m: &Module, f: &Function, params: &[SVal]) -> Option<Vec<zoni_interp::Value>> {
+    let mut out = vec![];
+    for (i, &p) in f.params.iter().enumerate() {
+        let t = f.locals[p as usize].ty.clone();
+        out.push(model_value(z, m, &t, &params[i])?);
+    }
+    Some(out)
+}
+
+fn model_value(z: &mut z3::Z3, m: &Module, t: &Ty, v: &SVal) -> Option<zoni_interp::Value> {
+    use zoni_interp::Value;
+    Some(match (t, v) {
+        (Ty::Unit, _) => Value::Unit,
+        (Ty::Bool, SVal::Bool(b)) => Value::Bool(z.values(std::slice::from_ref(b)).first()? == "true"),
+        (Ty::Int(_), SVal::Int(x)) => Value::Int(z3::parse_int(z.values(std::slice::from_ref(x)).first()?)?),
+        (Ty::Struct(id), SVal::Struct(fs)) => {
+            let defs = m.structs[*id as usize].fields.clone();
+            let mut vals = vec![];
+            for ((_, ft), fv) in defs.iter().zip(fs) {
+                vals.push(model_value(z, m, ft, fv)?);
+            }
+            Value::Struct(std::rc::Rc::new(vals))
+        }
+        (Ty::Option(inner), SVal::Opt(s, x)) => {
+            if z.values(std::slice::from_ref(s)).first()? == "true" {
+                Value::Opt(Some(Box::new(model_value(z, m, inner, x)?)))
+            } else {
+                Value::Opt(None)
+            }
+        }
+        (Ty::Slice(_) | Ty::Vec(_), SVal::Slice { arr, off, len }) => {
+            let n = z3::parse_int(z.values(std::slice::from_ref(len)).first()?)?;
+            if n > 4096 {
+                return None;
+            }
+            let terms: Vec<String> = (0..n).map(|k| format!("(select {arr} (+ {off} {k}))")).collect();
+            let vals = z.values(&terms);
+            let elems: Vec<Value> = vals.iter().map(|s| Value::Int(z3::parse_int(s).unwrap_or(0).clamp(0, 255))).collect();
+            let len = elems.len();
+            Value::Slice(std::rc::Rc::new(elems), 0, len)
+        }
+        _ => return None,
+    })
+}
+
+/// Run the function on the model with contract checks; describe the
+/// failure if one occurs.
+fn replay(m: &Module, fid: FnId, args: Vec<zoni_interp::Value>) -> Option<String> {
+    let mut it = zoni_interp::Interpreter::new(m);
+    it.check_contracts = true;
+    it.fuel = 10_000_000;
+    match it.call(fid, args, Span::DUMMY) {
+        Ok(_) => None,
+        Err(t) if t.kind == zoni_interp::TrapKind::FuelExhausted => None,
+        Err(t) => Some(format!("{} in `{}`", t.kind.describe(), t.function)),
+    }
+}
+
+/// Render a value with struct and field names.
+pub fn show_typed(m: &Module, t: &Ty, v: &zoni_interp::Value) -> String {
+    use zoni_interp::Value;
+    match (t, v) {
+        (Ty::Struct(id), Value::Struct(fs)) => {
+            let sd = &m.structs[*id as usize];
+            let fields: Vec<String> = sd.fields.iter().zip(fs.iter()).map(|((n, ft), x)| format!("{n}: {}", show_typed(m, ft, x))).collect();
+            format!("{} {{ {} }}", sd.name, fields.join(", "))
+        }
+        (Ty::Option(inner), Value::Opt(Some(x))) => format!("Some({})", show_typed(m, inner, x)),
+        _ => show_value(m, v),
+    }
+}
+
+pub fn show_value(m: &Module, v: &zoni_interp::Value) -> String {
+    use zoni_interp::Value;
+    match v {
+        Value::Unit => "()".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Int(i) => i.to_string(),
+        Value::F64(f) => f.to_string(),
+        Value::Struct(fs) => format!("{{ {} }}", fs.iter().map(|x| show_value(m, x)).collect::<Vec<_>>().join(", ")),
+        Value::Opt(None) => "None".into(),
+        Value::Opt(Some(x)) => format!("Some({})", show_value(m, x)),
+        Value::Slice(b, s, l) => {
+            let shown = (*l).min(32);
+            let bytes: String = b[*s..s + shown].iter().map(|x| format!("{:02x}", x.as_int())).collect();
+            if shown < *l { format!("hex:{bytes}… ({l} bytes)") } else { format!("hex:{bytes}") }
+        }
+        Value::Vec(b) => format!("vec[{}]", b.len()),
+    }
+}
+
+/// Map from function name to proof, for reports.
+pub fn by_name(proofs: &[FnProof]) -> HashMap<String, &FnProof> {
+    proofs.iter().map(|p| (p.name.clone(), p)).collect()
+}

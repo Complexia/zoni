@@ -39,6 +39,9 @@ impl Checker<'_> {
             }
             self.bound[p as usize] = true;
         }
+        if !self.f.modes.is_empty() && self.f.modes.len() != self.f.params.len() {
+            self.err(self.f.span, "parameter modes do not match the parameters");
+        }
         let body = &self.f.body;
         self.block(body);
         if self.f.ret != Ty::Unit && !block_diverges(body) {
@@ -94,13 +97,35 @@ impl Checker<'_> {
                     self.err(s.span, format!("cannot assign {} to `{}` of type {}", value.ty, l.name, l.ty));
                 }
             }
+            StmtKind::AssignField { var, path, value } => {
+                self.expr(value, Ctx::Body);
+                let Some(l) = self.f.locals.get(*var as usize) else {
+                    return self.err(s.span, "unknown local");
+                };
+                if !l.mutable {
+                    self.err(s.span, format!("`{}` is not mutable", l.name));
+                }
+                let mut t = l.ty.clone();
+                for &fi in path {
+                    match &t {
+                        Ty::Struct(sid) => match self.m.structs.get(*sid as usize).and_then(|sd| sd.fields.get(fi as usize)) {
+                            Some((_, ft)) => t = ft.clone(),
+                            None => return self.err(s.span, "unknown field"),
+                        },
+                        _ => return self.err(s.span, "field assignment needs a struct"),
+                    }
+                }
+                if t != value.ty {
+                    self.err(s.span, format!("cannot assign {} to a field of type {t}", value.ty));
+                }
+            }
             StmtKind::If { cond, then_, else_ } => {
                 self.expr(cond, Ctx::Body);
                 self.want(cond, &Ty::Bool);
                 self.block(then_);
                 self.block(else_);
             }
-            StmtKind::While { cond, body, step } => {
+            StmtKind::While { cond, body, step, .. } => {
                 self.expr(cond, Ctx::Body);
                 self.want(cond, &Ty::Bool);
                 self.loop_depth += 1;
@@ -235,6 +260,40 @@ impl Checker<'_> {
                     if &callee.ret != ty {
                         self.err(e.span, "call has the wrong result type");
                     }
+                    // An in-out argument must be a mutable place, and two
+                    // in-out arguments must not overlap (exclusive borrows).
+                    let mut places: Vec<(VarId, Vec<u32>)> = vec![];
+                    for (i, a) in args.iter().enumerate() {
+                        if callee.mode(i) != ParamMode::InOut {
+                            continue;
+                        }
+                        match place_of(a) {
+                            Some((v, path)) => {
+                                if !self.f.locals.get(v as usize).is_some_and(|l| l.mutable) {
+                                    self.err(a.span, "an in-out argument must be a mutable local");
+                                }
+                                if places.iter().any(|(pv, pp)| *pv == v && (pp.starts_with(&path) || path.starts_with(pp))) {
+                                    self.err(a.span, "two in-out arguments overlap");
+                                }
+                                places.push((v, path));
+                            }
+                            None => self.err(a.span, "an in-out argument must be a place"),
+                        }
+                    }
+                    for (i, a) in args.iter().enumerate() {
+                        if callee.mode(i) == ParamMode::InOut {
+                            continue;
+                        }
+                        let mut used = vec![];
+                        walk_expr(a, &mut |x| {
+                            if let ExprKind::Var(v) = x.kind {
+                                used.push(v);
+                            }
+                        });
+                        if used.iter().any(|u| places.iter().any(|(pv, _)| pv == u)) {
+                            self.err(a.span, "an argument reads a place that is borrowed mutably by the same call");
+                        }
+                    }
                 }
                 None => self.err(e.span, "call to an unknown function"),
             },
@@ -367,6 +426,19 @@ enum Ctx {
     Body,
     Requires,
     Ensures,
+}
+
+/// `x` or `x.f.g`: the local and field path of a place expression.
+pub fn place_of(e: &Expr) -> Option<(VarId, Vec<u32>)> {
+    match &e.kind {
+        ExprKind::Var(v) => Some((*v, vec![])),
+        ExprKind::Field(a, i) => {
+            let (v, mut p) = place_of(a)?;
+            p.push(*i);
+            Some((v, p))
+        }
+        _ => None,
+    }
 }
 
 /// Conservative: does control never reach the end of this block?

@@ -1,0 +1,10 @@
+[package]
+name = "zoni-prove"
+description = "SMT-based proofs of Zoni Core contracts and trap freedom, with counterexample replay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zoni-core.workspace = true
+zoni-interp.workspace = true

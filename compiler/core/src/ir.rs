@@ -57,7 +57,9 @@ pub enum Effect {
 pub struct Contract {
     /// Boolean preconditions over the parameters.
     pub requires: Vec<Expr>,
-    /// Boolean postconditions over the parameters and `ExprKind::Result`.
+    /// Boolean postconditions over the parameters (final values; `Old` for
+    /// entry values) and `ExprKind::Result`. Integer arithmetic in contract
+    /// clauses is mathematical: it never overflows.
     pub ensures: Vec<Expr>,
     /// Declared effect set. `None` means unconstrained.
     pub effects: Option<Vec<Effect>>,
@@ -72,6 +74,11 @@ pub struct Contract {
 pub struct Function {
     pub name: String,
     pub params: Vec<VarId>,
+    /// How each parameter is passed. `InOut` parameters model exclusive
+    /// borrows (`&mut T`): the callee works on a copy, and the caller's place
+    /// receives the final value when the call returns. With exclusive
+    /// borrows this is indistinguishable from passing a pointer.
+    pub modes: Vec<ParamMode>,
     pub ret: Ty,
     pub locals: Vec<Local>,
     pub body: Block,
@@ -88,6 +95,15 @@ impl Function {
     pub fn param_tys(&self) -> Vec<Ty> {
         self.params.iter().map(|&p| self.locals[p as usize].ty.clone()).collect()
     }
+    pub fn mode(&self, i: usize) -> ParamMode {
+        self.modes.get(i).copied().unwrap_or(ParamMode::Value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamMode {
+    Value,
+    InOut,
 }
 
 pub type Block = Vec<Stmt>;
@@ -103,10 +119,15 @@ pub enum StmtKind {
     /// Introduce a local. Each `VarId` is bound exactly once.
     Let { var: VarId, init: Expr },
     Assign { var: VarId, value: Expr },
+    /// `var.f.g = value` on a mutable struct local.
+    AssignField { var: VarId, path: Vec<u32>, value: Expr },
     If { cond: Expr, then_: Block, else_: Block },
     /// `while cond { body; step }`. `continue` jumps to `step`; `break` leaves
     /// the loop. A `for (init; cond; update)` loop lowers to this form.
-    While { cond: Expr, body: Block, step: Block },
+    /// `inv` are loop invariants: boolean clauses that hold each time the
+    /// condition is about to be evaluated (contract semantics: mathematical
+    /// integers).
+    While { cond: Expr, body: Block, step: Block, inv: Vec<Expr> },
     Break,
     Continue,
     Return(Option<Expr>),
@@ -385,7 +406,10 @@ pub fn walk_block_exprs<'a>(block: &'a Block, f: &mut dyn FnMut(&'a Expr)) {
 
 pub fn walk_stmt_exprs<'a>(s: &'a Stmt, f: &mut dyn FnMut(&'a Expr)) {
     match &s.kind {
-        StmtKind::Let { init: e, .. } | StmtKind::Assign { value: e, .. } | StmtKind::Expr(e) => walk_expr(e, f),
+        StmtKind::Let { init: e, .. }
+        | StmtKind::Assign { value: e, .. }
+        | StmtKind::AssignField { value: e, .. }
+        | StmtKind::Expr(e) => walk_expr(e, f),
         StmtKind::Return(Some(e)) => walk_expr(e, f),
         StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
         StmtKind::If { cond, then_, else_ } => {
@@ -393,7 +417,7 @@ pub fn walk_stmt_exprs<'a>(s: &'a Stmt, f: &mut dyn FnMut(&'a Expr)) {
             walk_block_exprs(then_, f);
             walk_block_exprs(else_, f);
         }
-        StmtKind::While { cond, body, step } => {
+        StmtKind::While { cond, body, step, .. } => {
             walk_expr(cond, f);
             walk_block_exprs(body, f);
             walk_block_exprs(step, f);

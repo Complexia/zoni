@@ -4,8 +4,10 @@ members = [
   "compiler/core",
   "compiler/interpreter",
   "compiler/typescript",
+  "compiler/zoni",
   "compiler/codegen",
   "compiler/verification",
+  "compiler/prove",
   "backends/c",
   "cli",
 ]
@@ -20,10 +22,11 @@ repository = "https://github.com/Complexia/zoni"
 zoni-core = { path = "compiler/core" }
 zoni-interp = { path = "compiler/interpreter" }
 zoni-ts = { path = "compiler/typescript" }
+zoni-zn = { path = "compiler/zoni" }
 zoni-verify = { path = "compiler/verification" }
+zoni-prove = { path = "compiler/prove" }
 zoni-codegen = { path = "compiler/codegen" }
 zoni-backend-c = { path = "backends/c" }
-zoni-backend-rattle = { path = "backends/rattle" }
 oxc_parser = "0.163.0"
 oxc_ast = "0.163.0"
 oxc_allocator = "0.163.0"

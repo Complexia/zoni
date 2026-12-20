@@ -1,0 +1,12 @@
+// A struct declared outside a loop is moved inside it.
+// expect: ZN0203
+struct Token { v: u64 }
+fn eat(t: Token) -> u64 { t.v }
+pub fn f(n: u64) -> u64 {
+    let t = Token { v: 1 }
+    let mut s: u64 = 0
+    for i in 0..n {
+        s += eat(t)
+    }
+    s
+}

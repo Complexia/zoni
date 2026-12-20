@@ -4,6 +4,7 @@ description = "The Zoni command line: check, run, build and verify native TypeSc
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "zoni"
@@ -13,7 +14,9 @@ path = "src/main.rs"
 zoni-core.workspace = true
 zoni-interp.workspace = true
 zoni-ts.workspace = true
+zoni-zn.workspace = true
 zoni-codegen.workspace = true
 zoni-backend-c.workspace = true
 zoni-verify.workspace = true
+zoni-prove.workspace = true
 clap.workspace = true

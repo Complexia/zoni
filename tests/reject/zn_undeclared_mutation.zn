@@ -1,0 +1,10 @@
+// The effect list says nothing may be mutated except `a`, but `b` is written.
+// expect: ZN0302
+struct Account { balance: u64 }
+fn move_all(a: &mut Account, b: &mut Account)
+    effects { mutate(a) }
+{
+    b.balance += a.balance
+    a.balance = 0
+}
+pub fn f() -> u64 { 0 }

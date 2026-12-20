@@ -217,6 +217,24 @@ static bool zn_parse_number(const char *a, double *out) {
   return *a && *end == 0;
 }
 
+/* Parse a decimal integer and check it lies in [lo, hi]. */
+static bool zn_parse_int(const char *a, __int128 lo, __int128 hi, __int128 *out) {
+  const char *p = a;
+  bool neg = false;
+  if (*p == '-') { neg = true; p++; }
+  if (!*p) return false;
+  __int128 v = 0;
+  for (; *p; p++) {
+    if (*p < '0' || *p > '9') return false;
+    v = v * 10 + (*p - '0');
+    if (v > ((__int128)1 << 65)) return false;
+  }
+  if (neg) v = -v;
+  if (v < lo || v > hi) return false;
+  *out = v;
+  return true;
+}
+
 static bool zn_parse_bool(const char *a, bool *out) {
   if (strcmp(a, "true") == 0) { *out = true; return true; }
   if (strcmp(a, "false") == 0) { *out = false; return true; }

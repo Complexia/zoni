@@ -66,8 +66,15 @@ impl<'a> Printer<'a> {
 
     fn function(&mut self, f: &'a Function) {
         self.f = Some(f);
-        let params: Vec<String> =
-            f.params.iter().map(|&p| format!("{}: {}", self.var(p), self.ty(&f.locals[p as usize].ty))).collect();
+        let params: Vec<String> = f
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let m = if f.mode(i) == ParamMode::InOut { "&mut " } else { "" };
+                format!("{}: {m}{}", self.var(p), self.ty(&f.locals[p as usize].ty))
+            })
+            .collect();
         let vis = if f.exported { "pub " } else { "" };
         let origin = match f.origin {
             Origin::TypeScript => " // from TypeScript",
@@ -128,6 +135,21 @@ impl<'a> Printer<'a> {
                 let line = format!("{} = {}", self.var(*var), self.expr(value));
                 self.line(&line);
             }
+            StmtKind::AssignField { var, path, value } => {
+                let f = self.f.unwrap();
+                let mut t = f.locals[*var as usize].ty.clone();
+                let mut name = self.var(*var);
+                for &i in path {
+                    if let Ty::Struct(sid) = t {
+                        let (n, ft) = &self.m.structs[sid as usize].fields[i as usize];
+                        name.push('.');
+                        name.push_str(n);
+                        t = ft.clone();
+                    }
+                }
+                let line = format!("{name} = {}", self.expr(value));
+                self.line(&line);
+            }
             StmtKind::If { cond, then_, else_ } => {
                 let line = format!("if {} {{", self.expr(cond));
                 self.line(&line);
@@ -144,7 +166,7 @@ impl<'a> Printer<'a> {
                     self.line("}");
                 }
             }
-            StmtKind::While { cond, body, step } => {
+            StmtKind::While { cond, body, step, .. } => {
                 let line = format!("while {} {{", self.expr(cond));
                 self.line(&line);
                 self.indent += 1;

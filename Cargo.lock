@@ -933,8 +933,10 @@ dependencies = [
  "zoni-codegen",
  "zoni-core",
  "zoni-interp",
+ "zoni-prove",
  "zoni-ts",
  "zoni-verify",
+ "zoni-zn",
 ]
 
 [[package]]
@@ -965,6 +967,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "zoni-prove"
+version = "0.0.1"
+dependencies = [
+ "zoni-core",
+ "zoni-interp",
+]
+
+[[package]]
 name = "zoni-ts"
 version = "0.0.1"
 dependencies = [
@@ -982,4 +992,12 @@ version = "0.0.1"
 dependencies = [
  "zoni-codegen",
  "zoni-core",
+]
+
+[[package]]
+name = "zoni-zn"
+version = "0.0.1"
+dependencies = [
+ "zoni-core",
+ "zoni-interp",
 ]

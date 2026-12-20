@@ -11,10 +11,10 @@ fn root() -> PathBuf {
 
 fn programs() -> Vec<PathBuf> {
     let mut out = vec![];
-    for dir in ["tests/conformance", "examples/packet", "examples/http", "examples/http/tasks"] {
+    for dir in ["tests/conformance", "examples/packet", "examples/http", "examples/http/tasks", "examples/ledger", "examples/ledger/mistakes"] {
         for e in std::fs::read_dir(root().join(dir)).unwrap() {
             let p = e.unwrap().path();
-            if p.extension().is_some_and(|x| x == "ts") {
+            if p.extension().is_some_and(|x| x == "ts" || x == "zn") {
                 out.push(p);
             }
         }
@@ -55,7 +55,7 @@ fn rejections_have_stable_codes() {
     let dir = root().join("tests/reject");
     for e in std::fs::read_dir(&dir).unwrap() {
         let p = e.unwrap().path();
-        if p.extension().is_none_or(|x| x != "ts") {
+        if p.extension().is_none_or(|x| x != "ts" && x != "zn") {
             continue;
         }
         let text = std::fs::read_to_string(&p).unwrap();
@@ -82,4 +82,65 @@ fn hidden_allocation_is_caught() {
     assert!(text.contains("ZV0102"), "{text}");
     assert!(text.contains("calls `fieldMatches`"), "{text}");
     assert!(text.contains("buf.slice(at, at + name.length)"), "{text}");
+}
+
+fn z3() -> Option<String> {
+    if let Ok(p) = std::env::var("ZONI_Z3") {
+        return Some(p);
+    }
+    have("z3").then(|| "z3".to_string())
+}
+
+fn zoni(args: &[&str]) -> (bool, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zoni"));
+    cmd.args(args).current_dir(root());
+    if let Some(z) = z3() {
+        cmd.env("ZONI_Z3", z);
+    }
+    let out = cmd.output().unwrap();
+    (out.status.success(), String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr))
+}
+
+/// The credit-transfer experiment: the correct version is proved, and each
+/// planted mistake is caught with a stable code and, where the solver is
+/// involved, a counterexample that reproduces in the interpreter.
+#[test]
+fn ledger_mistakes_are_caught() {
+    if z3().is_none() {
+        eprintln!("skipping: z3 not available (set ZONI_Z3)");
+        return;
+    }
+    let (ok, text) = zoni(&["verify", "examples/ledger/transfer.zn"]);
+    assert!(ok, "{text}");
+    assert!(text.contains("SMT proof of every trap site"), "{text}");
+
+    let (ok, text) = zoni(&["verify", "examples/ledger/mistakes/allocating-helper.zn"]);
+    assert!(!ok);
+    assert!(text.contains("ZV0102") && text.contains("calls `memo_ok`") && text.contains("memo.to_vec()"), "{text}");
+
+    let (ok, text) = zoni(&["verify", "examples/ledger/mistakes/omitted-credit.zn"]);
+    assert!(!ok);
+    assert!(text.contains("ZP0001") && text.contains("postcondition 2"), "{text}");
+    assert!(text.contains("replayed in the interpreter: postcondition violated"), "{text}");
+
+    let (ok, text) = zoni(&["verify", "examples/ledger/mistakes/rejects-all.zn"]);
+    assert!(!ok);
+    assert!(text.contains("ZP0001") && text.contains("postcondition 1"), "{text}");
+}
+
+#[test]
+fn zn_loop_proofs() {
+    if z3().is_none() {
+        eprintln!("skipping: z3 not available (set ZONI_Z3)");
+        return;
+    }
+    let (_, text) = zoni(&["prove", "tests/conformance/zn_loops.zn"]);
+    for f in ["fnv1a", "sum", "find", "isqrt", "clamp_add"] {
+        let block = text.split("\n\n").find(|b| b.starts_with(f)).unwrap_or_else(|| panic!("no {f} in {text}"));
+        assert!(!block.contains("UNPROVED") && !block.contains("REFUTED"), "{block}");
+    }
+    // Without an invariant the counter's bound is lost: reported as
+    // unproved (the model does not reproduce), never as a bug.
+    let block = text.split("\n\n").find(|b| b.starts_with("count_zeros")).unwrap();
+    assert!(block.contains("UNPROVED") && !block.contains("REFUTED"), "{block}");
 }

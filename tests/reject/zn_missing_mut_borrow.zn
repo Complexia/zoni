@@ -1,0 +1,9 @@
+// A `&mut` parameter needs `&mut` at the call site.
+// expect: ZN0205
+struct Account { balance: u64 }
+fn credit(a: &mut Account, n: u64) { a.balance += n }
+pub fn f() -> u64 {
+    let mut a = Account { balance: 0 }
+    credit(a, 1)
+    a.balance
+}

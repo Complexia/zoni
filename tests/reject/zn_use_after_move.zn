@@ -1,0 +1,9 @@
+// A non-copy struct is moved into `consume`, then used again.
+// expect: ZN0202
+struct Buf { len: u64 }
+fn consume(b: Buf) -> u64 { b.len }
+pub fn twice() -> u64 {
+    let b = Buf { len: 1 }
+    let x = consume(b)
+    x + b.len
+}

@@ -189,6 +189,11 @@ pub fn generate_cases(m: &Module, src: &SourceFile, per_fn: usize, seed: u64) ->
             continue;
         }
         let tys = f.param_tys();
+        // Structs and in-out parameters have no command-line form; drive
+        // such functions through scalar entry points.
+        if tys.iter().any(|t| matches!(t, Ty::Struct(_))) || (0..tys.len()).any(|i| f.mode(i) != zoni_core::ParamMode::Value) {
+            continue;
+        }
         let numbers: Vec<String> =
             overrides.get(&f.name).cloned().unwrap_or_else(|| NUMBERS.iter().map(|s| s.to_string()).collect());
         let pick = |t: &Ty, rng: &mut Rng| -> String {
@@ -202,6 +207,17 @@ pub fn generate_cases(m: &Module, src: &SourceFile, per_fn: usize, seed: u64) ->
                     }
                 }
                 Ty::Bool => if rng.below(2) == 0 { "true" } else { "false" }.to_string(),
+                Ty::Int(it) => {
+                    // Boundary values are where checked arithmetic matters.
+                    let (lo, hi) = (it.min_value(), it.max_value());
+                    let v = match rng.below(6) {
+                        0 => [lo, hi, hi - 1, 0, 1, lo + 1][rng.below(6) as usize].clamp(lo, hi),
+                        1 => hi - rng.below(1000) as i128,
+                        2 => lo + rng.below(1000) as i128,
+                        _ => (rng.below(200) as i128 + lo.max(-100)).clamp(lo, hi),
+                    };
+                    v.clamp(lo, hi).to_string()
+                }
                 Ty::Slice(e) if **e == Ty::Int(IntTy::U8) => {
                     if rng.below(3) == 0 {
                         let n = rng.below(24) as usize;

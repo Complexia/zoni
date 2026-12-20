@@ -1,0 +1,9 @@
+// Assigning to an immutable local and through a shared borrow.
+// expect: ZN0201
+struct Account { balance: u64 }
+fn drain(a: &Account) { a.balance = 0 }
+pub fn f() -> u64 {
+    let n = 1
+    n = 2
+    n
+}

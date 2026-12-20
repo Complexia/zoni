@@ -166,11 +166,14 @@ fn block_bound(m: &Module, b: &Block, memo: &mut Vec<Option<Bound>>, visiting: &
     let mut total = Bound::Finite(0);
     for s in b {
         let x = match &s.kind {
-            StmtKind::Let { init: e, .. } | StmtKind::Assign { value: e, .. } | StmtKind::Expr(e) => expr_bound(m, e, memo, visiting),
+            StmtKind::Let { init: e, .. }
+            | StmtKind::Assign { value: e, .. }
+            | StmtKind::AssignField { value: e, .. }
+            | StmtKind::Expr(e) => expr_bound(m, e, memo, visiting),
             StmtKind::Return(Some(e)) => expr_bound(m, e, memo, visiting),
             StmtKind::If { cond, then_, else_ } => expr_bound(m, cond, memo, visiting)
                 .add(block_bound(m, then_, memo, visiting).max(block_bound(m, else_, memo, visiting))),
-            StmtKind::While { cond, body, step } => {
+            StmtKind::While { cond, body, step, .. } => {
                 let per = expr_bound(m, cond, memo, visiting)
                     .add(block_bound(m, body, memo, visiting))
                     .add(block_bound(m, step, memo, visiting));
@@ -214,14 +217,17 @@ impl Collector<'_> {
     fn block(&mut self, b: &Block) {
         for s in b {
             match &s.kind {
-                StmtKind::Let { init: e, .. } | StmtKind::Assign { value: e, .. } | StmtKind::Expr(e) => self.expr(e),
+                StmtKind::Let { init: e, .. }
+                | StmtKind::Assign { value: e, .. }
+                | StmtKind::AssignField { value: e, .. }
+                | StmtKind::Expr(e) => self.expr(e),
                 StmtKind::Return(Some(e)) => self.expr(e),
                 StmtKind::If { cond, then_, else_ } => {
                     self.expr(cond);
                     self.block(then_);
                     self.block(else_);
                 }
-                StmtKind::While { cond, body, step } => {
+                StmtKind::While { cond, body, step, .. } => {
                     self.expr(cond);
                     self.block(body);
                     self.block(step);

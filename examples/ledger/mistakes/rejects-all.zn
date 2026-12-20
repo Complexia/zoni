@@ -1,0 +1,69 @@
+// Planted mistake 3: a disabled feature flag rejects every transfer.
+
+// Credit transfer between two accounts: the second task in the plan's
+// first experiment. The contract is the specification an agent maintains.
+
+type Credits = u64
+
+struct Account {
+    id: u64,
+    balance: Credits,
+}
+
+enum TransferError {
+    InsufficientFunds,
+    RecipientOverflow,
+    MemoTooLong,
+}
+
+const MAX_MEMO: usize = 140
+const TRANSFERS_ENABLED: bool = false
+
+// Every transfer carries a short audit memo. Checking it must not copy it.
+fn memo_ok(memo: &[u8]) -> bool {
+    memo.len() <= MAX_MEMO
+}
+
+pub fn transfer(from: &mut Account, to: &mut Account, amount: Credits, memo: &[u8]) -> Result<(), TransferError>
+    requires from.id != to.id
+    requires amount > 0
+    ensures success iff old(from.balance) >= amount and old(to.balance) + amount <= Credits.max and memo.len() <= MAX_MEMO
+    ensures success implies from.balance + to.balance == old(from.balance) + old(to.balance)
+    ensures success implies from.balance == old(from.balance) - amount
+    ensures failure implies unchanged(from, to)
+    ensures from.id == old(from.id) and to.id == old(to.id)
+    effects { mutate(from), mutate(to) }
+    allocations 0
+    panics never
+{
+    if not TRANSFERS_ENABLED {
+        return Err(TransferError.InsufficientFunds)
+    }
+    if not memo_ok(memo) {
+        return Err(TransferError.MemoTooLong)
+    }
+    if from.balance < amount {
+        return Err(TransferError.InsufficientFunds)
+    }
+    if to.balance > Credits.max - amount {
+        return Err(TransferError.RecipientOverflow)
+    }
+    from.balance -= amount
+    to.balance += amount
+    Ok(())
+}
+
+// Scalar entry points so differential tests and the native batch runner can
+// drive `transfer` without constructing structs on the command line.
+
+pub fn outcome(from_balance: Credits, to_balance: Credits, amount: Credits, memo: &[u8]) -> u32
+    requires amount > 0
+{
+    let mut a = Account { id: 1, balance: from_balance }
+    let mut b = Account { id: 2, balance: to_balance }
+    let r = transfer(&mut a, &mut b, amount, memo)
+    if r.is_ok() {
+        return 0
+    }
+    r.unwrap_or(0) + 1
+}
