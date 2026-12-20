@@ -42,10 +42,32 @@ pub fn emit(m: &Module, flavor: Flavor) -> Result<String, Unsupported> {
         Flavor::Rattle => out.push_str("#![dialect(Rust)]\n"),
         Flavor::Rustc => out.push_str("#![allow(unused, non_snake_case, unreachable_code, unused_parens, clippy::all)]\n"),
     }
-    out.push_str(PRELUDE);
+    // Under Rattle, every function that compiled Core can reach carries
+    // `#[never_panics]`: Rattle then proves that a trap is always an `Err`.
+    let never_panics = |text: &str, heads: &[&str]| {
+        let mut t = text.to_string();
+        if flavor == Flavor::Rattle {
+            for h in heads {
+                t = t.replace(h, &format!("#[never_panics]\n{h}"));
+            }
+        }
+        t
+    };
+    out.push_str(&never_panics(PRELUDE, &["fn zn_alloc(", "fn $name(v: f64) -> Result"]));
     // The JavaScript conversions are the interpreter's own code.
     out.push_str("\nmod js {\n");
-    out.push_str(JS);
+    out.push_str(&never_panics(
+        JS,
+        &[
+            "pub fn integer_index(",
+            "pub fn to_int32(",
+            "pub fn to_uint32(",
+            "pub fn to_integer_or_infinity(",
+            "pub fn relative_range(",
+            "pub fn math_min(",
+            "pub fn math_max(",
+        ],
+    ));
     out.push_str("\n}\n\n");
     for (sid, sd) in m.structs.iter().enumerate() {
         let mut fields = String::new();
@@ -59,7 +81,7 @@ pub fn emit(m: &Module, flavor: Flavor) -> Result<String, Unsupported> {
     }
     for f in &m.functions {
         e.function(f)?;
-        out.push_str(&std::mem::take(&mut e.out));
+        out.push_str(&never_panics(&std::mem::take(&mut e.out), &["fn zf_"]));
     }
     out.push_str(&e.entry()?);
     Ok(out)
@@ -327,7 +349,8 @@ impl<'m> Emitter<'m> {
             }
             ExprKind::Call(fid, args) => {
                 let g = &self.m.functions[*fid as usize];
-                let mut parts = vec!["zd + 1".to_string()];
+                // The callee rejects a depth of 1000 or more, so this never saturates.
+                let mut parts = vec!["zd.saturating_add(1)".to_string()];
                 for (i, a) in args.iter().enumerate() {
                     parts.push(if g.mode(i) == ParamMode::InOut { format!("&mut {}", self.place(a)?) } else { self.expr(a)? });
                 }
@@ -414,10 +437,12 @@ impl<'m> Emitter<'m> {
             Unwrap => format!("{}.ok_or(Trap::Unwrap)?", self.expr(&args[0])?),
             UnwrapOr => self.ordered(&refs, |n| format!("{}.unwrap_or({})", n[0], n[1]))?,
             SliceToVec => format!("zn_alloc({})", self.expr(&args[0])?),
-            VecAsSlice => format!("(&{}[..])", self.expr(&args[0])?),
+            VecAsSlice => format!("({}.as_slice())", self.expr(&args[0])?),
             SubSlice => self.ordered(&refs, |n| format!("{}.get({}..{}).ok_or(Trap::Oob)?", n[0], n[1], n[2]))?,
-            JsSubarray => self.ordered(&refs, |n| format!("{{ let (lo, hi) = js::relative_range({1}, {2}, {0}.len()); &{0}[lo..hi] }}", n[0], n[1], n[2]))?,
-            JsIndex => self.ordered(&refs, |n| format!("js::integer_index({1}, {0}.len()).map(|k| {0}[k])", n[0], n[1]))?,
+            // `get` rather than indexing, so no path can panic (and Rattle
+            // can prove `#[never_panics]` without the helpers' contracts).
+            JsSubarray => self.ordered(&refs, |n| format!("{{ let (lo, hi) = js::relative_range({1}, {2}, {0}.len()); {0}.get(lo..hi).ok_or(Trap::Oob)? }}", n[0], n[1], n[2]))?,
+            JsIndex => self.ordered(&refs, |n| format!("match js::integer_index({1}, {0}.len()) {{ Some(k) => {0}.get(k).copied(), None => None }}", n[0], n[1]))?,
             JsToNumber => format!("{}.map_or(f64::NAN, |v| v as f64)", self.expr(&args[0])?),
             JsToInt32 => format!("js::to_int32({})", self.expr(&args[0])?),
             JsToUint32 => format!("js::to_uint32({})", self.expr(&args[0])?),

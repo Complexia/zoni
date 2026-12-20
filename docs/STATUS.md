@@ -15,6 +15,6 @@ Last updated 2026-12-20.
 | SMT proofs | Working: `zoni prove` (Z3), with loop invariants (`.zn`), modular calls, small counterexamples and replay in the interpreter. `f64` is exact IEEE-754 with JavaScript conversions. Exact-integer values stay in linear arithmetic. FP division can time out. TypeScript loops take `"invariant …"` directives |
 | Reproducible demo | `./demo.sh` checks each headline claim (PASS/FAIL per step) |
 | Evidence freshness | Working: `zoni verify --save`, `zoni evidence` |
-| Rattle backend | Working. `zoni build --backend rattle` compiles with Rattle at `-O3` (no proofs). `--proved` builds through Rattle's Bazel rules, and Rattle proves the executable free of undefined behavior. Every conformance and example program builds proved and agrees with Node, the interpreter, C and `rustc` (`zoni diff --rattle --rattle-proved`). The `.zn` HTTP parser runs at 0.75× Rust unproved and about 0.8× proved |
+| Rattle backend | Working. `zoni build --backend rattle` compiles with Rattle at `-O3` (no proofs). `--proved` builds through Rattle's Bazel rules, and Rattle proves the executable free of undefined behavior and every generated function `#[never_panics]`. Every conformance and example program builds proved and agrees with Node, the interpreter, C and `rustc` (`zoni diff --rattle --rattle-proved`). The `.zn` HTTP parser runs at 0.74× Rust unproved and 0.94× proved |
 
 Run the whole suite with `cargo test`. It uses Node, Clang and Z3 (`ZONI_Z3`) when they are installed and skips what is missing.

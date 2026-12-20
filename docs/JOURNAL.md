@@ -254,3 +254,22 @@ The TypeScript gap comes from the JavaScript number helpers at the exported boun
 **What the proof says.** Rattle's threat model promises that every run of a verified executable has no undefined behavior, for any input and any thread schedule. That covers memory safety, in-bounds accesses and no data races, against its x86-64 and Linux models. Its trusted base is AnTT, Rattle's front end, its definitions, its machine model, the unverified `rattle` executable and Bazel. The proof does not say that the code computes what Core computes; Zoni tests that and does not prove it. Nor does it say the code never panics. The generated code avoids panicking operations by construction, but `main` has no contract yet.
 
 **Next.** `#[never_panics]` on the generated functions, so the absence of traps becomes part of Rattle's theorem. Then Core contracts translated to Rattle `ensures` clauses, so that a contract Z3 proves about Core is also proved about the machine code.
+
+## 2026-12-20 · E14: Never panics, proved
+
+**Change.** In the Rattle flavor, every generated function (`zf_*`) carries `#[never_panics]`, and so does each helper it can call: the JavaScript conversions, the float-to-integer casts and the allocation counter. Rattle then has to prove that no path through them panics.
+
+**What Rattle found.** On the first run, 12 of the 17 programs failed to prove, with these goals:
+
+| Goal | Where | Fix |
+| --- | --- | --- |
+| `zd + 1` may overflow | Every call (the depth counter) | `zd.saturating_add(1)`. The callee rejects depth 1000, so it never saturates |
+| `&buf[lo..hi]` may be out of range | `subarray` | `buf.get(lo..hi).ok_or(Trap::Oob)?`. `relative_range` keeps the range in bounds, but that is the helper's property and has no contract |
+| `t[k]` in a closure may be out of range | Integer-index reads | `match integer_index(..) { Some(k) => t.get(k).copied(), None => None }` |
+| `&v[..]` | Vectors passed as slices | `v.as_slice()` |
+
+None of these could panic in practice: each was guarded by an invariant that the C backend and `rustc` builds also rely on. But in each case the guarantee lived in an untyped invariant, not in the code. After the fixes, all 17 programs (11,650 cases) prove `#[never_panics]` and agree with every other engine. A planted `x[0]` in a `#[never_panics]` function fails the build with the exact goal, so the attribute is enforced.
+
+**Cost.** The unproved Rattle build is unchanged at 0.74× Rust. The proved `.zn` HTTP parser moved from 0.81× to 0.94×. A proved binary is compiled whole by its verdict, so its code differs from the `-O3` build; the slowdown is not yet explained.
+
+**What a proved build now says.** For every input, the executable has no undefined behavior, and every compiled Core function returns a value or a trap as an `Err`, never a panic. Rattle checks this against its x86-64 model with its usual trusted base. What remains tested rather than proved is that the value is the one Core computes.
