@@ -98,6 +98,11 @@ enum Cmd {
         /// or `rattle` (write the Rattle source; build it with `rattle build`).
         #[arg(long, default_value = "c")]
         backend: String,
+        /// With `--backend rattle`: a proved, optimized build through
+        /// Rattle's Bazel rules (needs ZONI_RATTLE and `bazel`, or
+        /// ZONI_BAZEL). Rattle then proves the executable memory safe.
+        #[arg(long)]
+        proved: bool,
     },
     /// Prove contracts and trap freedom with Z3 (`$ZONI_Z3` or `z3` on PATH).
     ///
@@ -245,12 +250,13 @@ fn real_main() -> ExitCode {
             }
             if violated || diags.iter().any(|d| d.is_error()) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
-        Cmd::Build { file, output, no_lower, emit_c, cc, opt, backend } => {
+        Cmd::Build { file, output, no_lower, emit_c, cc, opt, backend, proved } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
             let output = output.unwrap_or_else(|| file.with_extension(""));
             let built = match backend.as_str() {
                 "c" => build_native(&src, !no_lower, &output, emit_c, &cc, &opt),
                 "rust" => build_rust(&src, !no_lower, &output, emit_c),
+                "rattle" if proved => build_rattle_proved(&src, !no_lower, &output),
                 "rattle" => emit_rattle(&src, !no_lower, &output.with_extension("rt"), &output),
                 other => Err(format!("error: unknown backend `{other}` (c, rust, rattle)")),
             };
@@ -534,53 +540,151 @@ fn emit_rattle(src: &SourceFile, lower: bool, path: &std::path::Path, output: &s
     rattle_compile(path, output)
 }
 
-/// Compile a `.rt` file with Rattle, with no proofs. ZONI_RATTLE names a
-/// bootstrapped Rattle checkout: the compiler is `build/rattle` (or the
-/// stage 1 compiler while the bootstrap is still checking itself) and the
-/// standard library is the one stage 2 built, as `.interface`,
-/// `.codegen-interface` and `.object` files.
-fn rattle_compile(rt: &std::path::Path, output: &std::path::Path) -> Result<(), String> {
-    let Some(root) = std::env::var_os("ZONI_RATTLE").map(std::path::PathBuf::from) else {
-        return Err(format!("set ZONI_RATTLE to a bootstrapped Rattle checkout to compile {}", rt.display()));
-    };
-    let compiler = [root.join("build/rattle"), root.join("build/stage1/bootstrap")]
+/// The standard library crates, each with the crates it depends on.
+const RATTLE_LIBS: [(&str, &[&str]); 7] = [
+    ("core", &[]),
+    ("os", &["core"]),
+    ("access", &["core", "os"]),
+    ("global", &["core"]),
+    ("alloc", &["core", "global"]),
+    ("heap", &["core", "access", "os"]),
+    ("std", &["core", "access", "alloc", "global", "heap", "os"]),
+];
+
+/// Run one Rattle step.
+fn rattle_step(compiler: &std::path::Path, step: &str, crate_name: &str, out: &std::path::Path, extra: &[std::ffi::OsString]) -> Result<(), String> {
+    let names: Vec<&str> = RATTLE_LIBS.iter().map(|l| l.0).collect();
+    let o = std::process::Command::new(compiler)
+        .arg(step)
+        .args(["--library-crates", &names.join(","), "--crate-name", crate_name, "--output"])
+        .arg(out)
+        .args(extra)
+        .output()
+        .map_err(|e| format!("cannot run {}: {e}", compiler.display()))?;
+    if !o.status.success() {
+        return Err(format!("rattle {step} {crate_name} failed:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)));
+    }
+    Ok(())
+}
+
+fn rattle_interfaces(lib: &std::path::Path, deps: &[&str]) -> Vec<std::ffi::OsString> {
+    let mut v: Vec<std::ffi::OsString> = vec![];
+    for d in deps {
+        v.push("--interface".into());
+        v.push(lib.join(format!("{d}.interface")).into());
+        v.push("--codegen-interface".into());
+        v.push(lib.join(format!("{d}.codegen-interface")).into());
+    }
+    v
+}
+
+/// The Rattle compiler in ZONI_RATTLE: the bootstrap's result, or its
+/// stage 2 compiler while the later stages still check themselves.
+fn rattle_compiler() -> Result<(std::path::PathBuf, std::path::PathBuf), String> {
+    let root = std::env::var_os("ZONI_RATTLE").map(std::path::PathBuf::from).ok_or("set ZONI_RATTLE to a bootstrapped Rattle checkout")?;
+    let compiler = [root.join("build/rattle"), root.join("build/stage2/rattle")]
         .into_iter()
         .find(|p| p.is_file())
         .ok_or_else(|| format!("no Rattle compiler in {}/build; run its bootstrap.sh", root.display()))?;
-    let lib = root.join("build/stage2");
-    const LIBS: [&str; 7] = ["core", "os", "access", "heap", "global", "alloc", "std"];
-    let run = |step: &str, out: &std::path::Path, extra: Vec<std::ffi::OsString>| -> Result<(), String> {
-        let o = std::process::Command::new(&compiler)
-            .arg(step)
-            .args(["--library-crates", &LIBS.join(","), "--crate-name", "zoni_native", "--output"])
-            .arg(out)
-            .args(extra)
-            .output()
-            .map_err(|e| format!("cannot run {}: {e}", compiler.display()))?;
-        if !o.status.success() {
-            return Err(format!("rattle {step} failed:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)));
-        }
-        Ok(())
-    };
-    let object = output.with_extension("object");
-    let mut extra: Vec<std::ffi::OsString> = vec![];
-    for l in LIBS {
-        extra.push("--interface".into());
-        extra.push(lib.join(format!("{l}.interface")).into());
-        extra.push("--codegen-interface".into());
-        extra.push(lib.join(format!("{l}.codegen-interface")).into());
+    Ok((root, compiler))
+}
+
+/// The standard library compiled at O3 by this compiler, cached per
+/// compiler under ~/.cache/zoni (about a minute the first time).
+fn rattle_library(root: &std::path::Path, compiler: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let meta = std::fs::metadata(compiler).map_err(|e| e.to_string())?;
+    let stamp = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let home = std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")));
+    let lib = home.ok_or("no HOME for the Rattle library cache")?.join(format!("zoni/rattle-{}-{stamp}", meta.len()));
+    if lib.join("done").exists() {
+        return Ok(lib);
     }
-    extra.push("--baseline".into());
-    extra.push(rt.into());
-    run("object", &object, extra)?;
-    let mut objects: Vec<std::ffi::OsString> = vec!["--unproved".into()];
-    objects.extend(LIBS.iter().map(|l| lib.join(format!("{l}.object")).into()));
-    objects.push(object.clone().into());
+    eprintln!("building Rattle's standard library at O3 into {} (once per compiler)", lib.display());
+    std::fs::create_dir_all(&lib).map_err(|e| e.to_string())?;
+    for (name, deps) in RATTLE_LIBS {
+        let src: std::ffi::OsString = root.join(format!("library/{name}/src/lib.rt")).into();
+        let mut extra = rattle_interfaces(&lib, deps);
+        extra.push(src);
+        for step in ["interface", "codegen-interface", "bodies"] {
+            rattle_step(compiler, step, name, &lib.join(format!("{name}.{step}")), &extra)?;
+        }
+        let mut bodies: Vec<std::ffi::OsString> = vec!["-O3".into(), lib.join(format!("{name}.bodies")).into()];
+        bodies.extend(deps.iter().map(|d| lib.join(format!("{d}.bodies")).into()));
+        rattle_step(compiler, "object", name, &lib.join(format!("{name}.object")), &bodies)?;
+    }
+    std::fs::write(lib.join("done"), "").map_err(|e| e.to_string())?;
+    Ok(lib)
+}
+
+/// Compile a `.rt` file with Rattle at O3, with no proofs: Rattle's
+/// `bodies`, `object -O3` and `link --unproved` steps, against a cached
+/// standard library. ZONI_RATTLE names a bootstrapped Rattle checkout.
+fn rattle_compile(rt: &std::path::Path, output: &std::path::Path) -> Result<(), String> {
+    let (root, compiler) = rattle_compiler()?;
+    let lib = rattle_library(&root, &compiler)?;
+    let names: Vec<&str> = RATTLE_LIBS.iter().map(|l| l.0).collect();
+    let bodies = output.with_extension("bodies");
+    let object = output.with_extension("object");
     let linked = output.with_extension("link");
-    let r = run("link", &linked, objects);
+    let mut extra = rattle_interfaces(&lib, &names);
+    extra.push(rt.into());
+    let r = (|| {
+        rattle_step(&compiler, "bodies", "zoni_native", &bodies, &extra)?;
+        let mut o: Vec<std::ffi::OsString> = vec!["-O3".into(), bodies.clone().into()];
+        o.extend(names.iter().map(|d| lib.join(format!("{d}.bodies")).into()));
+        rattle_step(&compiler, "object", "zoni_native", &object, &o)?;
+        let mut l: Vec<std::ffi::OsString> = vec!["--unproved".into()];
+        l.extend(names.iter().map(|d| lib.join(format!("{d}.object")).into()));
+        l.push(object.clone().into());
+        rattle_step(&compiler, "link", "zoni_native", &linked, &l)
+    })();
+    let _ = std::fs::remove_file(&bodies);
     let _ = std::fs::remove_file(&object);
     r?;
     std::fs::rename(&linked, output).map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
+}
+
+/// A proved build: a Bazel module next to the output, with the generated
+/// crate as a `rattle_binary`. Bazel proves the crate and the standard
+/// library (cached after the first build) and compiles at O3.
+fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path) -> Result<(), String> {
+    let module = lowered_module(src, lower)?;
+    let rt = zoni_backend_rattle::emit(&module, zoni_backend_rattle::Flavor::Rattle).map_err(|e| format!("error: {}", e.0))?;
+    let root = std::env::var_os("ZONI_RATTLE").map(std::path::PathBuf::from).ok_or("set ZONI_RATTLE to a bootstrapped Rattle checkout")?;
+    let root = std::fs::canonicalize(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    if !root.join("build/rattle").is_file() {
+        return Err(format!("{}/build/rattle is missing: finish Rattle's bootstrap.sh first", root.display()));
+    }
+    let dir = output.with_extension("bazel");
+    let w = |name: &str, text: String| {
+        let p = dir.join(name);
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&p, text).map_err(|e| format!("cannot write {}: {e}", p.display()))
+    };
+    w("MODULE.bazel", format!("bazel_dep(name = \"rattle\")\nlocal_path_override(module_name = \"rattle\", path = {:?})\n", root.display().to_string()))?;
+    w(".bazelversion", std::fs::read_to_string(root.join(".bazelversion")).unwrap_or_else(|_| "9.3.1\n".into()))?;
+    w(".bazelrc", "build --incompatible_strict_action_env\nbuild --sandbox_default_allow_network=false\n".into())?;
+    w(
+        "BUILD.bazel",
+        "load(\"@rattle//bazel:rules.bzl\", \"rattle_binary\")\n\n# Generated by zoni build --backend rattle --proved.\nrattle_binary(\n    name = \"prog\",\n    deps = [\"@rattle//library/std\"],\n    o3 = True,\n    const_eval = True,\n)\n".into(),
+    )?;
+    w("src/main.rt", rt)?;
+    let bazel = std::env::var_os("ZONI_BAZEL").unwrap_or_else(|| "bazel".into());
+    let status = std::process::Command::new(&bazel)
+        .args(["build", "//:prog"])
+        .current_dir(&dir)
+        .status()
+        .map_err(|e| format!("cannot run {}: {e}", bazel.to_string_lossy()))?;
+    if !status.success() {
+        return Err(format!("the proved Rattle build failed (see above; the module is {})", dir.display()));
+    }
+    let built = dir.join("bazel-bin/prog");
+    let _ = std::fs::remove_file(output);
+    std::fs::copy(&built, output).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
 }

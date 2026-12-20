@@ -215,3 +215,28 @@ This design means a trap is reported by kind and a batch of calls survives one. 
 It also ran every SMT dump through Z3 section by section and found no sort or declaration errors.
 
 **Lesson.** Two of the three false proofs came from parts of the pipeline the obligation logic never sees: a lowering detail (where `do … while` puts its test) and an assumption boundary (a callee's contract). Both were found by giving the attacker the semantics rather than the implementation.
+
+## 2026-12-20 · E12: Built by Rattle
+
+**Setup.** Rattle's bootstrap reached stage 2 after about seven hours on this machine. `zoni build --backend rattle` now drives Rattle's own steps, with no proofs:
+- `bodies` writes the crate's MIR.
+- `object -O3` optimizes it together with the standard library's bodies, so library code can be inlined.
+- `link --unproved` links the result.
+
+The standard library is compiled at O3 once per compiler, in about four minutes, and cached under `~/.cache/zoni`. `zoni diff --rattle` adds the result as an engine.
+
+**First try.** The generated code compiled unchanged. It had been tested only through `rustc`, and the only change Rattle needed beforehand was replacing `static mut` with an atomic counter. `readLength ff ff ff ff` printed 4294967295.
+
+**Agreement.** Every conformance and example program, 16 files and 11,650 cases, gives 0 mismatches across Node, the interpreter, lowered Core, C, `rustc` and Rattle.
+
+**Speed** (HTTP header benchmark, 2M parses):
+
+| Build | vs Rust |
+| --- | --- |
+| `.zn` → Rattle, `-O3` | 0.75× (the same as the C backend) |
+| TypeScript → Rattle, `-O3` | 1.89× |
+| `.zn` → Rattle, baseline code generator | about 230× |
+
+The TypeScript gap comes from the JavaScript number helpers at the exported boundary, which LLVM inlines and Rattle's optimizer does not always inline.
+
+**Still open.** A proved build. Rattle's Bazel rules prove a `rattle_binary` and its library before linking, and `zoni build --backend rattle --proved` writes such a module. That needs the finished `build/rattle`, and Rattle's automatic proofs may not yet cover all of the generated code.
