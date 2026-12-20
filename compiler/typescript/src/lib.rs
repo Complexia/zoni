@@ -26,6 +26,7 @@ use oxc_span::{GetSpan, SourceType};
 use zoni_core::ir::*;
 use zoni_core::{Diagnostic, IntTy, SourceFile, Span, Ty};
 
+pub mod analyze;
 mod diagnostics;
 pub use diagnostics::codes;
 
@@ -90,6 +91,62 @@ struct Sig {
     ret: TsTy,
 }
 
+/// The parts of a signature that could be read, for a function whose
+/// signature was rejected (analysis only: its body is still checked for
+/// further blockers).
+#[derive(Clone)]
+struct PartialSig {
+    params: Vec<Option<TsTy>>,
+    ret: Option<TsTy>,
+}
+
+/// The body of a function-like declaration.
+#[derive(Clone, Copy)]
+enum FnBody<'a> {
+    Block(&'a ast::FunctionBody<'a>),
+    /// An arrow function's expression body, which it returns.
+    Expr(&'a Expression<'a>),
+}
+
+/// A function-like declaration: a function declaration, or (for
+/// `zoni analyze`) an arrow function or function expression bound to a
+/// `const`, or a class method.
+#[derive(Clone)]
+struct FnLike<'a> {
+    /// The Core name: `f`, or `Class.method` for a method.
+    name: String,
+    span: oxc_span::Span,
+    params: &'a ast::FormalParameters<'a>,
+    return_type: Option<&'a ast::TSTypeAnnotation<'a>>,
+    type_parameters: Option<&'a ast::TSTypeParameterDeclaration<'a>>,
+    body: Option<FnBody<'a>>,
+    is_async: bool,
+    is_generator: bool,
+    exported: bool,
+}
+
+impl<'a> FnLike<'a> {
+    fn function(f: &'a ast::Function<'a>, name: String, exported: bool) -> Self {
+        FnLike {
+            name,
+            span: f.span,
+            params: &f.params,
+            return_type: f.return_type.as_deref(),
+            type_parameters: f.type_parameters.as_deref(),
+            body: f.body.as_deref().map(FnBody::Block),
+            is_async: f.r#async,
+            is_generator: f.generator,
+            exported,
+        }
+    }
+    fn directives(&self) -> &'a [ast::Directive<'a>] {
+        match self.body {
+            Some(FnBody::Block(b)) => &b.directives,
+            _ => &[],
+        }
+    }
+}
+
 /// Translate every `"use native"` function in `file`.
 pub fn lower(file: &SourceFile) -> Lowered {
     let allocator = Allocator::default();
@@ -99,41 +156,44 @@ pub fn lower(file: &SourceFile) -> Lowered {
         let span = d.labels.first().map(|l| Span::new(l.offset() as u32, (l.offset() + l.len()) as u32)).unwrap_or_default();
         diags.push(Diagnostic::error(codes::PARSE, span, format!("TypeScript syntax error: {}", d.message)));
     }
-    let mut module = Module { name: file.name.clone(), ..Default::default() };
+    let module = Module { name: file.name.clone(), ..Default::default() };
     if !diags.is_empty() {
         return Lowered { module, diagnostics: diags, skipped: vec![] };
     }
 
     // Collect top-level functions.
-    let mut fns: Vec<(&ast::Function, bool)> = vec![];
+    let mut fns: Vec<FnLike> = vec![];
     for stmt in &ret.program.body {
         match stmt {
-            Statement::FunctionDeclaration(f) => fns.push((f, false)),
+            Statement::FunctionDeclaration(f) => fns.push(FnLike::function(f, fn_name(f), false)),
             Statement::ExportDeclaration(e) => {
                 if let ast::Declaration::FunctionDeclaration(f) = &e.declaration {
-                    fns.push((f, true));
+                    fns.push(FnLike::function(f, fn_name(f), true));
                 }
             }
             _ => {}
         }
     }
-
-    let mut lw = Lowerer { file, diags, sigs: HashMap::new(), non_native: HashSet::new() };
+    let mut lw = Lowerer::new(file, diags);
     let mut skipped = vec![];
-    let mut native: Vec<(&ast::Function, bool)> = vec![];
-    for (f, exported) in fns {
-        let name = f.id.as_ref().map(|i| i.name.as_str().to_string()).unwrap_or_default();
-        if is_native(f) {
-            native.push((f, exported));
+    let mut native = vec![];
+    for f in fns {
+        if is_native(&f) {
+            native.push(f);
         } else {
-            lw.non_native.insert(name.clone());
-            skipped.push(name);
+            lw.non_native.insert(f.name.clone());
+            skipped.push(f.name);
         }
     }
+    lower_functions(lw, module, &native, skipped)
+}
 
+/// Signatures, then bodies, then the Core checker: the native functions
+/// `native` of one file.
+fn lower_functions(mut lw: Lowerer, mut module: Module, native: &[FnLike], skipped: Vec<String>) -> Lowered {
     // Signatures first so that functions can call each other in any order.
-    for (i, (f, _)) in native.iter().enumerate() {
-        let name = f.id.as_ref().map(|i| i.name.as_str().to_string()).unwrap_or_default();
+    for (i, f) in native.iter().enumerate() {
+        let name = f.name.clone();
         if let Some(sig) = lw.signature(f, i as FnId) {
             if lw.sigs.insert(name.clone(), sig).is_some() {
                 lw.diags.push(Diagnostic::error(codes::DUPLICATE, sp(f.span), format!("`{name}` is declared twice")));
@@ -143,8 +203,8 @@ pub fn lower(file: &SourceFile) -> Lowered {
     if lw.diags.iter().any(|d| d.is_error()) {
         return Lowered { module, diagnostics: lw.diags, skipped };
     }
-    for (f, exported) in &native {
-        if let Some(func) = lw.function(f, *exported) {
+    for f in native {
+        if let Some(func) = lw.function(f) {
             module.functions.push(func);
         }
     }
@@ -155,8 +215,12 @@ pub fn lower(file: &SourceFile) -> Lowered {
     Lowered { module, diagnostics: lw.diags, skipped }
 }
 
-fn is_native(f: &ast::Function) -> bool {
-    f.body.as_ref().is_some_and(|b| b.directives.iter().any(|d| d.directive.as_str() == "use native"))
+fn fn_name(f: &ast::Function) -> String {
+    f.id.as_ref().map(|i| i.name.as_str().to_string()).unwrap_or_default()
+}
+
+fn is_native(f: &FnLike) -> bool {
+    f.directives().iter().any(|d| d.directive.as_str() == "use native")
 }
 
 fn sp(s: oxc_span::Span) -> Span {
@@ -168,6 +232,30 @@ struct Lowerer<'s> {
     diags: Vec<Diagnostic>,
     sigs: HashMap<String, Sig>,
     non_native: HashSet<String>,
+    /// Analysis mode (`zoni analyze`): keep going after an error, to find
+    /// every blocker of a function. Only failure paths behave differently,
+    /// so whether a function is accepted does not change.
+    collect: bool,
+    /// Analysis: native candidates whose signature was rejected, with the
+    /// parts that could be read.
+    partial: HashMap<String, PartialSig>,
+    /// Calls between native functions (caller, callee), including calls to
+    /// rejected candidates in analysis mode.
+    calls: Vec<(String, String)>,
+    /// A finer reason (and detail) for some diagnostics, by index in
+    /// `diags`, for the analysis report.
+    keys: HashMap<usize, (String, String)>,
+    /// Analysis: type parameters in scope, and the file's own type
+    /// declarations (name → kind), to classify unsupported types.
+    type_params: HashSet<String>,
+    type_decls: HashMap<String, &'static str>,
+    /// Analysis: the candidate is an arrow function or function expression
+    /// bound to a `const` with a type annotation, which types it.
+    contextual: bool,
+    /// Uses of rejected bindings that were not checked (they were reported
+    /// where the binding was declared). In analysis, a function with such
+    /// uses may have blockers that were not seen.
+    hidden: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -207,6 +295,9 @@ struct FnCx {
     narrowed_after: Vec<Narrow>,
     /// `"invariant .."` directives already read by their loop.
     invariants_seen: HashSet<u32>,
+    /// Analysis: the return type could not be read, so `return` values are
+    /// checked for blockers but not converted.
+    ret_unknown: bool,
 }
 
 /// A `number | undefined` binding narrowed to `number` by a test such as
@@ -219,7 +310,32 @@ enum Narrow {
 
 type TExpr = (Expr, TsTy);
 
-impl Lowerer<'_> {
+impl<'s> Lowerer<'s> {
+    fn new(file: &'s SourceFile, diags: Vec<Diagnostic>) -> Self {
+        Lowerer {
+            file,
+            diags,
+            sigs: HashMap::new(),
+            non_native: HashSet::new(),
+            collect: false,
+            partial: HashMap::new(),
+            calls: vec![],
+            keys: HashMap::new(),
+            type_params: HashSet::new(),
+            type_decls: HashMap::new(),
+            contextual: false,
+            hidden: 0,
+        }
+    }
+
+    /// Attach an analysis reason and detail to the last diagnostic.
+    fn key(&mut self, reason: impl Into<String>, detail: impl Into<String>) -> Option<()> {
+        if let Some(i) = self.diags.len().checked_sub(1) {
+            self.keys.insert(i, (reason.into(), detail.into()));
+        }
+        None
+    }
+
     fn err(&mut self, code: &'static str, span: oxc_span::Span, msg: impl Into<String>) -> Option<()> {
         self.diags.push(Diagnostic::error(code, sp(span), msg));
         None
@@ -246,7 +362,9 @@ impl Lowerer<'_> {
                         return Some(TsTy::Bytes);
                     }
                 }
-                self.unsupported(r.span, &format!("the type `{}`", self.file.snippet(sp(r.span))))?;
+                self.unsupported(r.span, &format!("the type `{}`", self.file.snippet(sp(r.span))));
+                let (reason, detail) = analyze::type_key(self, t);
+                self.key(reason, detail)?;
                 None
             }
             T::TSUnionType(u) => {
@@ -257,68 +375,130 @@ impl Lowerer<'_> {
                         T::TSNumberKeyword(_) => has_num = true,
                         T::TSUndefinedKeyword(_) => has_undef = true,
                         _ => {
-                            self.unsupported(m.span(), &format!("the type `{}` in a union", self.file.snippet(sp(m.span()))))?;
+                            self.unsupported(m.span(), &format!("the type `{}` in a union", self.file.snippet(sp(m.span()))));
+                            let (reason, detail) = analyze::union_key(self, u);
+                            self.key(reason, detail)?;
                         }
                     }
                 }
                 if has_num && has_undef {
                     Some(TsTy::NumberOrUndefined)
                 } else {
-                    self.unsupported(u.span, "this union type")?;
+                    self.unsupported(u.span, "this union type");
+                    let (reason, detail) = analyze::union_key(self, u);
+                    self.key(reason, detail)?;
                     None
                 }
             }
             other => {
-                self.unsupported(other.span(), &format!("the type `{}`", self.file.snippet(sp(other.span()))))?;
+                self.unsupported(other.span(), &format!("the type `{}`", self.file.snippet(sp(other.span()))));
+                let (reason, detail) = analyze::type_key(self, other);
+                self.key(reason, detail)?;
                 None
             }
         }
     }
 
-    fn signature(&mut self, f: &ast::Function, id: FnId) -> Option<Sig> {
-        let name = f.id.as_ref().map(|i| i.name.as_str()).unwrap_or("<anonymous>");
-        if f.generator || f.r#async {
-            self.unsupported(f.span, "an async or generator function")?;
+    fn signature(&mut self, f: &FnLike, id: FnId) -> Option<Sig> {
+        let name = if f.name.is_empty() { "<anonymous>" } else { f.name.as_str() };
+        // Outside analysis, the first problem rejects the signature. In
+        // analysis every part is checked, and what could be read is kept.
+        let mut ok = true;
+        macro_rules! fail {
+            () => {{
+                if !self.collect {
+                    return None;
+                }
+                ok = false;
+            }};
+        }
+        if f.is_generator || f.is_async {
+            self.unsupported(f.span, "an async or generator function");
+            self.key(if f.is_async { "an async function" } else { "a generator function" }, "");
+            fail!();
         }
         if f.type_parameters.is_some() {
-            self.unsupported(f.span, "a generic function")?;
+            self.unsupported(f.span, "a generic function");
+            fail!();
         }
         if f.params.rest.is_some() {
-            self.unsupported(f.params.span, "a rest parameter")?;
+            self.unsupported(f.params.span, "a rest parameter");
+            fail!();
         }
         let mut params = vec![];
         for p in &f.params.items {
+            let mut this_ok = true;
             if p.initializer.is_some() || p.optional {
-                self.unsupported(p.span, "an optional or default parameter")?;
+                self.unsupported(p.span, "an optional or default parameter");
+                self.key(if p.initializer.is_some() { "a default parameter" } else { "an optional parameter" }, "");
+                fail!();
+                this_ok = false;
             }
             if !matches!(p.pattern, ast::BindingPattern::BindingIdentifier(_)) {
-                self.unsupported(p.span, "a destructuring parameter")?;
+                self.unsupported(p.span, "a destructuring parameter");
+                fail!();
+                this_ok = false;
             }
             let Some(ann) = &p.type_annotation else {
-                self.err(codes::MISSING_TYPE, p.span, format!("parameter of `{name}` needs a type annotation"))?;
-                return None;
+                // Analysis: a default parameter takes its type from the
+                // default, which "a default parameter" already reports.
+                if !(self.collect && p.initializer.is_some()) {
+                    self.err(codes::MISSING_TYPE, p.span, format!("parameter of `{name}` needs a type annotation"));
+                    if self.contextual {
+                        self.key("a function typed by its variable (`const f: T = (x) => …`)", "");
+                    }
+                }
+                fail!();
+                params.push(None);
+                continue;
             };
-            let t = self.parse_type(&ann.type_annotation, false)?;
-            params.push(t);
+            match self.parse_type(&ann.type_annotation, false) {
+                Some(t) => params.push(this_ok.then_some(t)),
+                None => {
+                    fail!();
+                    params.push(None);
+                }
+            }
         }
         let ret = match &f.return_type {
-            Some(r) => self.parse_type(&r.type_annotation, true)?,
+            Some(r) => match self.parse_type(&r.type_annotation, true) {
+                Some(t) => Some(t),
+                None => {
+                    fail!();
+                    None
+                }
+            },
             None => {
-                self.err(codes::MISSING_TYPE, f.span, format!("`{name}` needs a return type annotation"))?;
-                return None;
+                self.err(codes::MISSING_TYPE, f.span, format!("`{name}` needs a return type annotation"));
+                if self.contextual {
+                    self.key("a function typed by its variable (`const f: T = (x) => …`)", "");
+                }
+                fail!();
+                None
             }
         };
-        Some(Sig { id, params, ret })
+        if !ok {
+            self.partial.insert(f.name.clone(), PartialSig { params, ret });
+            return None;
+        }
+        Some(Sig { id, params: params.into_iter().map(|p| p.unwrap()).collect(), ret: ret.unwrap() })
     }
 
-    fn function(&mut self, f: &ast::Function, exported: bool) -> Option<Function> {
-        let name = f.id.as_ref().map(|i| i.name.as_str().to_string()).unwrap_or_default();
-        let sig = self.sigs.get(&name)?.clone();
+    fn function(&mut self, f: &FnLike) -> Option<Function> {
+        let name = f.name.clone();
+        let (param_tys, ret): (Vec<Option<TsTy>>, Option<TsTy>) = match self.sigs.get(&name) {
+            Some(sig) => (sig.params.iter().map(|t| Some(*t)).collect(), Some(sig.ret)),
+            None if self.collect => {
+                let p = self.partial.get(&name)?;
+                (p.params.clone(), p.ret)
+            }
+            None => return None,
+        };
         let mut cx = FnCx {
             name: name.clone(),
             locals: vec![],
             scopes: vec![Scope::default()],
-            ret: sig.ret,
+            ret: ret.unwrap_or(TsTy::Void),
             pre: vec![],
             conditional_depth: 0,
             loop_depth: 0,
@@ -326,20 +506,55 @@ impl Lowerer<'_> {
             narrowed: vec![],
             narrowed_after: vec![],
             invariants_seen: HashSet::new(),
+            ret_unknown: ret.is_none(),
         };
         let mut params = vec![];
-        for (p, t) in f.params.items.iter().zip(&sig.params) {
-            let ast::BindingPattern::BindingIdentifier(id) = &p.pattern else { unreachable!() };
-            let v = new_local(&mut cx, id.name.as_str(), *t, true, sp(id.span));
-            params.push(v);
+        for (p, t) in f.params.items.iter().zip(&param_tys) {
+            match (&p.pattern, t) {
+                (ast::BindingPattern::BindingIdentifier(id), Some(t)) => {
+                    let v = new_local(&mut cx, id.name.as_str(), *t, true, sp(id.span));
+                    params.push(v);
+                }
+                // Analysis only: a rejected parameter. Its uses are not
+                // reported again.
+                (pat, _) => {
+                    for id in pat.get_binding_identifiers() {
+                        cx.scopes[0].poisoned.insert(id.name.as_str().to_string());
+                    }
+                }
+            }
         }
-        let body = f.body.as_ref()?;
-        let contract = self.contract(&mut cx, &body.directives, &params, sig.ret)?;
-        let mut stmts = self.block(&mut cx, &body.statements)?;
+        if let Some(rest) = &f.params.rest {
+            for id in rest.rest.argument.get_binding_identifiers() {
+                cx.scopes[0].poisoned.insert(id.name.as_str().to_string());
+            }
+        }
+        let body = f.body?;
+        let sig_ret = cx.ret;
+        let contract = self.contract(&mut cx, f.directives(), &params, sig_ret);
+        if contract.is_none() && !self.collect {
+            return None;
+        }
+        let (stmts, end) = match body {
+            FnBody::Block(b) => (self.block(&mut cx, &b.statements), Span::new(b.span.end.saturating_sub(1), b.span.end)),
+            FnBody::Expr(e) => {
+                let r = self.ret_stmt(&mut cx, Some(e), e.span());
+                let mut out = std::mem::take(&mut cx.pre);
+                let r = r.map(|r| {
+                    out.extend(r);
+                    out
+                });
+                (r, sp(e.span()))
+            }
+        };
+        let contract = contract?;
+        let mut stmts = stmts?;
+        if cx.ret_unknown {
+            return None;
+        }
         // Falling off the end returns `undefined`.
         if !zoni_core::check::block_diverges(&stmts) {
-            let end = Span::new(body.span.end.saturating_sub(1), body.span.end);
-            match sig.ret {
+            match sig_ret {
                 TsTy::Void => stmts.push(Stmt { kind: StmtKind::Return(None), span: end }),
                 TsTy::NumberOrUndefined => stmts.push(Stmt {
                     kind: StmtKind::Return(Some(Expr::new(ExprKind::None, Ty::option(Ty::F64), end))),
@@ -354,23 +569,26 @@ impl Lowerer<'_> {
                         )
                         .with_help(format!(
                             "add a final `return`, or declare the return type as `{} | undefined`",
-                            sig.ret.describe()
+                            sig_ret.describe()
                         )),
                     );
                     return None;
                 }
             }
         }
+        if param_tys.iter().any(|t| t.is_none()) {
+            return None;
+        }
         Some(Function {
             name,
             modes: vec![ParamMode::Value; params.len()],
             params,
-            ret: sig.ret.core(),
+            ret: sig_ret.core(),
             locals: cx.locals,
             body: stmts,
             contract,
             origin: Origin::TypeScript,
-            exported,
+            exported: f.exported,
             span: sp(f.span),
         })
     }
@@ -474,8 +692,8 @@ impl Lowerer<'_> {
         for s in stmts {
             if let Statement::VariableDeclaration(d) = s {
                 for decl in &d.declarations {
-                    if let ast::BindingPattern::BindingIdentifier(id) = &decl.id {
-                        scope.pending.insert(id.name.as_str().to_string());
+                    for name in self.declared_names(&decl.id) {
+                        scope.pending.insert(name);
                     }
                 }
             }
@@ -496,10 +714,9 @@ impl Lowerer<'_> {
                     cx.pre.clear();
                     ok = false;
                     if let Statement::VariableDeclaration(d) = s {
-                        let scope = cx.scopes.last_mut().unwrap();
                         for decl in &d.declarations {
-                            if let ast::BindingPattern::BindingIdentifier(id) = &decl.id {
-                                let n = id.name.as_str().to_string();
+                            for n in self.declared_names(&decl.id) {
+                                let scope = cx.scopes.last_mut().unwrap();
                                 if scope.pending.remove(&n) {
                                     scope.poisoned.insert(n);
                                 }
@@ -512,6 +729,17 @@ impl Lowerer<'_> {
         cx.narrowed.truncate(mark);
         cx.scopes.pop();
         ok.then_some(out)
+    }
+
+    /// The names a declaration binds, as far as the subset tracks them: a
+    /// plain identifier, or in analysis also every name in a destructuring
+    /// pattern (so that a rejected destructuring is reported once).
+    fn declared_names(&self, pat: &ast::BindingPattern) -> Vec<String> {
+        match pat {
+            ast::BindingPattern::BindingIdentifier(id) => vec![id.name.as_str().to_string()],
+            _ if self.collect => pat.get_binding_identifiers().iter().map(|id| id.name.as_str().to_string()).collect(),
+            _ => vec![],
+        }
     }
 
     /// The bindings narrowed to `number` when `e` evaluates to `when`.
@@ -591,30 +819,12 @@ impl Lowerer<'_> {
                 Some(vec![])
             }
             Statement::ExpressionStatement(e) => self.expr_stmt(cx, &e.expression),
-            Statement::ReturnStatement(r) => {
-                let value = match &r.argument {
-                    None => None,
-                    Some(e) => Some(self.expr(cx, e)?),
-                };
-                let ret = cx.ret;
-                let e = match (ret, value) {
-                    (TsTy::Void, None) => None,
-                    (TsTy::Void, Some((e, TsTy::Undefined))) => {
-                        let _ = e;
-                        None
-                    }
-                    (TsTy::NumberOrUndefined, None) => Some(Expr::new(ExprKind::None, ret.core(), span)),
-                    (_, Some(v)) => Some(self.coerce(cx, v, ret, span)?),
-                    (_, None) => {
-                        self.err(codes::TYPE, s.span(), format!("`return;` yields `undefined`, but `{}` returns {}", cx.name, ret.describe()))?;
-                        None
-                    }
-                };
-                one(StmtKind::Return(e))
-            }
+            Statement::ReturnStatement(r) => self.ret_stmt(cx, r.argument.as_ref(), r.span),
             Statement::IfStatement(i) => {
-                let cond = self.expr(cx, &i.test)?;
-                let cond = self.truthy(cx, cond)?;
+                let cond = self.expr(cx, &i.test).and_then(|c| self.truthy(cx, c));
+                if cond.is_none() && !self.collect {
+                    return None;
+                }
                 let (yes, no) = (self.narrowings(cx, &i.test, true), self.narrowings(cx, &i.test, false));
                 let mark = cx.narrowed.len();
                 cx.narrowed.extend(yes.iter().copied());
@@ -626,7 +836,7 @@ impl Lowerer<'_> {
                     None => Some(vec![]),
                 };
                 cx.narrowed.truncate(mark);
-                let (then_, else_) = (then_?, else_?);
+                let (cond, then_, else_) = (cond?, then_?, else_?);
                 // `if (x === undefined) return ..`: `x` is a number after it.
                 if always_exits(&i.consequent) {
                     cx.narrowed_after.extend(no);
@@ -637,11 +847,14 @@ impl Lowerer<'_> {
             }
             Statement::WhileStatement(w) => {
                 let inv = self.loop_invariants(cx, &w.body)?;
-                let cond = self.loop_cond(cx, &w.test)?;
+                let cond = self.loop_cond(cx, &w.test);
+                if cond.is_none() && !self.collect {
+                    return None;
+                }
                 cx.loop_depth += 1;
                 let body = self.sub_block(cx, &w.body);
                 cx.loop_depth -= 1;
-                one(StmtKind::While { cond, body: body?, step: vec![], inv })
+                one(StmtKind::While { cond: cond?, body: body?, step: vec![], inv })
             }
             Statement::DoWhileStatement(w) => {
                 // do { body } while (c)  ==>  while (true) { body } step { if (!c) break }
@@ -676,15 +889,120 @@ impl Lowerer<'_> {
                 }
                 one(StmtKind::Continue)
             }
-            Statement::SwitchStatement(x) => self.unsupported(x.span, "`switch`").map(|_| vec![]),
-            Statement::ThrowStatement(x) => self.unsupported(x.span, "`throw`").map(|_| vec![]),
-            Statement::TryStatement(x) => self.unsupported(x.span, "`try`").map(|_| vec![]),
-            Statement::ForInStatement(x) => self.unsupported(x.span, "`for...in`").map(|_| vec![]),
-            Statement::ForOfStatement(x) => self.unsupported(x.span, "`for...of`").map(|_| vec![]),
-            Statement::LabeledStatement(x) => self.unsupported(x.span, "a labeled statement").map(|_| vec![]),
+            Statement::SwitchStatement(x) => self.unsupported_stmt(cx, s, x.span, "`switch`"),
+            Statement::ThrowStatement(x) => self.unsupported_stmt(cx, s, x.span, "`throw`"),
+            Statement::TryStatement(x) => self.unsupported_stmt(cx, s, x.span, "`try`"),
+            Statement::ForInStatement(x) => self.unsupported_stmt(cx, s, x.span, "`for...in`"),
+            Statement::ForOfStatement(x) => self.unsupported_stmt(cx, s, x.span, "`for...of`"),
+            Statement::LabeledStatement(x) => self.unsupported_stmt(cx, s, x.span, "a labeled statement"),
             Statement::FunctionDeclaration(x) => self.unsupported(x.span, "a nested function").map(|_| vec![]),
-            other => self.unsupported(other.span(), "this statement").map(|_| vec![]),
+            other => {
+                self.unsupported(other.span(), "this statement");
+                self.key(analyze::stmt_key(other), "").map(|_| vec![])
+            }
         }
+    }
+
+    /// `return`, or the expression body of an arrow function.
+    fn ret_stmt(&mut self, cx: &mut FnCx, argument: Option<&Expression>, span_o: oxc_span::Span) -> Option<Block> {
+        let span = sp(span_o);
+        let value = match argument {
+            None => None,
+            Some(e) => Some(self.expr(cx, e)?),
+        };
+        if cx.ret_unknown {
+            return Some(vec![]);
+        }
+        let ret = cx.ret;
+        let e = match (ret, value) {
+            (TsTy::Void, None) => None,
+            (TsTy::Void, Some((e, TsTy::Undefined))) => {
+                let _ = e;
+                None
+            }
+            (TsTy::NumberOrUndefined, None) => Some(Expr::new(ExprKind::None, ret.core(), span)),
+            (_, Some(v)) => Some(self.coerce(cx, v, ret, span)?),
+            (_, None) => {
+                self.err(codes::TYPE, span_o, format!("`return;` yields `undefined`, but `{}` returns {}", cx.name, ret.describe()))?;
+                None
+            }
+        };
+        Some(vec![Stmt { kind: StmtKind::Return(e), span }])
+    }
+
+    /// An unsupported statement. In analysis its parts are still checked,
+    /// for blockers inside it.
+    fn unsupported_stmt(&mut self, cx: &mut FnCx, s: &Statement, span: oxc_span::Span, what: &str) -> Option<Block> {
+        self.unsupported(span, what);
+        if self.collect {
+            self.descend(cx, s);
+        }
+        None
+    }
+
+    /// Analysis: lower the parts of an unsupported statement only for their
+    /// diagnostics. Bindings it introduces are poisoned, so their uses are
+    /// not reported again.
+    fn descend(&mut self, cx: &mut FnCx, s: &Statement) {
+        match s {
+            Statement::SwitchStatement(x) => {
+                let _ = self.expr(cx, &x.discriminant);
+                for c in &x.cases {
+                    if let Some(t) = &c.test {
+                        let _ = self.expr(cx, t);
+                    }
+                    cx.loop_depth += 1;
+                    let _ = self.block(cx, &c.consequent);
+                    cx.loop_depth -= 1;
+                }
+            }
+            Statement::ThrowStatement(x) => {
+                let _ = self.expr(cx, &x.argument);
+            }
+            Statement::TryStatement(x) => {
+                let _ = self.block(cx, &x.block.body);
+                if let Some(h) = &x.handler {
+                    let mut scope = Scope::default();
+                    if let Some(p) = &h.param {
+                        for id in p.pattern.get_binding_identifiers() {
+                            scope.poisoned.insert(id.name.as_str().to_string());
+                        }
+                    }
+                    cx.scopes.push(scope);
+                    let _ = self.block(cx, &h.body.body);
+                    cx.scopes.pop();
+                }
+                if let Some(f) = &x.finalizer {
+                    let _ = self.block(cx, &f.body);
+                }
+            }
+            Statement::ForInStatement(_) | Statement::ForOfStatement(_) => {
+                let (left, right, body) = match s {
+                    Statement::ForInStatement(x) => (&x.left, &x.right, &x.body),
+                    Statement::ForOfStatement(x) => (&x.left, &x.right, &x.body),
+                    _ => unreachable!(),
+                };
+                let _ = self.expr(cx, right);
+                let mut scope = Scope::default();
+                if let ast::ForStatementLeft::VariableDeclaration(d) = left {
+                    for decl in &d.declarations {
+                        for id in decl.id.get_binding_identifiers() {
+                            scope.poisoned.insert(id.name.as_str().to_string());
+                        }
+                    }
+                }
+                cx.scopes.push(scope);
+                cx.loop_depth += 1;
+                let _ = self.sub_block(cx, body);
+                cx.loop_depth -= 1;
+                cx.scopes.pop();
+            }
+            Statement::LabeledStatement(x) => {
+                let _ = self.sub_block(cx, &x.body);
+            }
+            _ => {}
+        }
+        cx.pre.clear();
     }
 
     /// `"invariant <expr>"` directives at the start of a loop body: facts
@@ -728,6 +1046,7 @@ impl Lowerer<'_> {
 
     fn for_stmt(&mut self, cx: &mut FnCx, f: &ast::ForStatement, span: Span) -> Option<Block> {
         let mut out = vec![];
+        let mut ok = true;
         match &f.init {
             None => {}
             Some(ast::ForStatementInit::VariableDeclaration(d)) => {
@@ -736,21 +1055,52 @@ impl Lowerer<'_> {
                         cx.scopes.last_mut().unwrap().pending.insert(id.name.as_str().to_string());
                     }
                 }
-                let mut b = self.var_decl(cx, d)?;
-                out.append(&mut cx.pre);
-                out.append(&mut b);
+                match self.var_decl(cx, d) {
+                    Some(mut b) => {
+                        out.append(&mut cx.pre);
+                        out.append(&mut b);
+                    }
+                    None if self.collect => {
+                        cx.pre.clear();
+                        ok = false;
+                        let scope = cx.scopes.last_mut().unwrap();
+                        for decl in &d.declarations {
+                            for id in decl.id.get_binding_identifiers() {
+                                let n = id.name.as_str().to_string();
+                                if scope.pending.remove(&n) || !scope.names.contains_key(&n) {
+                                    scope.poisoned.insert(n);
+                                }
+                            }
+                        }
+                    }
+                    None => return None,
+                }
             }
             Some(init) => {
                 let e = init.as_expression()?;
-                let mut b = self.expr_stmt(cx, e)?;
-                out.append(&mut cx.pre);
-                out.append(&mut b);
+                match self.expr_stmt(cx, e) {
+                    Some(mut b) => {
+                        out.append(&mut cx.pre);
+                        out.append(&mut b);
+                    }
+                    None if self.collect => {
+                        cx.pre.clear();
+                        ok = false;
+                    }
+                    None => return None,
+                }
             }
         }
         let inv = self.loop_invariants(cx, &f.body)?;
         let cond = match &f.test {
-            Some(t) => self.loop_cond(cx, t)?,
-            None => Expr::lit_bool(true, span),
+            Some(t) => {
+                let c = self.loop_cond(cx, t);
+                if c.is_none() && !self.collect {
+                    return None;
+                }
+                c
+            }
+            None => Some(Expr::lit_bool(true, span)),
         };
         cx.loop_depth += 1;
         let body = self.sub_block(cx, &f.body);
@@ -764,7 +1114,11 @@ impl Lowerer<'_> {
             None => Some(vec![]),
         };
         cx.loop_depth -= 1;
-        out.push(Stmt { kind: StmtKind::While { cond, body: body?, step: step?, inv }, span });
+        let (cond, body, step) = (cond?, body?, step?);
+        if !ok {
+            return None;
+        }
+        out.push(Stmt { kind: StmtKind::While { cond, body, step, inv }, span });
         Some(out)
     }
 
@@ -820,7 +1174,8 @@ impl Lowerer<'_> {
         match e {
             Expression::AssignmentExpression(a) => {
                 let ast::AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left else {
-                    self.unsupported(a.span, "assigning to anything but a local variable")?;
+                    self.unsupported(a.span, "assigning to anything but a local variable");
+                    self.key(analyze::target_key(&a.left, "assigning to"), "")?;
                     return None;
                 };
                 let b = self.lookup(cx, id.name.as_str(), id.span)?;
@@ -845,7 +1200,8 @@ impl Lowerer<'_> {
                         A::BitwiseXOR => ast::BinaryOperator::BitwiseXOR,
                         A::BitwiseAnd => ast::BinaryOperator::BitwiseAnd,
                         _ => {
-                            self.unsupported(a.span, "this assignment operator")?;
+                            self.unsupported(a.span, "this assignment operator");
+                            self.key("a logical or `**` assignment operator", a.operator.as_str())?;
                             return None;
                         }
                     };
@@ -857,7 +1213,8 @@ impl Lowerer<'_> {
             }
             Expression::UpdateExpression(u) => {
                 let ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument else {
-                    self.unsupported(u.span, "updating anything but a local variable")?;
+                    self.unsupported(u.span, "updating anything but a local variable");
+                    self.key(analyze::simple_target_key(&u.argument), "")?;
                     return None;
                 };
                 let b = self.lookup(cx, id.name.as_str(), id.span)?;
@@ -893,6 +1250,7 @@ impl Lowerer<'_> {
     fn lookup(&mut self, cx: &FnCx, name: &str, span: oxc_span::Span) -> Option<Binding> {
         for scope in cx.scopes.iter().rev() {
             if scope.poisoned.contains(name) && !scope.names.contains_key(name) {
+                self.hidden += 1;
                 return None;
             }
             if scope.pending.contains(name) {
@@ -902,7 +1260,7 @@ impl Lowerer<'_> {
                 return Some(*b);
             }
         }
-        if self.sigs.contains_key(name) || self.non_native.contains(name) {
+        if self.sigs.contains_key(name) || self.non_native.contains(name) || self.partial.contains_key(name) {
             self.unsupported(span, "using a function as a value")?;
         }
         self.diags.push(
@@ -1085,11 +1443,18 @@ impl Lowerer<'_> {
                 None
             }
             Expression::NewExpression(s) => {
-                self.unsupported(s.span, "`new`")?;
+                self.unsupported(s.span, "`new`");
+                let callee = match s.callee.without_parentheses() {
+                    Expression::Identifier(id) => id.name.as_str().to_string(),
+                    other => self.file.snippet(sp(other.span())).chars().take(40).collect(),
+                };
+                self.key("`new`", callee)?;
                 None
             }
             other => {
-                self.unsupported(other.span(), "this expression")?;
+                self.unsupported(other.span(), "this expression");
+                let (reason, detail) = analyze::expr_key(other);
+                self.key(reason, detail)?;
                 None
             }
         }
@@ -1306,7 +1671,19 @@ impl Lowerer<'_> {
         match &c.callee {
             Expression::Identifier(id) => {
                 let name = id.name.as_str();
+                // Analysis: calling a rejected local (a closure, a callback
+                // parameter) was reported where it was declared.
+                if self.collect && cx.scopes.iter().any(|s| s.poisoned.contains(name)) && !cx.scopes.iter().any(|s| s.names.contains_key(name)) {
+                    self.hidden += 1;
+                    return None;
+                }
                 let Some(sig) = self.sigs.get(name).cloned() else {
+                    if self.collect && self.partial.contains_key(name) {
+                        // Analysis: a call to a rejected candidate. It blocks
+                        // this function through the callee's own blockers.
+                        self.calls.push((cx.name.clone(), name.to_string()));
+                        return None;
+                    }
                     if self.non_native.contains(name) {
                         self.diags.push(
                             Diagnostic::error(codes::CALLS_NON_NATIVE, sp(c.span), format!("`{name}` is not a native function"))
@@ -1317,6 +1694,7 @@ impl Lowerer<'_> {
                     }
                     return None;
                 };
+                self.calls.push((cx.name.clone(), name.to_string()));
                 if sig.params.len() != args.len() {
                     self.err(codes::ARITY, c.span, format!("`{name}` takes {} arguments but {} were given", sig.params.len(), args.len()))?;
                 }
@@ -1370,7 +1748,9 @@ impl Lowerer<'_> {
                 }
             }
             other => {
-                self.unsupported(other.span(), "this kind of call")?;
+                self.unsupported(other.span(), "this kind of call");
+                let (reason, detail) = analyze::expr_key(other);
+                self.key("calling a value that is not a function name", if reason.is_empty() { detail } else { reason })?;
                 None
             }
         }
