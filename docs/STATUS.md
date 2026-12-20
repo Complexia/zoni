@@ -15,6 +15,6 @@ Last updated 2026-12-20.
 | SMT proofs | Working: `zoni prove` (Z3), with loop invariants (`.zn`), modular calls, small counterexamples and replay in the interpreter. `f64` is exact IEEE-754 with JavaScript conversions. Exact-integer values stay in linear arithmetic. FP division can time out. TypeScript loops take `"invariant …"` directives |
 | Reproducible demo | `./demo.sh` checks each headline claim (PASS/FAIL per step) |
 | Evidence freshness | Working: `zoni verify --save`, `zoni evidence` |
-| Rattle backend | Emits Rattle's Rust dialect (`zoni build --backend rattle`). The same source, built with `rustc`, agrees with Node, the interpreter and the C backend on every conformance program (`zoni diff --rust`). Building with the Rattle toolchain is waiting on its bootstrap (stage 0 is about 70% through MIR) and Bazel for the standard library |
+| Rattle backend | Working, unproved. `zoni build --backend rattle` compiles with Rattle itself (`ZONI_RATTLE` names a bootstrapped checkout), and `zoni diff --rattle` adds it as an engine. Every conformance and example program agrees with Node, the interpreter, C and `rustc`. Rattle's baseline code generator is about 200× slower than the C backend. Optimized (`-O3`) and proved builds are next |
 
 Run the whole suite with `cargo test`. It uses Node, Clang and Z3 (`ZONI_Z3`) when they are installed and skips what is missing.

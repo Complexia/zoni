@@ -42,7 +42,7 @@ zoni prove examples/ledger/transfer.zn
 | `compiler/verification` | Effects, allocation budgets, evidence reports and fingerprints |
 | `compiler/prove` | SMT proofs (Z3) of contracts and trap freedom, with counterexample replay |
 | `compiler/codegen` | Shared lowering and proof-justified optimizations |
-| `backends/rattle` | Core → Rattle (Rust dialect). Panic-free: every trap is an explicit error. The same text builds with `rustc` today (`zoni build --backend rust`, `zoni diff --rust`) |
+| `backends/rattle` | Core → Rattle (Rust dialect). Panic-free: every trap is an explicit error. Builds with Rattle (`zoni build --backend rattle`, with `ZONI_RATTLE` set to a bootstrapped Rattle checkout) or as plain Rust with `rustc` (`--backend rust`). `zoni diff --rattle` / `--rust` compare them with every other engine |
 | `backends/c` | Development backend through Clang/LLVM (unverified) |
 | `cli` | The `zoni` command |
 | `tools/node-runner.mjs` | Runs the original TypeScript under Node for differential tests |
