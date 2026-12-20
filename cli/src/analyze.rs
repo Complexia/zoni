@@ -116,6 +116,9 @@ struct FnResult {
     compiled: bool,
     built: Option<bool>,
     proved: Option<bool>,
+    /// The number of proof obligations (`--prove`): with no contract, only
+    /// trap freedom, and possibly none, in which case `proved` is vacuous.
+    obligations: Option<usize>,
     verified: Option<bool>,
     /// Why a later stage failed, for an eligible function.
     stage_error: Option<String>,
@@ -315,6 +318,7 @@ fn stages(src: &SourceFile, fa: &az::FileAnalysis, results: &mut [FnResult], o: 
                 let p = zoni_prove::prove_function(&module, fid as u32, &opts);
                 let proved = p.all_proved();
                 results[i].proved = Some(proved);
+                results[i].obligations = Some(p.obligations.len());
                 results[i].verified = Some(proved && results[i].has_contract && !p.obligations.is_empty());
             }
         }
@@ -418,6 +422,7 @@ pub fn run(o: Options) -> ExitCode {
                     compiled: false,
                     built: None,
                     proved: None,
+                    obligations: None,
                     verified: None,
                     stage_error: None,
                 });
@@ -445,6 +450,8 @@ struct Counts {
     compiled: usize,
     built: usize,
     proved: usize,
+    /// Proved, with at least one obligation.
+    proved_nonvacuous: usize,
     verified: usize,
     with_contract: usize,
 }
@@ -457,6 +464,7 @@ impl Counts {
         self.compiled += r.compiled as usize;
         self.built += (r.built == Some(true)) as usize;
         self.proved += (r.proved == Some(true)) as usize;
+        self.proved_nonvacuous += (r.proved == Some(true) && r.obligations.is_some_and(|n| n > 0)) as usize;
         self.verified += (r.verified == Some(true)) as usize;
         self.with_contract += r.has_contract as usize;
     }
@@ -647,7 +655,12 @@ impl<'o> Report<'o> {
         writeln!(s, "built     {}", self.build).unwrap();
         writeln!(s, "verified  has a `requires`/`ensures` contract and every obligation is proved: {}", self.prove).unwrap();
         if proved {
-            writeln!(s, "          every obligation proved (with or without a contract): {}", self.total.proved).unwrap();
+            writeln!(
+                s,
+                "          every obligation proved (with or without a contract): {}, of which {} have at least one obligation",
+                self.total.proved, self.total.proved_nonvacuous
+            )
+            .unwrap();
         }
         writeln!(s, "          functions with a contract: {}", self.total.with_contract).unwrap();
         let mut skipped: BTreeMap<&str, usize> = BTreeMap::new();
@@ -745,6 +758,7 @@ impl<'o> Report<'o> {
                 "built": if built { json!(c.built) } else { Value::Null },
                 "verified": if proved { json!(c.verified) } else { Value::Null },
                 "proved_all_obligations": if proved { json!(c.proved) } else { Value::Null },
+                "proved_with_obligations": if proved { json!(c.proved_nonvacuous) } else { Value::Null },
                 "with_contract": c.with_contract,
             })
         };
@@ -797,6 +811,7 @@ impl<'o> Report<'o> {
                     "compiled": r.compiled,
                     "built": r.built,
                     "proved_all_obligations": r.proved,
+                    "obligations": r.obligations,
                     "verified": r.verified,
                     "blockers": r.own.iter().map(|b| json!({"code": b.code, "reason": b.reason, "detail": b.detail, "message": b.message})).collect::<Vec<_>>(),
                     "blocked_via": r.via,

@@ -157,6 +157,11 @@ fn build_and_prove_when_available() {
         // Proved, but with no contract: not "verified".
         assert_eq!(fns["clamp"]["verified"], false);
         assert_eq!(d["totals"]["verified"], 1);
+        // `clamp` has no obligations at all: proved, vacuously, which the
+        // totals keep apart.
+        assert_eq!(fns["clamp"]["obligations"], 0);
+        assert_eq!(fns["abs"]["obligations"], 1);
+        assert_eq!(d["totals"]["proved_with_obligations"], 1);
     }
 }
 
