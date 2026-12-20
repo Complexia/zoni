@@ -364,3 +364,20 @@ Two kinds of contract are left out:
 1. **The numbers pass dropped invariants.** It rebuilt every `while` with `inv: vec![]`. Invariants are now kept in functions without `number`s, the same rule used for contracts.
 2. **Rattle's loop state holds only variables still in use.** A `for` loop's `start` is dead after `i = start`, so an invariant that names it does not type-check. After each loop with an invariant, the generated code now reads the variables that the invariant names (`let _ = (&v3_i_start, …);`). This costs nothing after optimization.
 3. **An invariant record that fails to type-check used to drop every contract.** Rattle's error names a line in `proofs/Invariants.antt`. That line is mapped back to its function, and only that contract is left out.
+
+## 2026-12-21 · E18: The proved slowdown was code layout, not proofs
+
+**Question.** After `#[never_panics]` (E14), the proved `.zn` HTTP parser ran at 0.94× Rust, against 0.74× unproved. Was proving costing speed?
+
+**Measurement.** Proved binaries of `bench/http/headers.zn` from the commit before E17 (`c4580e3`) and from E17 were built in the same shared module and timed on the same machine, best of 7, 2M parses:
+
+| Build | Time |
+| --- | --- |
+| Before E17, proved | 0.33–0.34 s |
+| E17, proved | 0.26–0.27 s |
+| E17, proved, `ensures` clauses stripped by hand | 0.26 s |
+| Unproved `-O3` | 0.27 s |
+
+The contracts make no difference, since they are proof obligations and are not compiled. The only change to the compiled source is the post-loop reads that E17 adds (`let _ = (&v, …);`). They do nothing at run time, but they change the whole-program compiler's inlining: `content_length_of` now stays its own function rather than being folded into `zn_dispatch`. The unproved build also inlines everything into `zn_dispatch` and is fast, so inlining alone is not the explanation. It comes down to how one large function is laid out. Without `perf` on this machine I could not go further.
+
+**Conclusion.** Proving costs no speed. A proved binary is compiled whole by its verdict, and its speed swings by about 25% with small, semantically empty source changes. The benchmark now shows 0.77× proved and 0.74× unproved, and the README warns that the proved number is sensitive to layout.
