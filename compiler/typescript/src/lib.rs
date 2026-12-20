@@ -198,6 +198,8 @@ struct FnCx {
     /// change how often an expression runs.
     conditional_depth: u32,
     loop_depth: u32,
+    /// While lowering an `ensures` clause: the type of `result`.
+    result_ty: Option<TsTy>,
 }
 
 type TExpr = (Expr, TsTy);
@@ -305,6 +307,7 @@ impl Lowerer<'_> {
             pre: vec![],
             conditional_depth: 0,
             loop_depth: 0,
+            result_ty: None,
         };
         let mut params = vec![];
         for (p, t) in f.params.items.iter().zip(&sig.params) {
@@ -313,6 +316,7 @@ impl Lowerer<'_> {
             params.push(v);
         }
         let body = f.body.as_ref()?;
+        let contract = self.contract(&mut cx, &body.directives, &params, sig.ret)?;
         let mut stmts = self.block(&mut cx, &body.statements)?;
         // Falling off the end returns `undefined`.
         if !zoni_core::check::block_diverges(&stmts) {
@@ -345,11 +349,103 @@ impl Lowerer<'_> {
             ret: sig.ret.core(),
             locals: cx.locals,
             body: stmts,
-            contract: Contract::default(),
+            contract,
             origin: Origin::TypeScript,
             exported,
             span: sp(f.span),
         })
+    }
+
+    /// Read the contract directives that follow `"use native"`:
+    /// `"allocations N"`, `"effects { alloc, panic }"`, `"panics never"`,
+    /// `"requires <expr>"` and `"ensures <expr>"`. Contract expressions are
+    /// TypeScript expressions over the parameters (their values on entry)
+    /// and, in `ensures`, `result`.
+    fn contract(&mut self, cx: &mut FnCx, directives: &[ast::Directive], params: &[VarId], ret: TsTy) -> Option<Contract> {
+        let mut c = Contract::default();
+        let mut ok = true;
+        for d in directives {
+            let lit = d.expression.span;
+            let start = lit.start as usize + 1;
+            let end = (lit.end as usize).saturating_sub(1).max(start);
+            let text = &self.file.text[start..end];
+            let text_trim = text.trim();
+            let lead = text.len() - text.trim_start().len();
+            let span = sp(d.span);
+            if text_trim == "use native" {
+                c.span = span;
+                continue;
+            }
+            let (word, rest) = text_trim.split_once(char::is_whitespace).unwrap_or((text_trim, ""));
+            let rest_offset = rest.as_ptr() as usize - self.file.text.as_ptr() as usize;
+            match word {
+                "allocations" => match rest.trim().parse::<u64>() {
+                    Ok(n) => c.allocations = Some(n),
+                    Err(_) => {
+                        self.err(codes::CONTRACT, d.span, "`allocations` needs a whole number, as in \"allocations 0\"");
+                        ok = false;
+                    }
+                },
+                "panics" if rest.trim() == "never" => c.panics_never = true,
+                "effects" => {
+                    let inner = rest.trim().trim_start_matches('{').trim_end_matches('}');
+                    let mut effs = vec![];
+                    for e in inner.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+                        match e {
+                            "alloc" => effs.push(Effect::Alloc),
+                            "panic" => effs.push(Effect::Panic),
+                            other => {
+                                self.err(codes::CONTRACT, d.span, format!("unknown effect `{other}` (known: alloc, panic)"));
+                                ok = false;
+                            }
+                        }
+                    }
+                    c.effects = Some(effs);
+                }
+                "requires" | "ensures" => {
+                    let is_ensures = word == "ensures";
+                    // Parse the clause in place so spans point into the file.
+                    let mut padded = " ".repeat(rest_offset);
+                    padded.push_str(rest);
+                    let allocator = Allocator::default();
+                    let parsed = Parser::new(&allocator, &padded, SourceType::ts()).parse_expression();
+                    let expr = match parsed {
+                        Ok(e) => e,
+                        Err(_) => {
+                            self.err(codes::CONTRACT, d.span, format!("cannot parse the `{word}` clause as an expression"));
+                            ok = false;
+                            continue;
+                        }
+                    };
+                    cx.result_ty = is_ensures.then_some(ret);
+                    cx.conditional_depth += 1;
+                    let lowered = self.expr(cx, &expr);
+                    cx.conditional_depth -= 1;
+                    cx.result_ty = None;
+                    let Some(lowered) = lowered else {
+                        ok = false;
+                        continue;
+                    };
+                    let Some(mut b) = self.truthy(cx, lowered) else {
+                        ok = false;
+                        continue;
+                    };
+                    if is_ensures {
+                        old_params(&mut b, params);
+                        c.ensures.push(b);
+                    } else {
+                        c.requires.push(b);
+                    }
+                }
+                _ => {
+                    self.diags.push(
+                        Diagnostic::warning(codes::CONTRACT, span, format!("unknown directive \"{text_trim}\" is ignored"))
+                            .with_note("contract directives: allocations N, effects { .. }, panics never, requires <expr>, ensures <expr>"),
+                    );
+                }
+            }
+        }
+        ok.then_some(c)
     }
 
     // ---- statements -------------------------------------------------------
@@ -702,6 +798,9 @@ impl Lowerer<'_> {
                 let name = id.name.as_str();
                 let shadowed = cx.scopes.iter().any(|s| s.names.contains_key(name) || s.pending.contains(name));
                 if !shadowed {
+                    if let (Some(t), "result") = (cx.result_ty, name) {
+                        return Some((Expr::new(ExprKind::Result, t.core(), span), t));
+                    }
                     match name {
                         "undefined" => return Some((Expr::new(ExprKind::Lit(Lit::Unit), Ty::Unit, span), TsTy::Undefined)),
                         "NaN" => return Some((Expr::lit_f64(f64::NAN, span), TsTy::Number)),
@@ -1251,6 +1350,36 @@ fn global_constant(obj: &str, prop: &str) -> Option<f64> {
         ("Number", "NEGATIVE_INFINITY") => Some(f64::NEG_INFINITY),
         ("Number", "NaN") => Some(f64::NAN),
         _ => None,
+    }
+}
+
+/// In `ensures`, a parameter means its value on entry.
+fn old_params(e: &mut Expr, params: &[VarId]) {
+    if let ExprKind::Var(v) = e.kind {
+        if params.contains(&v) {
+            e.kind = ExprKind::Old(v);
+        }
+        return;
+    }
+    match &mut e.kind {
+        ExprKind::Unary(_, a) | ExprKind::Len(a) | ExprKind::Cast(a) | ExprKind::Some(a) | ExprKind::Field(a, _) => {
+            old_params(a, params)
+        }
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) | ExprKind::Get(a, b) | ExprKind::Let(_, a, b) => {
+            old_params(a, params);
+            old_params(b, params);
+        }
+        ExprKind::Cond(a, b, c) => {
+            old_params(a, params);
+            old_params(b, params);
+            old_params(c, params);
+        }
+        ExprKind::Call(_, args) | ExprKind::Intrinsic(_, args) | ExprKind::StructLit(_, args) => {
+            for a in args {
+                old_params(a, params);
+            }
+        }
+        _ => {}
     }
 }
 

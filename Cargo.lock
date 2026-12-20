@@ -934,6 +934,7 @@ dependencies = [
  "zoni-core",
  "zoni-interp",
  "zoni-ts",
+ "zoni-verify",
 ]
 
 [[package]]
@@ -973,4 +974,12 @@ dependencies = [
  "oxc_span",
  "zoni-core",
  "zoni-interp",
+]
+
+[[package]]
+name = "zoni-verify"
+version = "0.0.1"
+dependencies = [
+ "zoni-codegen",
+ "zoni-core",
 ]

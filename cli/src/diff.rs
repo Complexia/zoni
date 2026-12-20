@@ -77,7 +77,11 @@ impl Engine for Process {
         self.label.clone()
     }
     fn run(&mut self, cases: &[Case]) -> Result<Vec<String>, String> {
-        let mut child = Command::new(&self.program)
+        // A non-terminating case (possible in JavaScript too) must not hang
+        // the harness.
+        let mut child = Command::new("timeout")
+            .arg("120")
+            .arg(&self.program)
             .args(&self.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -162,11 +166,24 @@ pub fn number_overrides(src: &SourceFile) -> HashMap<String, Vec<String>> {
     out
 }
 
+/// Explicit cases from `// @case fn arg arg ...` comments.
+pub fn explicit_cases(src: &SourceFile) -> Vec<Case> {
+    src.text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("// @case "))
+        .filter_map(|rest| {
+            let mut it = rest.split_whitespace();
+            let f = it.next()?;
+            Some(Case { function: f.to_string(), args: it.map(|s| s.to_string()).collect() })
+        })
+        .collect()
+}
+
 /// Generate cases for every exported native function.
 pub fn generate_cases(m: &Module, src: &SourceFile, per_fn: usize, seed: u64) -> Vec<Case> {
     let overrides = number_overrides(src);
     let mut rng = Rng::new(seed);
-    let mut cases = vec![];
+    let mut cases = explicit_cases(src);
     for f in &m.functions {
         if !f.exported {
             continue;

@@ -1,0 +1,10 @@
+[package]
+name = "zoni-verify"
+description = "Effects, resource budgets, contracts and evidence for Zoni Core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zoni-core.workspace = true
+zoni-codegen.workspace = true

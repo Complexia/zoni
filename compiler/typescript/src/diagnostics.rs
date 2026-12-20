@@ -15,4 +15,5 @@ pub mod codes {
     pub const TYPE: &str = "ZT0301";
     pub const MAYBE_UNDEFINED: &str = "ZT0302";
     pub const MISSING_RETURN: &str = "ZT0303";
+    pub const CONTRACT: &str = "ZT0401";
 }

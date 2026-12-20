@@ -44,3 +44,13 @@ ret
 This is the same shape as the Rust and C++ result on Apple Silicon in the proposal (length check, error path, one load, one byte reversal). Getting there needed a small change. The C backend first kept a `test rsi, rsi; js` check for `len as i64`. The Core slice invariant (at most 2^53 − 1 elements) makes that check redundant, so the backend now omits it.
 
 **Caveat.** This compares emitted code for one function. It measures no throughput. The C backend is unverified.
+
+## 2026-12-20 · E4: The hidden allocation (the opening demonstration)
+
+**Hypothesis.** Call-graph effect inference with witness paths can catch an allocation that a correct-looking change introduces one call below the function that promised `allocations 0`, and can point at the exact operation.
+
+**Built.** Contract directives in TypeScript (`"allocations 0"`, `"effects {}"`, `"panics never"`, `"requires …"`, `"ensures …"`, which are valid TypeScript and ignored at run time), `compiler/verification` (effect inference, structural allocation bounds, trap-site analysis, evidence reports), and `zoni verify`.
+
+**Result.** See `examples/http/README.md`. The case-insensitive attempt that copies with `slice` passes 272 differential cases and is rejected with `ZV0102`. The diagnostic names `buf.slice(at, at + name.length)` and the path `valueStart → fieldMatches → slice`, and suggests `subarray`. The in-place repair verifies and still agrees with Node. Native builds count 1 allocation and 0 allocations respectively.
+
+**Observed friction.** `ZT0302` forces `?? 0` on element reads that the bounds check already protects, because the interval analysis does not track relations between parameters (`at + k < buf.length`). Candidate fix: relational facts of the form `x + c < len(s)`.

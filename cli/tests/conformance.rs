@@ -11,7 +11,7 @@ fn root() -> PathBuf {
 
 fn programs() -> Vec<PathBuf> {
     let mut out = vec![];
-    for dir in ["tests/conformance", "examples/packet"] {
+    for dir in ["tests/conformance", "examples/packet", "examples/http", "examples/http/tasks"] {
         for e in std::fs::read_dir(root().join(dir)).unwrap() {
             let p = e.unwrap().path();
             if p.extension().is_some_and(|x| x == "ts") {
@@ -68,4 +68,18 @@ fn rejections_have_stable_codes() {
             assert!(got.contains(&format!("\"code\":\"{w}\"")), "{}: expected {w}, got:\n{got}", p.display());
         }
     }
+}
+
+#[test]
+fn hidden_allocation_is_caught() {
+    let bin = env!("CARGO_BIN_EXE_zoni");
+    let ok = |f: &str| Command::new(bin).arg("verify").arg(root().join(f)).output().unwrap();
+    assert!(ok("examples/http/headers.ts").status.success());
+    assert!(ok("examples/http/tasks/case-insensitive.ts").status.success());
+    let bad = ok("examples/http/tasks/case-insensitive-attempt.ts");
+    assert!(!bad.status.success());
+    let text = String::from_utf8_lossy(&bad.stderr);
+    assert!(text.contains("ZV0102"), "{text}");
+    assert!(text.contains("calls `fieldMatches`"), "{text}");
+    assert!(text.contains("buf.slice(at, at + name.length)"), "{text}");
 }

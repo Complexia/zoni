@@ -46,6 +46,12 @@ enum Cmd {
         #[arg(long)]
         native: bool,
     },
+    /// Check effect and resource budgets, and print the evidence report.
+    Verify {
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Compile the native functions to a standalone executable.
     ///
     /// The executable runs one call (`./out readLength hex:ffffffff`) or a
@@ -131,6 +137,38 @@ fn real_main() -> ExitCode {
             };
             print!("{}", zoni_core::print::module_to_string(&module));
             ExitCode::SUCCESS
+        }
+        Cmd::Verify { file, json } => {
+            let Some(src) = load(&file) else { return ExitCode::from(2) };
+            let out = zoni_ts::lower(&src);
+            report(&src, &out.diagnostics, json);
+            if out.has_errors() {
+                return ExitCode::FAILURE;
+            }
+            let fx = zoni_verify::effects::analyze(&out.module);
+            let diags = zoni_verify::effects::check(&out.module, &fx, &src);
+            report(&src, &diags, json);
+            let violations: Vec<String> = diags
+                .iter()
+                .filter_map(|d| {
+                    let f = d.message.split('`').nth(1)?;
+                    let what = match d.code {
+                        "ZV0101" => "effects",
+                        "ZV0102" => "allocations",
+                        "ZV0103" => "panics",
+                        _ => return None,
+                    };
+                    Some(format!("{f}:{what}"))
+                })
+                .collect();
+            let (_, lowering) = zoni_codegen::numbers::lower_numbers(&out.module);
+            let ev = zoni_verify::report::build(&out.module, &fx, &lowering, &violations);
+            if json {
+                println!("{}", zoni_verify::report::to_json(&ev));
+            } else {
+                print!("{}", zoni_verify::report::render(&ev));
+            }
+            if diags.iter().any(|d| d.is_error()) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
         Cmd::Build { file, output, no_lower, emit_c, cc, opt } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };

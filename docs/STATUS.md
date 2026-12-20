@@ -11,7 +11,8 @@ Last updated 2026-12-20.
 | Differential testing | `zoni diff` across Node, Core, lowered Core and native |
 | C backend → native executable | Working, unverified |
 | Rattle backend | Waiting on the Rattle bootstrap |
-| Effects, allocation budgets, contracts | Next |
+| Effects, allocation budgets | Working: `zoni verify`, call-path diagnostics, evidence report |
+| Contracts (`requires`/`ensures`) | Parsed; run-time checks and Z3 next |
 | `.zn` frontend | Not started |
 
 Run the whole suite with `cargo test` (it uses Node and Clang when they are installed).
