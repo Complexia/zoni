@@ -288,3 +288,50 @@ fn rattle_proves_contracts() {
         assert!(*ok && text.contains(want), "{file}: want `{want}` in\n{text}");
     }
 }
+
+/// `zoni challenge` (journal E22). The contract `readLength` had before E22
+/// only bounds the result, so a constant-zero implementation (and a wrong
+/// byte order) satisfies every obligation. The strengthened contract in
+/// `examples/packet/packet.ts` kills every mutant.
+#[test]
+fn challenge_finds_weak_specifications() {
+    if z3().is_none() {
+        eprintln!("skipping: z3 not available (set ZONI_Z3)");
+        return;
+    }
+    let report = |file: &str| -> serde_json::Value {
+        let (_, text) = zoni(&["challenge", "--json", "--function", "readLength", file]);
+        let line = text.lines().find(|l| l.starts_with("{\"zoni_challenge\"")).unwrap_or_else(|| panic!("no report in {text}"));
+        let doc: serde_json::Value = serde_json::from_str(line).unwrap();
+        doc["functions"][0].clone()
+    };
+    let survivors = |f: &serde_json::Value| -> Vec<serde_json::Value> {
+        f["mutants"].as_array().unwrap().iter().filter(|m| m["outcome"] == "survived").cloned().collect()
+    };
+
+    // The old, weak contract.
+    let weak = report("tests/challenge/weak_read_length.ts");
+    assert!(weak["skipped"].is_null(), "{weak}");
+    let s = survivors(&weak);
+    let zero = s
+        .iter()
+        .find(|m| m["family"] == "constant-return" && m["description"].as_str().unwrap().ends_with("returns Some(0)"))
+        .unwrap_or_else(|| panic!("no constant-zero survivor in {weak}"));
+    // A concrete input on which the wrong implementation differs.
+    assert!(zero["input"].as_str().unwrap().starts_with("bytes = hex:") && zero["mutant"] == "returns 0", "{zero}");
+    assert!(s.iter().any(|m| m["family"] == "byte-order"), "{weak}");
+    // Running it twice gives the same report.
+    assert_eq!(weak, report("tests/challenge/weak_read_length.ts"));
+
+    // The strengthened contract: every mutant is killed by the proof.
+    let strong = report("examples/packet/packet.ts");
+    assert!(strong["skipped"].is_null(), "{strong}");
+    assert!(survivors(&strong).is_empty() && strong["possibly_equivalent"] == 0, "{strong}");
+    assert_eq!(strong["killed"], strong["generated"]);
+    let families: std::collections::BTreeSet<&str> = strong["mutants"].as_array().unwrap().iter().map(|m| m["family"].as_str().unwrap()).collect();
+    for f in ["constant-return", "always", "byte-order", "off-by-one", "arithmetic", "swap-operands", "condition"] {
+        assert!(families.contains(f), "no {f} mutant in {strong}");
+    }
+    let (ok, _) = zoni(&["challenge", "examples/packet/packet.ts", "--function", "readLength"]);
+    assert!(ok, "no survivors: exit 0");
+}

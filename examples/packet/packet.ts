@@ -6,6 +6,7 @@ export function readLength(bytes: Uint8Array): number | undefined {
   "use native"
   "ensures bytes.length < 4 || (result !== undefined && result >= 0 && result <= 4294967295 && Math.floor(result) === result)"
   "ensures bytes.length >= 4 || result === undefined"
+  "ensures bytes.length < 4 || (result !== undefined && result === bytes[0] * 16777216 + bytes[1] * 65536 + bytes[2] * 256 + bytes[3])"
   if (bytes.length < 4) return undefined
   return bytes[0] * 16777216 + bytes[1] * 65536
        + bytes[2] * 256 + bytes[3]
