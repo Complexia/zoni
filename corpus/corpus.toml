@@ -1,0 +1,100 @@
+# The pinned TypeScript corpus for `zoni analyze` (see docs/COMPATIBILITY.md).
+#
+# `corpus/fetch.sh` shallow-clones each project at `tag` into
+# corpus/src/<name> and checks that HEAD is `commit`. `corpus/analyze.sh`
+# runs `zoni analyze` on each project's `analyze` path. Third-party source is
+# never committed: corpus/src is ignored by git.
+#
+# Each license was read from `license_file` in the clone at `commit`.
+# Keep the format simple (one `key = "value"` per line): fetch.sh reads it
+# with awk.
+
+[[project]]
+name = "date-fns"
+kind = "date utilities"
+repo = "https://github.com/date-fns/date-fns"
+tag = "v4.4.0"
+commit = "cd53d2538cfa318404eff7ade6449b49bf34562e"
+license = "MIT"
+license_file = "pkgs/core/LICENSE.md"
+analyze = "pkgs/core/src"
+
+[[project]]
+name = "zod"
+kind = "schema validation"
+repo = "https://github.com/colinhacks/zod"
+tag = "v4.6.7"
+commit = "b500a2ee95134f81d74da7911d7378dd2853d042"
+license = "MIT"
+license_file = "packages/zod/LICENSE"
+analyze = "packages/zod/src"
+
+[[project]]
+name = "hono"
+kind = "web framework (includes JSX)"
+repo = "https://github.com/honojs/hono"
+tag = "v5.0.3"
+commit = "046600606d8022e313104beba4afcc04a25ec2d3"
+license = "MIT"
+license_file = "LICENSE"
+analyze = "src"
+
+[[project]]
+name = "msgpack"
+kind = "binary serialization (@msgpack/msgpack)"
+repo = "https://github.com/msgpack/msgpack-javascript"
+tag = "v3.1.3"
+commit = "77ed8ac348d14ed9aba3f8b8f1add3213a921e37"
+license = "ISC"
+license_file = "LICENSE"
+analyze = "src"
+
+[[project]]
+name = "protobuf-ts"
+kind = "binary serialization (protobuf runtime)"
+repo = "https://github.com/timostamm/protobuf-ts"
+tag = "v2.11.1"
+commit = "3f14440c5e52dd8223ac1919ad7f44e31432c667"
+license = "Apache-2.0 (src/goog-varint.ts: BSD-3-Clause)"
+license_file = "packages/runtime/LICENSE"
+analyze = "packages/runtime/src"
+
+[[project]]
+name = "fflate"
+kind = "compression"
+repo = "https://github.com/101arrowz/fflate"
+tag = "v0.8.4"
+commit = "f64ca79db88dbb021bd9f16191dbe212ed66515d"
+license = "MIT"
+license_file = "LICENSE"
+analyze = "src"
+
+[[project]]
+name = "uuid"
+kind = "small utility"
+repo = "https://github.com/uuidjs/uuid"
+tag = "v14.0.3"
+commit = "993ff7b64a289ef7f921ccafc8bb98ef9461d214"
+license = "MIT"
+license_file = "LICENSE.md"
+analyze = "src"
+
+[[project]]
+name = "jsonc-parser"
+kind = "parser (JSON with comments: scanner and parser)"
+repo = "https://github.com/microsoft/node-jsonc-parser"
+tag = "v3.3.1"
+commit = "3c9b4203d663061d87d4d34dd0004690aef94db5"
+license = "MIT"
+license_file = "LICENSE.md"
+analyze = "src"
+
+[[project]]
+name = "noble-hashes"
+kind = "cryptographic hashes"
+repo = "https://github.com/paulmillr/noble-hashes"
+tag = "2.5.1"
+commit = "46049eca89d373665b062ff5f28801736aa0d29c"
+license = "MIT"
+license_file = "LICENSE"
+analyze = "src"

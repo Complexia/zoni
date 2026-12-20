@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+mod analyze;
 mod diff;
 use zoni_core::{SourceFile, Ty};
 use zoni_interp::{Interpreter, Value};
@@ -133,6 +134,42 @@ enum Cmd {
         /// lowering inferred (what the native backends compile).
         #[arg(long)]
         lowered: bool,
+    },
+    /// A TypeScript compatibility scoreboard: check every function-like
+    /// declaration as if it began with "use native" (files are not changed),
+    /// and rank what blocks them.
+    ///
+    /// Paths are files or directories (searched for .ts, .tsx, .mts and .cts
+    /// files). Each path is reported as its own root. Unless included with a
+    /// flag, node_modules, declaration files (.d.ts), tests and test fixtures
+    /// (*.test.ts, *.spec.ts, and directories such as test, tests,
+    /// __tests__, fixtures) are skipped, as are dist and coverage.
+    Analyze {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        #[arg(long)]
+        json: bool,
+        /// List every function with its stage and blockers (text output).
+        #[arg(long)]
+        functions: bool,
+        /// Also build the compiled functions with the C backend.
+        #[arg(long)]
+        build: bool,
+        /// C compiler for `--build`.
+        #[arg(long, default_value = "clang")]
+        cc: String,
+        /// Also prove the compiled functions with Z3 (`$ZONI_Z3` or `z3` on PATH).
+        #[arg(long)]
+        prove: bool,
+        /// Solver timeout per obligation for `--prove`, in milliseconds.
+        #[arg(long, default_value_t = 5000)]
+        timeout: u32,
+        #[arg(long)]
+        include_tests: bool,
+        #[arg(long)]
+        include_node_modules: bool,
+        #[arg(long)]
+        include_dts: bool,
     },
     /// Run a native function in the reference interpreter.
     ///
@@ -443,6 +480,9 @@ fn real_main() -> ExitCode {
                 }
             }
             if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+        }
+        Cmd::Analyze { paths, json, functions, build, cc, prove, timeout, include_tests, include_node_modules, include_dts } => {
+            analyze::run(analyze::Options { paths, json, functions, build, cc, prove, timeout, include_tests, include_node_modules, include_dts })
         }
         Cmd::Run { file, contracts, function, args } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
