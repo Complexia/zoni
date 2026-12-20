@@ -1,0 +1,99 @@
+// Benchmark copy of examples/http/headers.ts plus a native driver loop.
+//
+// Every native function here promises `allocations 0` and `effects {}`:
+// it reads the caller's bytes in place and never copies them. The
+// non-native `contentLength` at the bottom is ordinary TypeScript glue.
+
+/** Index just past the next CRLF at or after `from`, or -1. */
+function nextLine(buf: Uint8Array, from: number): number {
+  "use native"
+  "allocations 0"
+  "effects {}"
+  for (let i = from; i + 1 < buf.length; i++) {
+    if (buf[i] === 13 && buf[i + 1] === 10) return i + 2
+  }
+  return -1
+}
+
+/** Does the line at `at` start with `name` followed by `:`? Exact match. */
+function fieldMatches(buf: Uint8Array, at: number, name: Uint8Array): boolean {
+  "use native"
+  "allocations 0"
+  "effects {}"
+  if (at + name.length >= buf.length) return false
+  for (let k = 0; k < name.length; k++) {
+    if (buf[at + k] !== name[k]) return false
+  }
+  return buf[at + name.length] === 58
+}
+
+/** Index of the first byte of header `name`'s value, or -1. */
+export function valueStart(buf: Uint8Array, name: Uint8Array): number {
+  "use native"
+  "allocations 0"
+  "effects {}"
+  let line = nextLine(buf, 0)
+  while (line >= 0 && line < buf.length) {
+    if (buf[line] === 13) return -1
+    if (fieldMatches(buf, line, name)) {
+      let v = line + name.length + 1
+      while (v < buf.length && (buf[v] === 32 || buf[v] === 9)) v++
+      return v
+    }
+    line = nextLine(buf, line)
+  }
+  return -1
+}
+
+// @numbers valueEnd 0 1 5 16 17 30 1000 -1 0.5 NaN
+/** Index of the CR that ends the value starting at `start`. */
+export function valueEnd(buf: Uint8Array, start: number): number {
+  "use native"
+  "allocations 0"
+  "effects {}"
+  let i = start
+  while (i < buf.length && buf[i] !== 13) i++
+  return i
+}
+
+// @numbers parseUint 0 1 2 3 5 16 17 20 33 60 -1 0.5 NaN
+/** Decimal digits in [from, to) as a number, or undefined if malformed or
+ *  larger than 2^53 - 1. */
+export function parseUint(buf: Uint8Array, from: number, to: number): number | undefined {
+  "use native"
+  "allocations 0"
+  "effects {}"
+  if (from >= to) return undefined
+  let n = 0
+  for (let i = from; i < to; i++) {
+    const d = (buf[i] ?? 0) - 48
+    if (d < 0 || d > 9) return undefined
+    if (n > (Number.MAX_SAFE_INTEGER - d) / 10) return undefined
+    n = n * 10 + d
+  }
+  return n
+}
+
+/** The Content-Length of a request head, using `name` as the header name. */
+export function contentLengthOf(buf: Uint8Array, name: Uint8Array): number | undefined {
+  "use native"
+  "allocations 0"
+  "effects {}"
+  const s = valueStart(buf, name)
+  if (s < 0) return undefined
+  return parseUint(buf, s, valueEnd(buf, s))
+}
+
+// @numbers bench 0 1 2 3 10
+/** Parse `iterations` times; the view alternates between the full head and
+ *  one byte shorter so the call cannot be hoisted out of the loop. */
+export function bench(buf: Uint8Array, name: Uint8Array, iterations: number): number {
+  "use native"
+  "allocations 0"
+  let sum = 0
+  for (let i = 0; i < iterations; i++) {
+    const view = buf.subarray(0, buf.length - (i % 2))
+    sum = (sum + (contentLengthOf(view, name) ?? 0)) % 1000000007
+  }
+  return sum
+}

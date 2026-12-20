@@ -60,6 +60,11 @@ struct Emitter<'m> {
     f: Option<&'m Function>,
 }
 
+/// A C identifier for a Core function name (`a.internal` → `a__internal`).
+fn cname(n: &str) -> String {
+    n.replace('.', "__")
+}
+
 fn int_c(t: IntTy) -> &'static str {
     match t {
         IntTy::U8 => "uint8_t",
@@ -191,7 +196,7 @@ impl<'m> Emitter<'m> {
         if ps.is_empty() {
             ps.push("void".into());
         }
-        Ok(format!("{ret} zf_{}{suffix}({})", f.name, ps.join(", ")))
+        Ok(format!("{ret} zf_{}{suffix}({})", cname(&f.name), ps.join(", ")))
     }
 
     fn function(&mut self, f: &'m Function) -> Result<(), Unsupported> {
@@ -220,7 +225,7 @@ impl<'m> Emitter<'m> {
         writeln!(
             self.out,
             "static {wsig} {{\n  if (zn_depth >= ZN_MAX_DEPTH) zn_trap(ZN_STACK);\n  zn_depth++;\n  {ret} r = zf_{}_body({});\n  zn_depth--;\n  return r;\n}}\n",
-            f.name,
+            cname(&f.name),
             args.join(", ")
         )
         .unwrap();
@@ -334,7 +339,7 @@ impl<'m> Emitter<'m> {
             }
             ExprKind::Call(fid, args) => {
                 let callee = &self.m.functions[*fid as usize];
-                let name = callee.name.clone();
+                let name = cname(&callee.name);
                 let mut decls = String::new();
                 let mut names = vec![];
                 for (i, a) in args.iter().enumerate() {
@@ -601,7 +606,7 @@ impl<'m> Emitter<'m> {
             writeln!(d, "    if (argc != {}) return 2;", f.params.len()).unwrap();
             d.push_str(&parse);
             writeln!(d, "    if (setjmp(zn_trap_env)) {{ snprintf(out, 128, \"trap: %s\", zn_trap_kind);\n{frees}      return 3; }}").unwrap();
-            writeln!(d, "    {rt} r = zf_{}({});", f.name, args.join(", ")).unwrap();
+            writeln!(d, "    {rt} r = zf_{}({});", cname(&f.name), args.join(", ")).unwrap();
             d.push_str(&show);
             d.push_str(&frees);
             d.push_str("    return 0;\n  }\n");

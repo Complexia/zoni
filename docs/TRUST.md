@@ -14,6 +14,7 @@ Every claim Zoni makes is labeled **proved**, **checked at run time**, **tested*
 | C backend | Tested | Unverified. Checked arithmetic and bounds are kept unless the type makes them redundant |
 | Clang/LLVM | Assumed | |
 | Rattle backend | Planned | Rattle proves memory safety, absence of overflow and bounds violations, and the generated contracts against its x86-64 model. Its frontend (`.rt` → MIR) is trusted (see Rattle's threat model) |
-| Platform | Assumed | x86-64 Linux, a stable and attached input buffer for the duration of a call, no resource exhaustion |
+| Platform | Assumed | x86-64 Linux, a stable and attached input buffer for the duration of a call, no resource exhaustion, and byte buffers shorter than 2^47 elements (the user address space). Number lowering relies on that bound to keep index arithmetic exact |
+| Interprocedural specialization | Tested | Integer parameters for internal functions, from a fixpoint over all call sites; exported entries keep JavaScript number semantics |
 
 A passing differential test is evidence on the tested inputs only. A Rattle proof applies only to its stated model and assumptions. A timeout is unknown.

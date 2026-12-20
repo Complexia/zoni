@@ -40,8 +40,14 @@ const THRESHOLDS: &[i128] = &[
     MAX_EXACT,
 ];
 
-/// Typed arrays hold at most 2^53 - 1 elements.
+/// Typed arrays hold at most 2^53 - 1 elements (the Core slice invariant).
 const MAX_LEN: i128 = MAX_EXACT - 1;
+
+/// On the x86-64 Linux target, user space is 47 bits, so a byte buffer
+/// holds fewer than 2^47 elements. Sums of a few lengths and indices then
+/// stay far below 2^53, where doubles are exact. This is a platform
+/// assumption (docs/TRUST.md), used only for slice lengths.
+const PLATFORM_MAX_LEN: i128 = (1i128 << 47) - 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Range {
@@ -171,18 +177,174 @@ fn int_lit(v: i128, t: IntTy, span: Span) -> Expr {
     Expr::lit_int(v, t, span)
 }
 
+/// Facts about f64 parameters of internal functions: `Some(range)` when
+/// every call site passes an exact integer in `range`.
+type ParamFacts = HashMap<FnId, Vec<Option<Range>>>;
+
+/// Observed argument ranges: `(callee, param index, range if exact integer)`.
+type Observations = Vec<(FnId, usize, Option<Range>)>;
+
 /// Run the pass over a module.
+///
+/// Internal (non-exported) functions are specialized: an `f64` parameter
+/// becomes `i64` when every call site passes an exact integer. Exported
+/// functions that are also called internally get an internal clone
+/// (`name.internal`) that the internal call sites use, so the exported
+/// entry keeps full JavaScript number semantics. Specialization is
+/// iterated until the assumed facts equal the observed ones; if that does
+/// not happen within a few rounds, nothing is specialized.
 pub fn lower_numbers(m: &Module) -> (Module, Report) {
+    let m = &clone_internal_entries(m);
+    // Start optimistic (every internal f64 parameter is an exact integer)
+    // and iterate to a fixpoint where the assumed facts equal the facts
+    // observed at every call site. Such a fixpoint is sound by induction on
+    // call depth: exported entries assume nothing.
+    let mut facts: ParamFacts = HashMap::new();
+    for (fid, f) in m.functions.iter().enumerate() {
+        if f.exported || is_recursive(m, fid as FnId) {
+            continue;
+        }
+        let v: Vec<Option<Range>> = f
+            .param_tys()
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (*t == Ty::F64 && f.mode(i) == ParamMode::Value).then_some(Range { lo: -PLATFORM_MAX_LEN, hi: PLATFORM_MAX_LEN }))
+            .collect();
+        if v.iter().any(|x| x.is_some()) {
+            facts.insert(fid as FnId, v);
+        }
+    }
+    for _ in 0..8 {
+        let (out, report, obs, rejected) = lower_with(m, &facts);
+        let next = derive_facts(m, &obs, &rejected);
+        if std::env::var_os("ZONI_DEBUG_NUMBERS").is_some() {
+            eprintln!("numbers: assumed {facts:?}\n         observed {next:?}\n         rejected {rejected:?}");
+        }
+        if next == facts {
+            return (out, report);
+        }
+        facts = next;
+    }
+    let (out, report, _, _) = lower_with(m, &HashMap::new());
+    (out, report)
+}
+
+/// Give exported functions with f64 parameters that are called from inside
+/// the module an internal clone, and point the internal calls at it.
+fn clone_internal_entries(m: &Module) -> Module {
     let mut out = m.clone();
+    let mut map: HashMap<FnId, FnId> = HashMap::new();
+    for (i, f) in m.functions.iter().enumerate() {
+        let fid = i as FnId;
+        let has_f64 = f.param_tys().iter().any(|t| *t == Ty::F64);
+        let called = (0..m.functions.len() as FnId).any(|g| callees(m, g).contains(&fid));
+        if f.exported && has_f64 && called && f.modes.iter().all(|md| *md == ParamMode::Value) {
+            let mut c = f.clone();
+            c.name = format!("{}.internal", f.name);
+            c.exported = false;
+            map.insert(fid, out.functions.len() as FnId);
+            out.functions.push(c);
+        }
+    }
+    if map.is_empty() {
+        return out;
+    }
+    for f in &mut out.functions {
+        redirect_block(&mut f.body, &map);
+    }
+    out
+}
+
+fn redirect_block(b: &mut Block, map: &HashMap<FnId, FnId>) {
+    for s in b {
+        match &mut s.kind {
+            StmtKind::Let { init: e, .. } | StmtKind::Assign { value: e, .. } | StmtKind::AssignField { value: e, .. } | StmtKind::Expr(e) => redirect_expr(e, map),
+            StmtKind::Return(Some(e)) => redirect_expr(e, map),
+            StmtKind::If { cond, then_, else_ } => {
+                redirect_expr(cond, map);
+                redirect_block(then_, map);
+                redirect_block(else_, map);
+            }
+            StmtKind::While { cond, body, step, inv } => {
+                redirect_expr(cond, map);
+                redirect_block(body, map);
+                redirect_block(step, map);
+                for i in inv {
+                    redirect_expr(i, map);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn redirect_expr(e: &mut Expr, map: &HashMap<FnId, FnId>) {
+    if let ExprKind::Call(f, _) = &mut e.kind {
+        if let Some(n) = map.get(f) {
+            *f = *n;
+        }
+    }
+    map_children_mut(e, &mut |c| redirect_expr(c, map));
+}
+
+fn derive_facts(m: &Module, obs: &Observations, rejected: &BTreeSet<(FnId, usize)>) -> ParamFacts {
+    let mut acc: HashMap<(FnId, usize), Option<Range>> = HashMap::new();
+    for (f, i, r) in obs {
+        let e = acc.entry((*f, *i)).or_insert(*r);
+        *e = match (*e, r) {
+            (Some(a), Some(b)) => Some(a.hull(*b)),
+            _ => None,
+        };
+    }
+    let mut out: ParamFacts = HashMap::new();
+    for (fid, f) in m.functions.iter().enumerate() {
+        let fid = fid as FnId;
+        if f.exported || is_recursive(m, fid) {
+            continue;
+        }
+        let tys = f.param_tys();
+        let facts: Vec<Option<Range>> = tys
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                if *t != Ty::F64 || f.mode(i) != ParamMode::Value || rejected.contains(&(fid, i)) {
+                    return None;
+                }
+                acc.get(&(fid, i)).copied().flatten().and_then(|r| r.exact())
+            })
+            .collect();
+        if facts.iter().any(|x| x.is_some()) {
+            out.insert(fid, facts);
+        }
+    }
+    out
+}
+
+fn lower_with(m: &Module, facts: &ParamFacts) -> (Module, Report, Observations, BTreeSet<(FnId, usize)>) {
+    let mut out = m.clone();
+    let mut obs: Observations = vec![];
+    let mut rejected = BTreeSet::new();
     let mut report = Report::default();
     // Return ranges of already-lowered functions, for interprocedural use.
     let mut ret_ranges: HashMap<FnId, Range> = HashMap::new();
     // Lower callees before callers where possible.
     let order = callee_first_order(m);
     let mut reports: HashMap<FnId, FunctionReport> = HashMap::new();
+    // Specialized parameter types are part of each callee's signature from
+    // the start, so callers lowered first already pass integers.
+    for (fid, fs) in facts {
+        for (i, r) in fs.iter().enumerate() {
+            if r.is_some() {
+                let p = out.functions[*fid as usize].params[i];
+                out.functions[*fid as usize].locals[p as usize].ty = I64;
+            }
+        }
+    }
     for fid in order {
         let f = &m.functions[fid as usize];
-        let (nf, rep, rr) = lower_function(m, &out, fid, f, &ret_ranges);
+        let (nf, rep, rr, mut o, rj) = lower_function(m, &out, fid, f, &ret_ranges, facts);
+        obs.append(&mut o);
+        rejected.extend(rj);
         if let Some(r) = rr {
             ret_ranges.insert(fid, r);
         }
@@ -202,7 +364,7 @@ pub fn lower_numbers(m: &Module) -> (Module, Report) {
             report.functions.push(r);
         }
     }
-    (out, report)
+    (out, report, obs, rejected)
 }
 
 fn callees(m: &Module, f: FnId) -> Vec<FnId> {
@@ -264,6 +426,9 @@ struct Lowerer<'a> {
     f: &'a Function,
     fid: FnId,
     ret_ranges: &'a HashMap<FnId, Range>,
+    facts: &'a ParamFacts,
+    /// Argument ranges seen at call sites (round 1).
+    obs: Observations,
     /// Locals whose every definition has an integer form (decided after the
     /// analysis round).
     retyped: BTreeSet<VarId>,
@@ -285,13 +450,16 @@ fn lower_function(
     fid: FnId,
     f: &Function,
     ret_ranges: &HashMap<FnId, Range>,
-) -> (Function, FunctionReport, Option<Range>) {
+    facts: &ParamFacts,
+) -> (Function, FunctionReport, Option<Range>, Observations, Vec<(FnId, usize)>) {
     let mut lw = Lowerer {
         module: m,
         lowered,
         f,
         fid,
         ret_ranges,
+        facts,
+        obs: vec![],
         retyped: BTreeSet::new(),
         def_ok: BTreeMap::new(),
         ret_range: None,
@@ -309,8 +477,24 @@ fn lower_function(
             env.min_len.insert(p, 0);
         }
     }
+    let own = facts.get(&fid).cloned().unwrap_or_default();
+    for (i, r) in own.iter().enumerate() {
+        if let Some(r) = r {
+            let p = f.params[i];
+            env.ranges.insert(p, *r);
+            lw.note_def(p, true);
+        }
+    }
     let entry = env.clone();
     let _ = lw.block(&f.body, entry.clone());
+    // A specialized parameter that is reassigned with a non-integer value
+    // cannot stay specialized.
+    let mut rejected = vec![];
+    for (i, r) in own.iter().enumerate() {
+        if r.is_some() && lw.def_ok.get(&f.params[i]) == Some(&false) {
+            rejected.push((fid, i));
+        }
+    }
     lw.retyped = lw
         .def_ok
         .iter()
@@ -347,7 +531,8 @@ fn lower_function(
         .map(|v| (f.locals[*v as usize].name.clone(), Range { lo: -MAX_EXACT, hi: MAX_EXACT }))
         .collect();
     rep.return_range = ret_range;
-    (nf, rep, ret_range)
+    let obs = std::mem::take(&mut lw.obs);
+    (nf, rep, ret_range, obs, rejected)
 }
 
 impl Lowerer<'_> {
@@ -743,7 +928,27 @@ impl Lowerer<'_> {
     fn call(&mut self, fid: FnId, args: &[Expr], env: &Env, span: Span) -> Expr {
         let callee = &self.lowered.functions[fid as usize];
         let ptys = callee.param_tys();
-        let args2: Vec<Expr> = args.iter().zip(&ptys).map(|(a, _)| self.any(a, env)).collect();
+        let spec = self.facts.get(&fid).cloned().unwrap_or_default();
+        let mut args2 = vec![];
+        for (i, a) in args.iter().enumerate() {
+            if a.ty == Ty::F64 {
+                let n = self.num(a, env);
+                if self.round1 {
+                    self.obs.push((fid, i, match &n { Num::Int(_, r) => Some(*r), Num::Float(_) => None }));
+                }
+                if spec.get(i).copied().flatten().is_some() || ptys.get(i) == Some(&I64) {
+                    // The callee takes an integer here.
+                    args2.push(match n {
+                        Num::Int(x, _) => x,
+                        Num::Float(x) => Expr::cast(x, I64, span),
+                    });
+                } else {
+                    args2.push(to_f64(n));
+                }
+            } else {
+                args2.push(self.any(a, env));
+            }
+        }
         let ret = if fid == self.fid { self.f.ret.clone() } else { callee.ret.clone() };
         Expr::new(ExprKind::Call(fid, args2), ret, span)
     }
@@ -862,7 +1067,7 @@ impl Lowerer<'_> {
             ExprKind::Var(v) => env.ranges.get(v).copied().unwrap_or(full),
             ExprKind::Len(s) => {
                 let lo = self.min_len_of(s, env).unwrap_or(0);
-                Range { lo, hi: MAX_LEN }
+                Range { lo, hi: PLATFORM_MAX_LEN }
             }
             ExprKind::Cast(x) => {
                 let r = self.int_range(x, env).unwrap_or(full);
@@ -961,6 +1166,20 @@ impl Lowerer<'_> {
     }
 
     fn constrain(&self, env: &mut Env, e: &Expr, lo: Option<i128>, hi: Option<i128>) {
+        // `x + c` / `x - c` with a constant: the bound moves to `x`. This is
+        // exact because the caller only refines when both sides have exact
+        // integer ranges.
+        if let ExprKind::Binary(op @ (BinOp::Add | BinOp::Sub), x, c) = &e.kind {
+            if let Some(k) = const_int(c) {
+                let k = if *op == BinOp::Add { k } else { -k };
+                return self.constrain(env, x, lo.map(|l| l - k), hi.map(|h| h - k));
+            }
+            if *op == BinOp::Add {
+                if let Some(k) = const_int(x) {
+                    return self.constrain(env, c, lo.map(|l| l - k), hi.map(|h| h - k));
+                }
+            }
+        }
         if let Some(v) = var_of(e) {
             if let Some(r) = env.ranges.get_mut(&v) {
                 if let Some(lo) = lo {
@@ -977,6 +1196,16 @@ impl Lowerer<'_> {
                 env.min_len.insert(sv, cur.max(lo));
             }
         }
+    }
+}
+
+/// An integral literal (f64 or integer), as an exact integer.
+fn const_int(e: &Expr) -> Option<i128> {
+    match e.kind {
+        ExprKind::Lit(Lit::Int(v)) => Some(v),
+        ExprKind::Lit(Lit::F64(f)) if f.is_finite() && f.trunc() == f && f.abs() <= MAX_EXACT as f64 => Some(f as i128),
+        ExprKind::Cast(ref a) => const_int(a),
+        _ => None,
     }
 }
 

@@ -1,0 +1,132 @@
+// The HTTP header scanner from examples/http/headers.ts, in .zn, with the
+// same algorithm. Indices are `usize`; "not found" is `None`.
+
+const MAX_SAFE: u64 = 9007199254740991
+
+fn next_line(buf: &[u8], from: usize) -> Option<usize>
+    ensures result.is_some() implies result.unwrap() <= buf.len()
+    allocations 0
+    panics never
+{
+    let mut i = from
+    while i < buf.len() and i + 1 < buf.len()
+        invariant i <= buf.len() or i == from
+    {
+        if buf[i] == 13 and buf[i + 1] == 10 {
+            return Some(i + 2)
+        }
+        i += 1
+    }
+    None
+}
+
+fn field_matches(buf: &[u8], at: usize, name: &[u8]) -> bool
+    requires at <= buf.len()
+    ensures result implies at + name.len() < buf.len()
+    allocations 0
+    panics never
+{
+    if name.len() >= buf.len() - at {
+        return false
+    }
+    for k in 0..name.len() {
+        if buf[at + k] != name[k] {
+            return false
+        }
+    }
+    buf[at + name.len()] == 58
+}
+
+pub fn value_start(buf: &[u8], name: &[u8]) -> Option<usize>
+    ensures result.is_some() implies result.unwrap() <= buf.len()
+    allocations 0
+    panics never
+{
+    let mut line = next_line(buf, 0)
+    while line.is_some()
+        invariant line.is_some() implies line.unwrap() <= buf.len()
+    {
+        let at = line.unwrap()
+        if at >= buf.len() or buf[at] == 13 {
+            return None
+        }
+        if field_matches(buf, at, name) {
+            let mut v = at + name.len() + 1
+            while v < buf.len() and (buf[v] == 32 or buf[v] == 9)
+                invariant v <= buf.len()
+            {
+                v += 1
+            }
+            return Some(v)
+        }
+        line = next_line(buf, at)
+    }
+    None
+}
+
+pub fn value_end(buf: &[u8], start: usize) -> usize
+    requires start <= buf.len()
+    ensures start <= result and result <= buf.len()
+    allocations 0
+    panics never
+{
+    let mut i = start
+    while i < buf.len() and buf[i] != 13
+        invariant start <= i and i <= buf.len()
+    {
+        i += 1
+    }
+    i
+}
+
+pub fn parse_uint(buf: &[u8], from: usize, to: usize) -> Option<u64>
+    requires from <= to and to <= buf.len()
+    ensures result.is_some() implies result.unwrap() <= MAX_SAFE
+    allocations 0
+    panics never
+{
+    if from >= to {
+        return None
+    }
+    let mut n: u64 = 0
+    for i in from..to
+        invariant n <= MAX_SAFE
+    {
+        let c = buf[i]
+        if c < 48 or c > 57 {
+            return None
+        }
+        let d = (c - 48) as u64
+        if n > (MAX_SAFE - d) / 10 {
+            return None
+        }
+        n = n * 10 + d
+    }
+    Some(n)
+}
+
+pub fn content_length_of(buf: &[u8], name: &[u8]) -> Option<u64>
+    allocations 0
+    panics never
+{
+    let s = value_start(buf, name)
+    if s.is_none() {
+        return None
+    }
+    let start = s.unwrap()
+    parse_uint(buf, start, value_end(buf, start))
+}
+
+pub fn bench(buf: &[u8], name: &[u8], iterations: u64) -> u64
+    allocations 0
+    panics never
+{
+    let mut sum: u64 = 0
+    for i in 0..iterations
+        invariant sum < 1000000007
+    {
+        let view = buf[0..buf.len() - (if buf.len() > 0 { (i % 2) as usize } else { 0 })]
+        sum = (sum + content_length_of(view, name).unwrap_or(0) % 1000000007) % 1000000007
+    }
+    sum
+}

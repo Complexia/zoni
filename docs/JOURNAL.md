@@ -93,3 +93,17 @@ The same prover handles loops when given invariants. `tests/conformance/zn_loops
 5. An empty memo printed as `hex:`. It now prints `hex: (empty)`.
 
 **Stale evidence.** `zoni verify --save` writes fingerprinted evidence, and `zoni evidence` checks it. Editing `memo_ok` makes `memo_ok` stale, and makes `transfer` and `outcome` stale through their callee. Reformatting changes nothing.
+
+## 2026-12-20 · E7: HTTP parser benchmark and interprocedural specialization
+
+**Hypothesis.** The header scanner compiled from TypeScript can run in the same class as Rust and C++, and `.zn` can match them while being fully proved.
+
+**First result.** `.zn` → native ran at 0.71× Rust's time, and every one of its 69 obligations is proved (no traps, no allocations). TypeScript → native ran at 6.35× Rust, about 2× slower than Node. The generated C showed why: every `number` parameter stayed a `double`, so every `buf[i]` went through a JavaScript integer-index check. Node's JIT speculates integers and wins.
+
+**Change.** The number pass now specializes internal functions. It starts optimistic: every `f64` parameter of a non-exported, non-recursive function is assumed to be an exact integer. It then iterates until the assumed ranges equal the ranges observed at every call site (sound by induction on call depth, since exported entries assume nothing), and specializes nothing if that never happens. Exported functions that are also called internally get an internal clone (`name.internal`) for those calls, so the exported entry keeps full number semantics. Two supporting changes:
+- Guard refinement now handles `x + c < e`, as in `for (let i = from; i + 1 < buf.length; i++)`.
+- Slice lengths on x86-64 are bounded by 2^47 (the user address space), so sums of a few indices and lengths stay exact. This is a platform assumption, recorded in `docs/TRUST.md`.
+
+**Result.** TypeScript → native: 432 ms, 1.16× Rust, 3.0× faster than Node on the same source (`bench/http/README.md`). All 9 TypeScript conformance and example programs still agree with Node on every differential case, with no mismatches. A new `tests/conformance/specialize.ts` covers the edges: `-0` through an identity function, fractional results from integer arguments, an exported function also called internally, and a parameter that is arbitrary at one call site.
+
+**Prover note.** Writing `headers.zn` showed the expected discipline. A loop inside a callee needs that callee to have a postcondition, because inlining havocs the loop. Adding three one-line `ensures` clauses took `value_start` and `content_length_of` from unproved to proved. A related fix: "no reachable traps" now also requires the loop-invariant and callee-precondition obligations to be proved, since trap proofs assume them.

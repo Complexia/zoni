@@ -106,8 +106,10 @@ pub struct FnProof {
 }
 
 impl FnProof {
+    /// No trap is reachable. Trap proofs assume loop invariants and callee
+    /// postconditions, so those (and callee preconditions) must hold too.
     pub fn traps_proved(&self) -> bool {
-        self.unsupported.is_none() && self.obligations.iter().filter(|o| o.kind.is_trap()).all(|o| o.status == Status::Proved)
+        self.unsupported.is_none() && self.obligations.iter().filter(|o| !matches!(o.kind, ObKind::Ensures(_) | ObKind::Implied(_))).all(|o| o.status == Status::Proved)
     }
     pub fn ensures_proved(&self) -> bool {
         self.unsupported.is_none() && self.obligations.iter().filter(|o| !o.kind.is_trap()).all(|o| o.status == Status::Proved)
