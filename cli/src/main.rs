@@ -341,6 +341,9 @@ fn real_main() -> ExitCode {
             engines.push(Box::new(diff::Interp { label: "core", module: &out.module }));
             engines.push(Box::new(diff::Interp { label: "lowered", module: &lowered }));
             let tmp = std::env::temp_dir().join(format!("zoni-diff-{}", std::process::id()));
+            // Removed on every return, so repeated runs (fuzzing) do not
+            // fill the temporary directory with executables.
+            let _cleanup = RemoveOnDrop(tmp.clone());
             if native {
                 let exe = tmp.join("native");
                 let _ = std::fs::create_dir_all(&tmp);
@@ -524,6 +527,15 @@ fn real_main() -> ExitCode {
                 }
             }
         }
+    }
+}
+
+/// Deletes a directory when dropped.
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
