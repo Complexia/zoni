@@ -205,6 +205,8 @@ struct FnCx {
     /// Narrowing established by the statement just lowered, for the rest
     /// of its block.
     narrowed_after: Vec<Narrow>,
+    /// `"invariant .."` directives already read by their loop.
+    invariants_seen: HashSet<u32>,
 }
 
 /// A `number | undefined` binding narrowed to `number` by a test such as
@@ -323,6 +325,7 @@ impl Lowerer<'_> {
             result_ty: None,
             narrowed: vec![],
             narrowed_after: vec![],
+            invariants_seen: HashSet::new(),
         };
         let mut params = vec![];
         for (p, t) in f.params.items.iter().zip(&sig.params) {
@@ -579,6 +582,12 @@ impl Lowerer<'_> {
             Statement::EmptyStatement(_) => Some(vec![]),
             Statement::BlockStatement(b) => self.block(cx, &b.body),
             Statement::VariableDeclaration(d) => self.var_decl(cx, d),
+            Statement::ExpressionStatement(e) if invariant_text(&e.expression).is_some() => {
+                if !cx.invariants_seen.contains(&e.span.start) {
+                    self.err(codes::CONTRACT, e.span, "an `invariant` directive must come first in a loop body")?;
+                }
+                Some(vec![])
+            }
             Statement::ExpressionStatement(e) => self.expr_stmt(cx, &e.expression),
             Statement::ReturnStatement(r) => {
                 let value = match &r.argument {
@@ -625,14 +634,16 @@ impl Lowerer<'_> {
                 one(StmtKind::If { cond, then_, else_ })
             }
             Statement::WhileStatement(w) => {
+                let inv = self.loop_invariants(cx, &w.body)?;
                 let cond = self.loop_cond(cx, &w.test)?;
                 cx.loop_depth += 1;
                 let body = self.sub_block(cx, &w.body);
                 cx.loop_depth -= 1;
-                one(StmtKind::While { cond, body: body?, step: vec![], inv: vec![] })
+                one(StmtKind::While { cond, body: body?, step: vec![], inv })
             }
             Statement::DoWhileStatement(w) => {
                 // do { body } while (c)  ==>  while (true) { body } step { if (!c) break }
+                let inv = self.loop_invariants(cx, &w.body)?;
                 cx.loop_depth += 1;
                 let body = self.sub_block(cx, &w.body);
                 let c = self.loop_cond(cx, &w.test);
@@ -643,7 +654,7 @@ impl Lowerer<'_> {
                     kind: StmtKind::If { cond: not_c, then_: vec![Stmt { kind: StmtKind::Break, span }], else_: vec![] },
                     span,
                 }];
-                one(StmtKind::While { cond: Expr::lit_bool(true, span), body, step, inv: vec![] })
+                one(StmtKind::While { cond: Expr::lit_bool(true, span), body, step, inv })
             }
             Statement::ForStatement(f) => {
                 cx.scopes.push(Scope::default());
@@ -672,6 +683,36 @@ impl Lowerer<'_> {
             Statement::FunctionDeclaration(x) => self.unsupported(x.span, "a nested function").map(|_| vec![]),
             other => self.unsupported(other.span(), "this statement").map(|_| vec![]),
         }
+    }
+
+    /// `"invariant <expr>"` directives at the start of a loop body: facts
+    /// that hold each time the loop is about to test its condition.
+    fn loop_invariants(&mut self, cx: &mut FnCx, body: &Statement) -> Option<Vec<Expr>> {
+        let Statement::BlockStatement(b) = body else { return Some(vec![]) };
+        let mut out = vec![];
+        for st in &b.body {
+            let Statement::ExpressionStatement(e) = st else { break };
+            let Some((text, offset)) = invariant_text(&e.expression) else { break };
+            cx.invariants_seen.insert(e.span.start);
+            out.push(self.clause(cx, text, offset as usize, e.span, "invariant")?);
+        }
+        Some(out)
+    }
+
+    /// Parse and lower a contract clause written in a string at `offset`
+    /// in the file, so diagnostics point into the string.
+    fn clause(&mut self, cx: &mut FnCx, text: &str, offset: usize, span: oxc_span::Span, word: &str) -> Option<Expr> {
+        let mut padded = " ".repeat(offset);
+        padded.push_str(text);
+        let allocator = Allocator::default();
+        let Ok(expr) = Parser::new(&allocator, &padded, SourceType::ts()).parse_expression() else {
+            self.err(codes::CONTRACT, span, format!("cannot parse the `{word}` clause as an expression"))?;
+            return None;
+        };
+        cx.conditional_depth += 1;
+        let lowered = self.expr(cx, &expr);
+        cx.conditional_depth -= 1;
+        self.truthy(cx, lowered?)
     }
 
     fn loop_cond(&mut self, cx: &mut FnCx, e: &Expression) -> Option<Expr> {
@@ -704,6 +745,7 @@ impl Lowerer<'_> {
                 out.append(&mut b);
             }
         }
+        let inv = self.loop_invariants(cx, &f.body)?;
         let cond = match &f.test {
             Some(t) => self.loop_cond(cx, t)?,
             None => Expr::lit_bool(true, span),
@@ -720,7 +762,7 @@ impl Lowerer<'_> {
             None => Some(vec![]),
         };
         cx.loop_depth -= 1;
-        out.push(Stmt { kind: StmtKind::While { cond, body: body?, step: step?, inv: vec![] }, span });
+        out.push(Stmt { kind: StmtKind::While { cond, body: body?, step: step?, inv }, span });
         Some(out)
     }
 
@@ -1502,6 +1544,15 @@ fn narrowed(e: Expr, t: TsTy, span: Span) -> TExpr {
         TsTy::ByteOrUndefined => (Expr::intrinsic(Intrinsic::JsToNumber, vec![e], Ty::F64, span), TsTy::Number),
         _ => (e, t),
     }
+}
+
+/// The clause of an `"invariant <expr>"` directive and its offset in the file.
+fn invariant_text<'a>(e: &'a Expression) -> Option<(&'a str, u32)> {
+    let Expression::StringLiteral(l) = e else { return None };
+    let raw = l.raw.as_ref()?.as_str();
+    let inner = &raw[1..raw.len().saturating_sub(1)];
+    let rest = inner.strip_prefix("invariant ")?;
+    Some((rest, l.span.start + 1 + "invariant ".len() as u32))
 }
 
 /// A statement after which control never continues to the next one.

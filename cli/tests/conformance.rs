@@ -180,28 +180,36 @@ fn soundness_regressions() {
         eprintln!("skipping: z3 not available (set ZONI_Z3)");
         return;
     }
-    let mut checked = 0;
-    for e in std::fs::read_dir(root().join("tests/soundness")).unwrap() {
-        let p = e.unwrap().path();
-        let src = std::fs::read_to_string(&p).unwrap();
-        let rel = p.strip_prefix(root()).unwrap().to_str().unwrap().to_string();
-        let (_, out) = zoni(&["prove", "--json", &rel]);
-        let rows: Vec<serde_json::Value> = out.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
-        for line in src.lines().filter_map(|l| l.strip_prefix("// expect ")) {
-            let (f, want) = line.split_once(": ").unwrap();
-            let row = rows.iter().find(|r| r["function"] == f).unwrap_or_else(|| panic!("{rel}: no `{f}` in {out}"));
-            let statuses: Vec<&str> = row["obligations"].as_array().unwrap().iter().map(|o| o["status"].as_str().unwrap()).collect();
-            let ok = match want {
-                "proved" => statuses.iter().all(|s| *s == "proved"),
-                "refuted" => statuses.contains(&"refuted"),
-                "unproved" => !statuses.iter().all(|s| *s == "proved") && !statuses.contains(&"refuted"),
-                // Never proved; the solver may or may not find the counterexample.
-                "not-proved" => !statuses.iter().all(|s| *s == "proved"),
-                w => panic!("{rel}: unknown expectation {w}"),
-            };
-            assert!(ok, "{rel}: `{f}` should be {want}, got {statuses:?}");
-            checked += 1;
-        }
-    }
+    let files: Vec<PathBuf> = std::fs::read_dir(root().join("tests/soundness")).unwrap().map(|e| e.unwrap().path()).collect();
+    // Files are independent; the slow ones wait on solver timeouts.
+    let counts: Vec<usize> = std::thread::scope(|sc| {
+        let hs: Vec<_> = files.iter().map(|p| sc.spawn(move || check_soundness_file(p))).collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let checked: usize = counts.iter().sum();
     assert!(checked >= 15, "only {checked} expectations");
+}
+
+fn check_soundness_file(p: &Path) -> usize {
+    let src = std::fs::read_to_string(p).unwrap();
+    let rel = p.strip_prefix(root()).unwrap().to_str().unwrap().to_string();
+    let (_, out) = zoni(&["prove", "--json", &rel]);
+    let rows: Vec<serde_json::Value> = out.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    let mut checked = 0;
+    for line in src.lines().filter_map(|l| l.strip_prefix("// expect ")) {
+        let (f, want) = line.split_once(": ").unwrap();
+        let row = rows.iter().find(|r| r["function"] == f).unwrap_or_else(|| panic!("{rel}: no `{f}` in {out}"));
+        let statuses: Vec<&str> = row["obligations"].as_array().unwrap().iter().map(|o| o["status"].as_str().unwrap()).collect();
+        let ok = match want {
+            "proved" => statuses.iter().all(|s| *s == "proved"),
+            "refuted" => statuses.contains(&"refuted"),
+            "unproved" => !statuses.iter().all(|s| *s == "proved") && !statuses.contains(&"refuted"),
+            // Never proved; the solver may or may not find the counterexample.
+            "not-proved" => !statuses.iter().all(|s| *s == "proved"),
+            w => panic!("{rel}: unknown expectation {w}"),
+        };
+        assert!(ok, "{rel}: `{f}` should be {want}, got {statuses:?}");
+        checked += 1;
+    }
+    checked
 }

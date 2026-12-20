@@ -49,11 +49,14 @@ pub enum ObKind {
     Implied(String),
     /// Evaluating a contract clause cannot fail (the inner condition).
     WellDefined(Box<ObKind>),
+    /// A `number` the proof tracks as an integer stays exact (|v| <= 2^53).
+    /// Not a run-time failure: a precondition of the encoding.
+    Exact,
 }
 
 impl ObKind {
     pub fn is_trap(&self) -> bool {
-        !matches!(self, ObKind::CalleeRequires(..) | ObKind::InvariantEntry | ObKind::InvariantPreserved | ObKind::Ensures(_) | ObKind::Implied(_) | ObKind::WellDefined(_))
+        !matches!(self, ObKind::CalleeRequires(..) | ObKind::InvariantEntry | ObKind::InvariantPreserved | ObKind::Ensures(_) | ObKind::Implied(_) | ObKind::WellDefined(_) | ObKind::Exact)
     }
     pub fn describe(&self) -> String {
         match self {
@@ -70,6 +73,7 @@ impl ObKind {
             ObKind::Ensures(i) => format!("ensures clause {} holds", i + 1),
             ObKind::Implied(what) => format!("{what} (implied)"),
             ObKind::WellDefined(k) => format!("the clause is well-defined: {}", k.describe()),
+            ObKind::Exact => "the number stays an exact integer (|v| <= 2^53)".into(),
         }
     }
 }
@@ -133,8 +137,26 @@ pub struct Options {
 }
 
 /// Prove every function in `m`.
+/// Prove every function. Each has its own solver process, so they run in
+/// parallel (bounded by the machine's cores).
 pub fn prove_module(m: &Module, opts: &Options) -> Vec<FnProof> {
-    (0..m.functions.len()).map(|i| prove_function(m, i as FnId, opts)).collect()
+    let n = m.functions.len();
+    let workers = std::thread::available_parallelism().map_or(4, |p| p.get()).min(n.max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: std::sync::Mutex<Vec<Option<FnProof>>> = std::sync::Mutex::new((0..n).map(|_| None).collect());
+    std::thread::scope(|sc| {
+        for _ in 0..workers {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if i >= n {
+                    return;
+                }
+                let p = prove_function(m, i as FnId, opts);
+                done.lock().unwrap()[i] = Some(p);
+            });
+        }
+    });
+    done.into_inner().unwrap().into_iter().map(|p| p.expect("every function proved")).collect()
 }
 
 pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
@@ -466,8 +488,18 @@ impl SVal {
     fn f64(&self) -> String {
         match self {
             SVal::F64(x) => x.clone(),
-            SVal::Num { nan, int, .. } => {
-                let v = fp::from_int(int);
+            SVal::Num { nan, int, lo, hi } => {
+                // A small range converts by cases on literals, which needs no
+                // integer-to-float circuit.
+                let v = if hi - lo <= 256 {
+                    let mut t = fp::lit(*hi as f64);
+                    for k in (*lo..*hi).rev() {
+                        t = format!("(ite (= {int} {}) {} {t})", lit(k), fp::lit(k as f64));
+                    }
+                    t
+                } else {
+                    fp::from_int(int)
+                };
                 match nan.as_str() {
                     "false" => v,
                     _ => format!("(ite {nan} {} {v})", fp::nan()),
@@ -824,9 +856,20 @@ impl<'m> Cx<'m> {
                 writes(body, self.m, &mut written);
                 writes(step, self.m, &mut written);
                 expr_writes(cond, self.m, &mut written);
+                // A `number` that enters the loop as an exact integer stays
+                // one at the head if every back edge brings one (checked below).
+                let mut nums = vec![];
                 for v in &written {
                     let t = fr.f.locals[*v as usize].ty.clone();
                     let name = fr.f.locals[*v as usize].name.clone();
+                    if t == Ty::F64 && matches!(fr.env[*v as usize], Some(SVal::Num { .. })) {
+                        let nan = self.sym("Bool", &format!("{name}.nan"));
+                        let int = self.sym("Int", &name);
+                        self.assert(&format!("(and (<= (- {EXACT}) {int}) (<= {int} {EXACT}))"));
+                        fr.env[*v as usize] = Some(SVal::Num { nan, int, lo: -EXACT, hi: EXACT });
+                        nums.push(*v);
+                        continue;
+                    }
                     fr.env[*v as usize] = Some(self.fresh(&t, &name));
                 }
                 let mut head = reach.clone();
@@ -846,6 +889,17 @@ impl<'m> Cx<'m> {
                     let after = self.block(fr, step, st.reach);
                     if let Some(a) = after.normal {
                         fr.env = a.env.clone();
+                        for v in &nums {
+                            if let Some(x @ SVal::F64(_)) = &fr.env[*v as usize] {
+                                let f = x.f64();
+                                let ok = format!(
+                                    "(or (fp.isNaN {f}) (and {} (not (and (fp.isZero {f}) (fp.isNegative {f}))) (fp.leq (fp.abs {f}) {})))",
+                                    fp::is_integral(&f),
+                                    fp::lit(EXACT as f64)
+                                );
+                                self.ob(fr, ObKind::Exact, s.span, &a.reach, ok);
+                            }
+                        }
                         for i in inv {
                             let t = self.contract_expr(fr, i, &a.reach, true).bool();
                             self.ob(fr, ObKind::InvariantPreserved, i.span, &a.reach, t);
@@ -1052,8 +1106,12 @@ impl<'m> Cx<'m> {
         let xv = self.expr_m(fr, a, reach, math);
         let yv = self.expr_m(fr, b, reach, math);
         if a.ty == Ty::F64 {
-            if let Some(r) = num_binary(op, &xv, &yv) {
-                return self.name_val(r, "n");
+            if let Some((r, exact)) = num_binary(op, &xv, &yv) {
+                let r = self.name_val(r, "n");
+                if let Some(c) = exact {
+                    self.ob(fr, ObKind::Exact, sp, reach, c);
+                }
+                return r;
             }
             let (x, y) = (xv.f64(), yv.f64());
             let sym = op.symbol();
@@ -1372,24 +1430,25 @@ fn int_to_num(nan: &str, x: &str, t: IntTy) -> SVal {
 
 /// `f64` arithmetic and comparisons on exact integers, when the result is
 /// still an exact integer that is not `-0`. `None` means: use `Float64`.
-fn num_binary(op: BinOp, a: &SVal, b: &SVal) -> Option<SVal> {
+fn num_binary(op: BinOp, a: &SVal, b: &SVal) -> Option<(SVal, Option<String>)> {
     let (SVal::Num { nan: na, int: x, lo: l1, hi: h1 }, SVal::Num { nan: nb, int: y, lo: l2, hi: h2 }) = (a, b) else { return None };
     let (l1, h1, l2, h2) = (*l1, *h1, *l2, *h2);
     let nan = or(na, nb);
     let ok = not(&nan);
     let cmp = |o: &str| SVal::Bool(and(&ok, &format!("({o} {x} {y})")));
     let (int, lo, hi) = match op {
-        BinOp::Eq => return Some(cmp("=")),
-        BinOp::Ne => return Some(SVal::Bool(or(&nan, &format!("(not (= {x} {y}))")))),
-        BinOp::Lt => return Some(cmp("<")),
-        BinOp::Le => return Some(cmp("<=")),
-        BinOp::Gt => return Some(cmp(">")),
-        BinOp::Ge => return Some(cmp(">=")),
+        BinOp::Eq => return Some((cmp("="), None)),
+        BinOp::Ne => return Some((SVal::Bool(or(&nan, &format!("(not (= {x} {y}))"))), None)),
+        BinOp::Lt => return Some((cmp("<"), None)),
+        BinOp::Le => return Some((cmp("<="), None)),
+        BinOp::Gt => return Some((cmp(">"), None)),
+        BinOp::Ge => return Some((cmp(">="), None)),
         // Neither side is -0, so neither is the sum or difference.
         BinOp::Add => (format!("(+ {x} {y})"), l1 + l2, h1 + h2),
         BinOp::Sub => (format!("(- {x} {y})"), l1 - h2, h1 - l2),
-        // A zero product is -0 when the other side is negative.
-        BinOp::Mul if (l1 >= 0 && l2 >= 0) || ((l1 > 0 || h1 < 0) && (l2 > 0 || h2 < 0)) => {
+        // A zero product is -0 when exactly one side is negative. Neither
+        // side is -0, so a strictly positive side makes a zero product +0.
+        BinOp::Mul if l1 > 0 || l2 > 0 || (l1 >= 0 && l2 >= 0) || ((l1 > 0 || h1 < 0) && (l2 > 0 || h2 < 0)) => {
             let ps = [l1 * l2, l1 * h2, h1 * l2, h1 * h2];
             (format!("(* {x} {y})"), *ps.iter().min().unwrap(), *ps.iter().max().unwrap())
         }
@@ -1400,7 +1459,17 @@ fn num_binary(op: BinOp, a: &SVal, b: &SVal) -> Option<SVal> {
         }
         _ => return None,
     };
-    (lo >= -EXACT && hi <= EXACT).then(|| SVal::Num { nan, int, lo, hi })
+    if lo >= -EXACT && hi <= EXACT {
+        return Some((SVal::Num { nan, int, lo, hi }, None));
+    }
+    // Sums, differences and products (counters, accumulators, scaled
+    // bounds) stay integers if they stay within 2^53: an obligation, not an
+    // assumption. (A product only gets here when it cannot be -0.)
+    if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) {
+        let ok = or(&nan, &format!("(and (<= (- {EXACT}) {int}) (<= {int} {EXACT}))"));
+        return Some((SVal::Num { nan, int, lo: lo.max(-EXACT), hi: hi.min(EXACT) }, Some(ok)));
+    }
+    None
 }
 
 fn int_leaves(v: &SVal, out: &mut Vec<String>) {
@@ -1620,6 +1689,7 @@ impl Replay {
             ObKind::InvariantEntry | ObKind::InvariantPreserved => *t == T::InvariantViolated,
             ObKind::Ensures(_) | ObKind::Implied(_) => *t == T::EnsuresViolated && func == fname,
             ObKind::WellDefined(k) => self.kind_matches(k, span, fname),
+            ObKind::Exact => false,
         }
     }
 }

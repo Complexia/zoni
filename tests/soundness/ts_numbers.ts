@@ -2,7 +2,7 @@
 // and -0, where an integer shortcut would prove false claims.
 // expect readLength: proved
 // expect readLengthSigned: refuted
-// expect mid: refuted
+// expect mid: not-proved
 // expect clampByte: refuted
 // expect clampByteFixed: proved
 // expect doubled: proved

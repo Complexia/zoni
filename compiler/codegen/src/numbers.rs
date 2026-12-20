@@ -602,7 +602,7 @@ impl Lowerer<'_> {
                 let (eb, eo) = self.block(else_, ee);
                 (mk(StmtKind::If { cond: c, then_: tb, else_: eb }), to.join(&eo))
             }
-            StmtKind::While { cond, body, step, inv } => {
+            StmtKind::While { cond, body, step, inv: _ } => {
                 let was = self.rewriting;
                 // Fixpoint without rewriting.
                 self.rewriting = false;

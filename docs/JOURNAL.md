@@ -168,3 +168,13 @@ The lower-severity findings were also addressed:
 | `1 / (bytes[0] * -1)` | never −∞ | not proved (unknown: FP division). The integer shortcut would have wrongly proved it, because `0 * −1` is `−0` |
 
 **Caveats.** FP division and products of arbitrary doubles are bit-blasted and often time out. TypeScript has no loop-invariant syntax, so loops over `number` counters lose their facts.
+
+**Follow-up: loops.** TypeScript loops now take `"invariant <expr>"` directives at the top of the body, which are valid, inert TypeScript. A loop-carried `number` that enters as an exact integer is havocked as an exact integer. Two kinds of new obligations make that sound: "the number stays an exact integer" on sums, differences and products that could pass 2^53, and on any back edge that brings a float. With these:
+
+| Function | Result |
+| --- | --- |
+| A byte sum with `"invariant s >= 0 && s <= 255 * i"` and `requires bytes.length <= 1000000` | 9/9 obligations proved |
+| `indexOf` with `bytes[result] === b` | proved in 0.3 s |
+| FNV-1a written with `*` instead of `Math.imul` | not proved: the exactness obligation fails, because `(h ^ b) * 16777619` reaches 2^56, which JavaScript rounds |
+
+A small-range integer (such as a byte) becomes a float through a case split over literals instead of an integer-to-float circuit. That made the `indexOf` comparison against a `number` parameter instant.
