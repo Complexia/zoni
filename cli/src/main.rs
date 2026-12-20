@@ -49,6 +49,10 @@ enum Cmd {
         /// Rust with rustc.
         #[arg(long)]
         rust: bool,
+        /// Also build and compare the Rattle backend's output, compiled by
+        /// Rattle (needs ZONI_RATTLE).
+        #[arg(long)]
+        rattle: bool,
     },
     /// Check effect and resource budgets, and print the evidence report.
     Verify {
@@ -261,7 +265,7 @@ fn real_main() -> ExitCode {
                 }
             }
         }
-        Cmd::Diff { file, cases, seed, no_node, native, rust } => {
+        Cmd::Diff { file, cases, seed, no_node, native, rust, rattle } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
             let out = frontend(&src);
             report(&src, &out.diagnostics, false);
@@ -299,6 +303,15 @@ fn real_main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 engines.push(Box::new(diff::Process { label: "rust".into(), program: exe, args: vec![] }));
+            }
+            if rattle {
+                let exe = tmp.join("rattle");
+                let _ = std::fs::create_dir_all(&tmp);
+                if let Err(e) = build_rattle(&src, &exe) {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+                engines.push(Box::new(diff::Process { label: "rattle".into(), program: exe, args: vec![] }));
             }
             match diff::compare(&mut engines, &cs) {
                 Ok(ms) => {
@@ -518,25 +531,69 @@ fn emit_rattle(src: &SourceFile, lower: bool, path: &std::path::Path, output: &s
     let rt = zoni_backend_rattle::emit(&module, zoni_backend_rattle::Flavor::Rattle).map_err(|e| format!("error: {}", e.0))?;
     std::fs::write(path, &rt).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     eprintln!("wrote {}", path.display());
-    // ZONI_RATTLE names a Rattle checkout whose compiler is bootstrapped
-    // (`build/rattle`) and whose library is built
-    // (`bazel build --output_groups=code //library/...`).
+    rattle_compile(path, output)
+}
+
+/// Compile a `.rt` file with Rattle, with no proofs. ZONI_RATTLE names a
+/// bootstrapped Rattle checkout: the compiler is `build/rattle` (or the
+/// stage 1 compiler while the bootstrap is still checking itself) and the
+/// standard library is the one stage 2 built, as `.interface`,
+/// `.codegen-interface` and `.object` files.
+fn rattle_compile(rt: &std::path::Path, output: &std::path::Path) -> Result<(), String> {
     let Some(root) = std::env::var_os("ZONI_RATTLE").map(std::path::PathBuf::from) else {
-        return Err(format!("set ZONI_RATTLE to a Rattle checkout to compile it, or run `rattle build --unproved` on {}", path.display()));
+        return Err(format!("set ZONI_RATTLE to a bootstrapped Rattle checkout to compile {}", rt.display()));
     };
+    let compiler = [root.join("build/rattle"), root.join("build/stage1/bootstrap")]
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| format!("no Rattle compiler in {}/build; run its bootstrap.sh", root.display()))?;
+    let lib = root.join("build/stage2");
     const LIBS: [&str; 7] = ["core", "os", "access", "heap", "global", "alloc", "std"];
-    let mut cmd = std::process::Command::new(root.join("build/rattle"));
-    cmd.args(["build", "--unproved", "--crate-name", "prog", "--output"]).arg(output)
-        .args(["--library-crates", &LIBS.join(",")]);
-    for lib in LIBS {
-        cmd.arg(format!("{lib}={}", root.join(format!("bazel-bin/library/{lib}/{lib}.rti")).display()));
+    let run = |step: &str, out: &std::path::Path, extra: Vec<std::ffi::OsString>| -> Result<(), String> {
+        let o = std::process::Command::new(&compiler)
+            .arg(step)
+            .args(["--library-crates", &LIBS.join(","), "--crate-name", "zoni_native", "--output"])
+            .arg(out)
+            .args(extra)
+            .output()
+            .map_err(|e| format!("cannot run {}: {e}", compiler.display()))?;
+        if !o.status.success() {
+            return Err(format!("rattle {step} failed:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)));
+        }
+        Ok(())
+    };
+    let object = output.with_extension("object");
+    let mut extra: Vec<std::ffi::OsString> = vec![];
+    for l in LIBS {
+        extra.push("--interface".into());
+        extra.push(lib.join(format!("{l}.interface")).into());
+        extra.push("--codegen-interface".into());
+        extra.push(lib.join(format!("{l}.codegen-interface")).into());
     }
-    cmd.arg(format!("prog={},core,std", path.display()));
-    let status = cmd.status().map_err(|e| format!("cannot run {}: {e}", root.join("build/rattle").display()))?;
-    if !status.success() {
-        return Err(format!("rattle build failed ({status})"));
-    }
-    Ok(())
+    extra.push("--baseline".into());
+    extra.push(rt.into());
+    run("object", &object, extra)?;
+    let mut objects: Vec<std::ffi::OsString> = vec!["--unproved".into()];
+    objects.extend(LIBS.iter().map(|l| lib.join(format!("{l}.object")).into()));
+    objects.push(object.clone().into());
+    let linked = output.with_extension("link");
+    let r = run("link", &linked, objects);
+    let _ = std::fs::remove_file(&object);
+    r?;
+    std::fs::rename(&linked, output).map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
+}
+
+/// Build with Rattle through a temporary `.rt` file (for `zoni diff`).
+fn build_rattle(src: &SourceFile, output: &std::path::Path) -> Result<(), String> {
+    let module = lowered_module(src, true)?;
+    let rt = zoni_backend_rattle::emit(&module, zoni_backend_rattle::Flavor::Rattle).map_err(|e| format!("error: {}", e.0))?;
+    let path = output.with_extension("rt");
+    std::fs::write(&path, &rt).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let r = rattle_compile(&path, output);
+    let _ = std::fs::remove_file(&path);
+    r
 }
 
 /// Run the prover when Z3 is available and summarise per function.

@@ -50,6 +50,12 @@ def build():
         progs["Zoni (TypeScript → Rattle dialect, via rustc)"] = [os.path.join(OUT, "zoni-ts-rt"), "bench"]
         sh([ZONI, "build", "--backend", "rust", os.path.join(HERE, "headers.zn"), "-o", os.path.join(OUT, "zoni-zn-rt")])
         progs["Zoni (.zn → Rattle dialect, via rustc)"] = [os.path.join(OUT, "zoni-zn-rt"), "bench"]
+    if os.environ.get("ZONI_RATTLE"):
+        # Compiled by Rattle itself (no proofs, baseline code generator).
+        sh([ZONI, "build", "--backend", "rattle", os.path.join(HERE, "bench.ts"), "-o", os.path.join(OUT, "zoni-ts-rattle")])
+        progs["Zoni (TypeScript → Rattle)"] = [os.path.join(OUT, "zoni-ts-rattle"), "bench"]
+        sh([ZONI, "build", "--backend", "rattle", os.path.join(HERE, "headers.zn"), "-o", os.path.join(OUT, "zoni-zn-rattle")])
+        progs["Zoni (.zn → Rattle)"] = [os.path.join(OUT, "zoni-zn-rattle"), "bench"]
     if shutil.which("rustc"):
         sh(["rustc", "-C", "opt-level=3", "-C", "panic=abort", "-o", os.path.join(OUT, "rust"), os.path.join(HERE, "reference.rs")])
         progs["Rust (rustc -O3)"] = [os.path.join(OUT, "rust")]
