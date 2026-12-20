@@ -178,3 +178,18 @@ The lower-severity findings were also addressed:
 | FNV-1a written with `*` instead of `Math.imul` | not proved: the exactness obligation fails, because `(h ^ b) * 16777619` reaches 2^56, which JavaScript rounds |
 
 A small-range integer (such as a byte) becomes a float through a case split over literals instead of an integer-to-float circuit. That made the `indexOf` comparison against a `number` parameter instant.
+
+## 2026-12-20 · E10: A second backend, ready for Rattle
+
+**Design.** `backends/rattle` emits Rattle's Rust dialect (`#![dialect(Rust)]`). The generated code never panics:
+- Every Core trap is an explicit `Err(Trap::…)` propagated with `?`. That covers `checked_*` arithmetic, `get` for indexing, `try_from` for conversions and explicit shift-range checks.
+- The call depth is a parameter, so the interpreter's limit holds without a global.
+- The JavaScript conversions are the interpreter's own `js.rs`, included verbatim.
+
+This design means a trap is reported by kind and a batch of calls survives one. It also means the code can move to a proved Rattle build, where every panicking operator would be a proof obligation, without changing shape.
+
+**Testing before Rattle exists here.** Without the attribute, the text is ordinary Rust. `zoni diff --rust` builds it with `rustc -O -C panic=abort` and adds it as an engine.
+
+**Result.** Every conformance and example program, in TypeScript and `.zn`, has 0 mismatches across Node, the interpreter, lowered Core, the C backend and the Rust build. That covers 200 to 1,600 cases per file, including the HTTP parsers, the ledger, numbers and specialization. The one bug found was a local slice that borrowed a local vector but was annotated with the function's lifetime. It was a compile error, not a miscompilation.
+
+**Still open.** Building with Rattle itself needs the finished bootstrap and the standard library's `.rti` files, which come from Bazel.

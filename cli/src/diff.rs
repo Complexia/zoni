@@ -207,6 +207,10 @@ pub fn generate_cases(m: &Module, src: &SourceFile, per_fn: usize, seed: u64) ->
                     }
                 }
                 Ty::Bool => if rng.below(2) == 0 { "true" } else { "false" }.to_string(),
+                Ty::Int(it) if overrides.contains_key(&f.name) => {
+                    let ok: Vec<&String> = numbers.iter().filter(|n| n.parse::<i128>().is_ok_and(|v| it.contains(v))).collect();
+                    if ok.is_empty() { "0".into() } else { ok[rng.below(ok.len() as u64) as usize].clone() }
+                }
                 Ty::Int(it) => {
                     // Boundary values are where checked arithmetic matters.
                     let (lo, hi) = (it.min_value(), it.max_value());

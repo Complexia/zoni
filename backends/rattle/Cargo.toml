@@ -1,0 +1,9 @@
+[package]
+name = "zoni-backend-rattle"
+description = "Rattle backend for Zoni Core (Rattle's Rust dialect; also compiles with rustc)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zoni-core.workspace = true

@@ -45,6 +45,10 @@ enum Cmd {
         /// Also build and compare the native executable (C backend).
         #[arg(long)]
         native: bool,
+        /// Also build and compare the Rattle backend's output, compiled as
+        /// Rust with rustc.
+        #[arg(long)]
+        rust: bool,
     },
     /// Check effect and resource budgets, and print the evidence report.
     Verify {
@@ -86,6 +90,10 @@ enum Cmd {
         cc: String,
         #[arg(long, default_value = "-O2")]
         opt: String,
+        /// `c` (Clang), `rust` (the Rattle backend's output built with rustc)
+        /// or `rattle` (write the Rattle source; build it with `rattle build`).
+        #[arg(long, default_value = "c")]
+        backend: String,
     },
     /// Prove contracts and trap freedom with Z3 (`$ZONI_Z3` or `z3` on PATH).
     ///
@@ -233,10 +241,16 @@ fn real_main() -> ExitCode {
             }
             if violated || diags.iter().any(|d| d.is_error()) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
-        Cmd::Build { file, output, no_lower, emit_c, cc, opt } => {
+        Cmd::Build { file, output, no_lower, emit_c, cc, opt, backend } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
             let output = output.unwrap_or_else(|| file.with_extension(""));
-            match build_native(&src, !no_lower, &output, emit_c, &cc, &opt) {
+            let built = match backend.as_str() {
+                "c" => build_native(&src, !no_lower, &output, emit_c, &cc, &opt),
+                "rust" => build_rust(&src, !no_lower, &output, emit_c),
+                "rattle" => emit_rattle(&src, !no_lower, &output.with_extension("rt")),
+                other => Err(format!("error: unknown backend `{other}` (c, rust, rattle)")),
+            };
+            match built {
                 Ok(()) => {
                     eprintln!("built {}", output.display());
                     ExitCode::SUCCESS
@@ -247,7 +261,7 @@ fn real_main() -> ExitCode {
                 }
             }
         }
-        Cmd::Diff { file, cases, seed, no_node, native } => {
+        Cmd::Diff { file, cases, seed, no_node, native, rust } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
             let out = frontend(&src);
             report(&src, &out.diagnostics, false);
@@ -276,6 +290,15 @@ fn real_main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 engines.push(Box::new(diff::Process { label: "native".into(), program: exe, args: vec![] }));
+            }
+            if rust {
+                let exe = tmp.join("rust");
+                let _ = std::fs::create_dir_all(&tmp);
+                if let Err(e) = build_rust(&src, true, &exe, false) {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+                engines.push(Box::new(diff::Process { label: "rust".into(), program: exe, args: vec![] }));
             }
             match diff::compare(&mut engines, &cs) {
                 Ok(ms) => {
@@ -452,6 +475,49 @@ fn build_native(src: &SourceFile, lower: bool, output: &std::path::Path, emit_c:
     if !status.success() {
         return Err(format!("{cc} failed with {status}"));
     }
+    Ok(())
+}
+
+fn lowered_module(src: &SourceFile, lower: bool) -> Result<zoni_core::Module, String> {
+    let out = frontend(src);
+    if out.has_errors() {
+        return Err(out.diagnostics.iter().map(|d| d.render(src)).collect());
+    }
+    let module = if lower { zoni_codegen::numbers::lower_numbers(&out.module).0 } else { out.module };
+    let diags = zoni_core::check::check_module(&module);
+    if !diags.is_empty() {
+        return Err(diags.iter().map(|d| d.render(src)).collect());
+    }
+    Ok(module)
+}
+
+/// Core -> Rattle's Rust dialect -> rustc. The same text is the Rattle
+/// source, minus the dialect attribute.
+fn build_rust(src: &SourceFile, lower: bool, output: &std::path::Path, keep: bool) -> Result<(), String> {
+    let module = lowered_module(src, lower)?;
+    let rs = zoni_backend_rattle::emit(&module, zoni_backend_rattle::Flavor::Rustc).map_err(|e| format!("error: {}", e.0))?;
+    let rs_path = output.with_extension("rs");
+    std::fs::write(&rs_path, &rs).map_err(|e| format!("cannot write {}: {e}", rs_path.display()))?;
+    let out = std::process::Command::new("rustc")
+        .args(["--edition", "2021", "-O", "-C", "panic=abort", "--crate-name", "zoni_native", "-o"])
+        .arg(output)
+        .arg(&rs_path)
+        .output()
+        .map_err(|e| format!("cannot run rustc: {e}"))?;
+    if !keep {
+        let _ = std::fs::remove_file(&rs_path);
+    }
+    if !out.status.success() {
+        return Err(format!("rustc failed:\n{}", String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(())
+}
+
+fn emit_rattle(src: &SourceFile, lower: bool, path: &std::path::Path) -> Result<(), String> {
+    let module = lowered_module(src, lower)?;
+    let rt = zoni_backend_rattle::emit(&module, zoni_backend_rattle::Flavor::Rattle).map_err(|e| format!("error: {}", e.0))?;
+    std::fs::write(path, &rt).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    eprintln!("wrote {}; build it with `rattle build --unproved`", path.display());
     Ok(())
 }
 

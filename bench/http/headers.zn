@@ -117,6 +117,7 @@ pub fn content_length_of(buf: &[u8], name: &[u8]) -> Option<u64>
     parse_uint(buf, start, value_end(buf, start))
 }
 
+// @numbers bench 0 1 2 3 10
 pub fn bench(buf: &[u8], name: &[u8], iterations: u64) -> u64
     allocations 0
     panics never

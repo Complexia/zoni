@@ -9,6 +9,7 @@ members = [
   "compiler/verification",
   "compiler/prove",
   "backends/c",
+  "backends/rattle",
   "cli",
 ]
 
@@ -27,6 +28,7 @@ zoni-verify = { path = "compiler/verification" }
 zoni-prove = { path = "compiler/prove" }
 zoni-codegen = { path = "compiler/codegen" }
 zoni-backend-c = { path = "backends/c" }
+zoni-backend-rattle = { path = "backends/rattle" }
 oxc_parser = "0.163.0"
 oxc_ast = "0.163.0"
 oxc_allocator = "0.163.0"

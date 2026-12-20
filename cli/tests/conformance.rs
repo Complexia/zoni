@@ -31,6 +31,7 @@ fn have(cmd: &str) -> bool {
 fn every_engine_agrees() {
     let node = have("node");
     let clang = have("clang");
+    let rustc = have("rustc");
     let mut failures = vec![];
     for p in programs() {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_zoni"));
@@ -40,6 +41,9 @@ fn every_engine_agrees() {
         }
         if clang {
             cmd.arg("--native");
+        }
+        if rustc {
+            cmd.arg("--rust");
         }
         let out = cmd.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);

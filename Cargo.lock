@@ -944,6 +944,7 @@ dependencies = [
  "clap",
  "serde_json",
  "zoni-backend-c",
+ "zoni-backend-rattle",
  "zoni-codegen",
  "zoni-core",
  "zoni-interp",
@@ -955,6 +956,13 @@ dependencies = [
 
 [[package]]
 name = "zoni-backend-c"
+version = "0.0.1"
+dependencies = [
+ "zoni-core",
+]
+
+[[package]]
+name = "zoni-backend-rattle"
 version = "0.0.1"
 dependencies = [
  "zoni-core",
