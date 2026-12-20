@@ -196,7 +196,8 @@ struct Emitter<'m> {
     m: &'m Module,
     out: String,
     tmp: u32,
-    loops: Vec<u32>,
+    /// Enclosing loops, innermost last, and whether we are in its step.
+    loops: Vec<(u32, bool)>,
     f: Option<&'m Function>,
     /// Functions whose contracts are left out (see `emit_with`).
     contracts: Option<&'m BTreeSet<String>>,
@@ -392,20 +393,25 @@ impl<'m> Emitter<'m> {
                 let c = self.expr(cond)?;
                 // `continue` in the body runs the step: the body is a labeled
                 // block that `continue` breaks out of.
-                self.loops.push(id);
+                self.loops.push((id, false));
                 let b = self.block(body, d + 2)?;
+                self.loops.last_mut().unwrap().1 = true;
+                let st = self.block(step, d + 1);
                 self.loops.pop();
-                let st = self.block(step, d + 1)?;
+                let st = st?;
                 format!("{ind}'l{id}: loop {{\n{ind}    if !({c}) {{ break 'l{id}; }}\n{ind}    'b{id}: {{\n{b}{ind}    }}\n{st}{ind}}}\n{keep}")
             }
+            // Both always name their loop: a `break` in a step belongs to
+            // the loop whose step it is, not an enclosing one.
             StmtKind::Break => match self.loops.last() {
-                Some(id) => format!("{ind}break 'l{id};\n"),
-                None => format!("{ind}break;\n"),
+                Some((id, _)) => format!("{ind}break 'l{id};\n"),
+                None => return Err(Unsupported("`break` outside a loop".into())),
             },
             StmtKind::Continue => match self.loops.last() {
-                Some(id) => format!("{ind}break 'b{id};\n"),
+                Some((id, false)) => format!("{ind}break 'b{id};\n"),
                 // In a step, `continue` starts the next iteration.
-                None => format!("{ind}continue;\n"),
+                Some((id, true)) => format!("{ind}continue 'l{id};\n"),
+                None => return Err(Unsupported("`continue` outside a loop".into())),
             },
             StmtKind::Return(None) => format!("{ind}return Ok(());\n"),
             StmtKind::Return(Some(e)) => format!("{ind}return Ok({});\n", self.expr(e)?),

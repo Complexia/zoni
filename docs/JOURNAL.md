@@ -451,3 +451,91 @@ Regression tests: `clampTo` and `scaled` in `tests/rattle/ts_contracts.ts` (in `
 **Also fixed.** `zoni prove` listed "proved: ensures clause 1" beside an UNPROVED well-definedness obligation for the same clause, as in `result - 1 + 2 > result` at 2^53. "Proved" there meant "true wherever defined". The line now says so: "only where the clause is defined: a well-definedness obligation for it is not proved".
 
 **Lesson.** The restatement's reasoning was sound, but it trusted that a retyped value is an exact integer, and lowering had a hole for parameters. A translation inherits every assumption of the passes before it. Here the cross-check with Z3 on the same clauses found the hole before any user did.
+
+## 2026-12-21 · E23: The first real workload: ranges, exact ratios and proved-away checks
+
+**Setup.** The mission's first real workload was a binary-content heuristic from a private application, used read-only. It reads the first `min(len, 4096)` bytes, returns early on a NUL, counts control bytes, and finally tests `suspicious / limit > 0.12`. It is typical TypeScript: every quantity is a `number`.
+
+Before this entry, lowering retyped nothing. Every counter stayed `f64`, the byte read went through `js_index`, and the ratio was a floating-point division. Four facts were missing:
+- `Math.min` had no integer form.
+- `suspicious` widened toward 2^53, so `suspicious + 1` could not be shown exact.
+- The read needs `i < limit <= len`, a relation between two variables that interval analysis cannot hold.
+- `js_to_number` of an option known to be `Some` was unhandled.
+
+The public, independently written equivalent is `examples/binary/sniff.ts` (`looksBinary`, `highShare`), with the benchmark in `bench/sniff`.
+
+**What changed in number lowering.** All of it is general machinery. Nothing names the workload or its constants.
+- **A difference-bound domain.** Facts `a - b <= k` over integer-valued locals and slice lengths, kept closed incrementally:
+  - Facts come from definitions (`x = y + c`, constants, `Math.min`/`max`) and branch conditions.
+  - A self-increment `x = x + c` shifts them; joins keep the weaker bound; widening drops growing bounds.
+  - Facts are killed on reassignment and on in-out calls.
+  - Facts tighten intervals: `control <= k <= n <= 8000` bounds `control` by 8000, so `control + 1` is exact.
+  - Facts prove the index in bounds (`k <= n - 1 <= len - 1`).
+- **Integer `Math.min`/`Math.max`** of two exact integers. Exact integers are never NaN or -0, so JavaScript's min and max agree with integer ones. Operands are evaluated once, in order.
+- **`Some` facts** for option locals bound to `Some(..)`, so `js_to_number(b)` becomes `unwrap(b) as i64`.
+- **Exact quotient comparisons** (`compiler/codegen/src/ratio.rs`). For exact integers `n` and `d` with known ranges and a double `c`:
+  - IEEE division rounds correctly and monotonically, so `n / d > c` holds exactly when the exact quotient lies above a threshold between `c` and the next double.
+  - Over a bounded domain, any fraction between the largest quotient outside the set and the smallest inside gives the same answer.
+  - We take the simplest such fraction (Stern–Brocot), as either a strict or a closed cut, whichever is simpler.
+  - Results: `suspicious / limit > 0.12` with `limit <= 4096` becomes `25 * suspicious > 3 * limit`. `control / n > 0.3` becomes `10 * control > 3 * n`. `hits / n >= 0.75` becomes `4 * hits >= 3 * n`.
+  - `x > 2.5` for an integer `x` is the `d = 1` case.
+  - The chosen cut is checked directly before it is used.
+- **`!==` refinement** trims a range that ends at the constant, which gives `n >= 1` after `if (n === 0) return`.
+- **Loop non-convergence.** If the fixpoint does not converge in 64 rounds, every variable the loop assigns is forgotten. Before, the last non-converged state was used, which was unsound in principle.
+
+**Independent evidence for the equivalence.**
+- `ratio` was checked against IEEE division for every `(suspicious, limit)` pair of the original domain: 8,394,752 pairs.
+- The same was done for every `(control, n)` pair of the fixture: about 32 million.
+- Exhaustive and sampled tests cover other constants, all four operators, ties, negative numerators and constants, and `c = 0`.
+- `zoni diff` agrees with Node across every engine, including the proved Rattle build:
+  - the fixture: 447 cases;
+  - the private workload (locally): 227 cases;
+  - the benchmark file: 400 cases.
+
+**From trusted analysis to checked certificate.** The C backend kept every check, so the lowered code still bounds-checked the proved read and overflow-checked `control + 1`. Removing those two checks by hand made the C build about 2× faster.
+
+Rather than make the C backend trust the analysis:
+1. Lowering now writes what it knows at each loop head into the loop's invariants (ranges, then difference constraints not implied by them).
+2. `zoni prove --lowered` proves the lowered code with Z3, including those invariants. `looksBinary`: 33/33 obligations.
+3. `zoni build` (C backend) omits the checks covered by trap proofs (bounds, overflow, division, shifts, conversions, unwraps) only in functions that meet all of these:
+   - Z3 proves every obligation of the function, including its inferred invariants;
+   - the function has no `requires`;
+   - every callee contract its proof assumed belongs to another such function.
+
+   The checks become `__builtin_unreachable()`. The call-depth check stays. `--no-trap-proofs` keeps everything.
+4. Builds stop each function's proof at the first unproved obligation, with a 2 s solver timeout. `bench/sniff` builds in about 2 s.
+
+The analysis is no longer trusted for these omissions. What is trusted is Z3, zoni's SMT encoding of Core, and the C backend, the same base as any `zoni prove` result (TRUST.md).
+
+**Benchmark.** See `bench/sniff/README.md`.
+
+**Open.**
+- Proof budgets are wall-clock timeouts, so a heavily loaded machine could prove less and build slower code. Deterministic budgets (Z3 `rlimit`) are next.
+- Exported functions with `number` parameters still get no ranges from callers. Guarded specialization is next.
+
+**Two adversarial reviews (the sixth and seventh).**
+
+The first attacked the number-lowering changes. It found two miscompiles and one regression. It also compared `ratio` with IEEE division on about 104 M pairs with adversarial constants (ties, ±0, subnormals, values near 2^52 + 0.5, random bit patterns) and found no disagreement.
+
+| Finding | Fix |
+| --- | --- |
+| `d = Math.max(d + 1, 10)` recorded `d - d <= -1` about the new `d`, a contradiction, so the branch was treated as unreachable. 105 of 203 cases were wrong | Min/max arguments that read the assigned variable are skipped (`maxOfSelf` in `tests/conformance/ts_review6.ts`) |
+| `bump(&mut x) and x > 0`: facts about the old and new `x` mixed inside one condition, and `exact_compare` turned the stale range into a wrong answer | A condition with an in-out call refines nothing. In-out targets are forgotten before any expression that writes them is evaluated, and such a write counts as a definition with no integer form (`tests/conformance/zn_inout_condition.zn`) |
+| Code the analysis proves unreachable was copied unrewritten. It mentions retyped locals, so it was invalid Core (ZC0001). This predated the change, but the new facts made it about three times more frequent | Unreachable code becomes `while true { unwrap(None) }`. That is valid Core, a prover must show it unreachable, and if the analysis were wrong, the program would trap rather than compute something else (`dead1`, `dead2`, `dead3` in `ts_review6.ts`) |
+
+The second attacked the check omission. It confirmed that each omitted check kind matches a prover obligation with the same semantics, including `MIN / -1`, `MIN % -1`, the shift width and the f64 conversion edges. Then it found a prover soundness bug, older than this work, which the omission turned into memory unsafety.
+
+| Finding | Fix |
+| --- | --- |
+| An inlined callee whose body is `while true { return .. }`, called behind a guard, got a `Unit` result for the loop's impossible normal exit. Its value then read as 0 or `false`, and indexing with it produced no bounds obligation. `zoni build` omitted a reachable bounds check, and the program segfaulted | A normal exit is a result only for unit callees. Every place where the encoding met a value of an unexpected shape and silently used a default now marks the proof unsupported (`tests/soundness/inline_loop_result.zn`; `trap_proofs_omit_checks` checks that the build keeps the check and traps) |
+
+**Also found: a Rust and Rattle backend miscompile, older than this work.** Fuzzing with `--rust` (the earlier fuzzing used only `--native`) found that a `break` in a loop's step targeted the enclosing loop. A `do … while` nested in another loop therefore left both loops. Proved Rattle builds had the same bug: Rattle proves memory safety, not that the code computes what Core says, which TRUST.md lists as tested only. The C backend had the matching flaw for a `continue` in a step, though no frontend produces one. Both backends now track whether they are in a loop's step (`tests/conformance/ts_step_break.ts`, wrong on all 4 cases before).
+
+**Also found: loop widening clamped bounds to 2^53, which predates this work.** An inferred invariant `(s as i64) <= 2^53`, for a `u64` sum that can reach 255 times the length, exposed it. Past the last threshold, widening set the upper bound to 2^53 rather than dropping it. For f64 locals that is harmless, since a value past 2^53 has no integer form anyway. For integer locals it is a false bound: lowering then turned `s as f64` into `(s as i64) as f64`, which traps past 2^63 where the original returns a number. The bound is now dropped (`tests/conformance/zn_wide_sum.zn`). Inferred range invariants also leave out bounds at or past the platform's length limit, which Rattle does not assume. That limit had made Rattle reject `total`'s invariants.
+
+Fuzzing after the fixes: 400 random programs from the reviewer's two generators, through Node, Core, lowered Core and C; then the 17 that had failed, through the Rust and Rattle backends as well. No mismatches and no invalid Core.
+
+**Lesson.**
+- Facts are cheap to derive and hard to scope. Two of the three lowering bugs were facts that outlived the value they described, within a single statement.
+- Deleting checks raises the price of every prover bug from "a false 'proved'" to undefined behavior. The prover's silent defaults for values of the wrong shape had been harmless guesses until something acted on them.
+- The prover is still not mechanically verified. What the omission rests on is listed in TRUST.md.

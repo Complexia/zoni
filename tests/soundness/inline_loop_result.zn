@@ -1,0 +1,34 @@
+// Regression from the seventh adversarial review: a callee whose body is
+// `while true { return .. }`, inlined behind a guard, was given a `Unit`
+// result on the loop's (impossible) normal exit. Its value then read as 0 or
+// `false`, and indexing with it produced no bounds obligation, so these
+// functions were "proved" and built without checks (a segfault natively).
+
+fn seven(n: u64) -> u64 {
+    while true {
+        return n + 7
+    }
+}
+
+// expect readSeven: refuted
+pub fn readSeven(a: &[u8]) -> u8 {
+    if a.len() < 1 {
+        return 0
+    }
+    let k = seven(0)
+    a[k as usize]
+}
+
+fn ready() -> bool {
+    while true {
+        return true
+    }
+}
+
+// expect readFar: refuted
+pub fn readFar(a: &[u8], go: bool) -> u8 {
+    if go and ready() {
+        return a[1000000000]
+    }
+    0
+}

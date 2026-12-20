@@ -134,6 +134,10 @@ pub struct Options {
     pub inline_depth: u32,
     /// Append the SMT transcript of each function.
     pub dump: Option<std::path::PathBuf>,
+    /// Stop at the first obligation that is not proved, leaving it and the
+    /// rest `Unknown` (no counterexample search). For callers that only ask
+    /// whether everything is proved.
+    pub stop_at_failure: bool,
 }
 
 /// Prove every function in `m`.
@@ -161,6 +165,7 @@ pub fn prove_module(m: &Module, opts: &Options) -> Vec<FnProof> {
 
 pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
     let f = &m.functions[fid as usize];
+    SHAPE_ERROR.with(|s| s.set(false));
     let mut proof = FnProof { name: f.name.clone(), span: f.span, unsupported: None, vacuous: false, obligations: vec![], assumed: vec![] };
     let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new(), float_exact: false };
     // Parameters.
@@ -219,6 +224,10 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
         proof.unsupported = Some(u);
         return proof;
     }
+    if SHAPE_ERROR.with(|s| s.get()) {
+        proof.unsupported = Some("internal: the encoding met a value of an unexpected shape".into());
+        return proof;
+    }
     proof.assumed = cx.assumed.iter().cloned().collect();
     // Solve.
     let mut z = match z3::Z3::start(&opts.z3, opts.timeout_ms) {
@@ -260,6 +269,10 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
             z.send(&format!("(assert {})", ob.reach));
             z.send(&format!("(assert (not {}))", ob.cond));
             answer = z.check();
+        }
+        if answer != z3::Sat::Unsat && opts.stop_at_failure {
+            z.send("(pop 1)");
+            break;
         }
         ob.status = match answer {
             z3::Sat::Unsat => Status::Proved,
@@ -476,13 +489,19 @@ impl SVal {
     fn bool(&self) -> String {
         match self {
             SVal::Bool(b) => b.clone(),
-            _ => "false".into(),
+            _ => {
+                shape_error();
+                "false".into()
+            }
         }
     }
     fn int(&self) -> String {
         match self {
             SVal::Int(i) => i.clone(),
-            _ => "0".into(),
+            _ => {
+                shape_error();
+                "0".into()
+            }
         }
     }
     fn f64(&self) -> String {
@@ -505,7 +524,10 @@ impl SVal {
                     _ => format!("(ite {nan} {} {v})", fp::nan()),
                 }
             }
-            _ => fp::zero(),
+            _ => {
+                shape_error();
+                fp::zero()
+            }
         }
     }
 }
@@ -537,7 +559,11 @@ fn ite(c: &str, a: &SVal, b: &SVal) -> SVal {
             off: if o1 == o2 { o1.clone() } else { format!("(ite {c} {o1} {o2})") },
             len: if l1 == l2 { l1.clone() } else { format!("(ite {c} {l1} {l2})") },
         },
-        _ => a.clone(),
+        (SVal::Unit, SVal::Unit) => SVal::Unit,
+        _ => {
+            shape_error();
+            a.clone()
+        }
     }
 }
 
@@ -1032,12 +1058,18 @@ impl<'m> Cx<'m> {
             }
             ExprKind::Len(a) => match self.expr_m(fr, a, reach, math) {
                 SVal::Slice { len, .. } => SVal::Int(len),
-                _ => SVal::Int("0".into()),
+                _ => {
+                    shape_error();
+                    SVal::Int("0".into())
+                }
             },
             ExprKind::Index(a, i) | ExprKind::Get(a, i) => {
                 let s = self.expr_m(fr, a, reach, math);
                 let i = self.expr_m(fr, i, reach, math).int();
-                let SVal::Slice { arr, off, len } = s else { return self.default(&e.ty) };
+                let SVal::Slice { arr, off, len } = s else {
+                    shape_error();
+                    return self.default(&e.ty);
+                };
                 let ok = format!("(and (<= 0 {i}) (< {i} {len}))");
                 let elem_ty = match &e.ty {
                     Ty::Option(t) => (**t).clone(),
@@ -1097,8 +1129,14 @@ impl<'m> Cx<'m> {
             },
             ExprKind::StructLit(_, fields) => SVal::Struct(fields.iter().map(|x| self.expr_m(fr, x, reach, math)).collect()),
             ExprKind::Field(a, idx) => match self.expr_m(fr, a, reach, math) {
-                SVal::Struct(fs) => fs.get(*idx as usize).cloned().unwrap_or(SVal::Unit),
-                _ => self.default(&e.ty),
+                SVal::Struct(fs) => fs.get(*idx as usize).cloned().unwrap_or_else(|| {
+                    shape_error();
+                    SVal::Unit
+                }),
+                _ => {
+                    shape_error();
+                    self.default(&e.ty)
+                }
             },
             ExprKind::Intrinsic(i, args) => self.intrinsic(fr, *i, args, &e.ty, sp, reach, math),
         }
@@ -1239,7 +1277,10 @@ impl<'m> Cx<'m> {
             }
             IsSome => match &vals[0] {
                 SVal::Opt(s, _) => SVal::Bool(s.clone()),
-                _ => SVal::Bool("false".into()),
+                _ => {
+                    shape_error();
+                    SVal::Bool("false".into())
+                }
             },
             Unwrap => match &vals[0] {
                 SVal::Opt(s, v) => {
@@ -1248,7 +1289,10 @@ impl<'m> Cx<'m> {
                     }
                     (**v).clone()
                 }
-                _ => self.default(ty),
+                _ => {
+                    shape_error();
+                    self.default(ty)
+                }
             },
             UnwrapOr => match &vals[0] {
                 SVal::Opt(s, v) => ite(s, v, &vals[1]),
@@ -1256,7 +1300,10 @@ impl<'m> Cx<'m> {
             },
             SliceToVec | VecAsSlice => vals[0].clone(),
             SubSlice => {
-                let SVal::Slice { arr, off, len } = &vals[0] else { return self.default(ty) };
+                let SVal::Slice { arr, off, len } = &vals[0] else {
+                    shape_error();
+                    return self.default(ty);
+                };
                 let (lo, hi) = (vals[1].int(), vals[2].int());
                 { // also in contracts: well-definedness
                     self.ob(fr, ObKind::SubSlice, sp, reach, format!("(and (<= {lo} {hi}) (<= {hi} {len}))"));
@@ -1268,7 +1315,10 @@ impl<'m> Cx<'m> {
                 SVal::Int(format!("(ite (and (<= 65 {x}) (<= {x} 90)) (+ {x} 32) {x})"))
             }
             JsIndex => {
-                let SVal::Slice { arr, off, len } = &vals[0] else { return self.default(ty) };
+                let SVal::Slice { arr, off, len } = &vals[0] else {
+                    shape_error();
+                    return self.default(ty);
+                };
                 let (ok, k) = match &vals[1] {
                     SVal::Num { nan, int, .. } => (format!("(and {} (<= 0 {int}) (< {int} {len}))", not(nan)), int.clone()),
                     v => {
@@ -1291,7 +1341,10 @@ impl<'m> Cx<'m> {
                     Ty::Option(t) if matches!(*t, Ty::Int(_)) => int_to_num(&not(s), &v.int(), t.as_int().unwrap()),
                     _ => SVal::F64(format!("(ite {s} {} {})", fp::from_int(&v.int()), fp::nan())),
                 },
-                _ => SVal::F64(fp::nan()),
+                _ => {
+                    shape_error();
+                    SVal::F64(fp::nan())
+                }
             },
             JsToInt32 | JsToUint32 if matches!(vals[0], SVal::Num { .. }) => {
                 let SVal::Num { nan, int, lo, hi } = &vals[0] else { unreachable!() };
@@ -1317,7 +1370,10 @@ impl<'m> Cx<'m> {
                 SVal::Int(self.define("Int", &r, "int32"))
             }
             JsSubarray => {
-                let SVal::Slice { arr, off, len } = &vals[0] else { return self.default(ty) };
+                let SVal::Slice { arr, off, len } = &vals[0] else {
+                    shape_error();
+                    return self.default(ty);
+                };
                 let len = self.define("Int", len, "len");
                 let clamp = |v: &SVal| match v {
                     SVal::Num { nan, int, .. } => {
@@ -1401,8 +1457,13 @@ impl<'m> Cx<'m> {
         let flows = self.block(&mut gf, &g.body, reach.to_string());
         self.stack.pop();
         let mut rets = flows.ret;
+        // Core rejects a non-unit function that can finish without
+        // returning, so a normal exit of one is a path the encoding could
+        // not rule out (`while true` behind a guard), not a result.
         if let Some(n) = flows.normal {
-            rets.push((n, SVal::Unit));
+            if g.ret == Ty::Unit {
+                rets.push((n, SVal::Unit));
+            }
         }
         if rets.is_empty() {
             return (self.default(&g.ret), args);
@@ -1423,6 +1484,17 @@ impl<'m> Cx<'m> {
         let finals = finals.into_iter().map(|v| self.name_val(v, "final")).collect();
         (result, finals)
     }
+}
+
+thread_local! {
+    /// Set when the encoding meets a value of an unexpected shape (an
+    /// integer where a slice was expected, say). The encoding would then have
+    /// to guess, so the proof is reported unsupported instead.
+    static SHAPE_ERROR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn shape_error() {
+    SHAPE_ERROR.with(|s| s.set(true));
 }
 
 /// Integers up to 2^53 are exactly representable as `f64`.

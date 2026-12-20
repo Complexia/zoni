@@ -2,4 +2,5 @@
 //! optimizations that are justified by proven facts.
 
 pub mod numbers;
+pub mod ratio;
 pub mod restate;

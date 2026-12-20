@@ -106,6 +106,11 @@ enum Cmd {
         /// ZONI_BAZEL). Rattle then proves the executable memory safe.
         #[arg(long)]
         proved: bool,
+        /// With `--backend c`: keep every run-time check. By default, when
+        /// Z3 is available, functions it proves trap-free after number
+        /// lowering are compiled without the checks the proof covers.
+        #[arg(long)]
+        no_trap_proofs: bool,
     },
     /// Prove contracts and trap freedom with Z3 (`$ZONI_Z3` or `z3` on PATH).
     ///
@@ -124,6 +129,10 @@ enum Cmd {
         /// Solver timeout per obligation, in milliseconds.
         #[arg(long, default_value_t = 10000)]
         timeout: u32,
+        /// Prove the code after number lowering, with the loop invariants
+        /// lowering inferred (what the native backends compile).
+        #[arg(long)]
+        lowered: bool,
     },
     /// Run a native function in the reference interpreter.
     ///
@@ -253,11 +262,11 @@ fn real_main() -> ExitCode {
             }
             if violated || diags.iter().any(|d| d.is_error()) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
-        Cmd::Build { file, output, no_lower, emit_c, cc, opt, backend, proved } => {
+        Cmd::Build { file, output, no_lower, emit_c, cc, opt, backend, proved, no_trap_proofs } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
             let output = output.unwrap_or_else(|| file.with_extension(""));
             let built = match backend.as_str() {
-                "c" => build_native(&src, !no_lower, &output, emit_c, &cc, &opt),
+                "c" => build_native(&src, !no_lower, &output, emit_c, &cc, &opt, !no_trap_proofs && !no_lower),
                 "rust" => build_rust(&src, !no_lower, &output, emit_c),
                 "rattle" if proved => build_rattle_proved(&src, !no_lower, &output, false),
                 "rattle" => emit_rattle(&src, !no_lower, &output.with_extension("rt"), &output),
@@ -298,7 +307,7 @@ fn real_main() -> ExitCode {
             if native {
                 let exe = tmp.join("native");
                 let _ = std::fs::create_dir_all(&tmp);
-                if let Err(e) = build_native(&src, true, &exe, false, "clang", "-O2") {
+                if let Err(e) = build_native(&src, true, &exe, false, "clang", "-O2", true) {
                     eprintln!("{e}");
                     return ExitCode::FAILURE;
                 }
@@ -402,12 +411,15 @@ fn real_main() -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
-        Cmd::Prove { file, function, json, smt, timeout } => {
+        Cmd::Prove { file, function, json, smt, timeout, lowered } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
-            let out = frontend(&src);
+            let mut out = frontend(&src);
             report(&src, &out.diagnostics, json);
             if out.has_errors() {
                 return ExitCode::FAILURE;
+            }
+            if lowered {
+                out.module = zoni_codegen::numbers::lower_numbers(&out.module).0;
             }
             let Some(z3) = zoni_prove::z3::find() else {
                 eprintln!("error: z3 not found; install it or set ZONI_Z3 to its path");
@@ -416,7 +428,7 @@ fn real_main() -> ExitCode {
             if let Some(p) = &smt {
                 let _ = std::fs::remove_file(p);
             }
-            let opts = zoni_prove::Options { z3, timeout_ms: timeout, inline_depth: 4, dump: smt };
+            let opts = zoni_prove::Options { z3, timeout_ms: timeout, inline_depth: 4, dump: smt, stop_at_failure: false };
             let mut ok = true;
             for (i, f) in out.module.functions.iter().enumerate() {
                 if function.as_ref().is_some_and(|n| n != &f.name) {
@@ -476,7 +488,35 @@ fn real_main() -> ExitCode {
 }
 
 /// TypeScript -> Core -> (lowered) Core -> C -> executable.
-fn build_native(src: &SourceFile, lower: bool, output: &std::path::Path, emit_c: bool, cc: &str, opt: &str) -> Result<(), String> {
+/// Functions Z3 proves free of every trap the C backend checks for, in the
+/// module the backend compiles. A function qualifies when every obligation
+/// of its proof is proved (traps, loop invariants, its own `ensures`, and
+/// the preconditions of what it calls), it has no `requires` (native entry
+/// points do not check one, so the proof could not assume it), and every
+/// callee contract the proof assumed belongs to a function that qualifies.
+fn proved_trap_free(module: &zoni_core::Module) -> std::collections::BTreeSet<u32> {
+    let mut out = std::collections::BTreeSet::new();
+    let Some(z3) = zoni_prove::z3::find() else { return out };
+    let opts = zoni_prove::Options { z3, timeout_ms: 2000, inline_depth: 4, dump: None, stop_at_failure: true };
+    let proofs = zoni_prove::prove_module(module, &opts);
+    for (i, p) in proofs.iter().enumerate() {
+        if p.all_proved() && module.functions[i].contract.requires.is_empty() {
+            out.insert(i as u32);
+        }
+    }
+    // Drop functions whose proof assumed an unqualified callee's contract.
+    loop {
+        let before = out.len();
+        let names: std::collections::BTreeSet<&str> = out.iter().map(|&i| module.functions[i as usize].name.as_str()).collect();
+        out.retain(|&i| proofs[i as usize].assumed.iter().all(|g| names.contains(g.as_str())));
+        if out.len() == before {
+            break;
+        }
+    }
+    out
+}
+
+fn build_native(src: &SourceFile, lower: bool, output: &std::path::Path, emit_c: bool, cc: &str, opt: &str, trap_proofs: bool) -> Result<(), String> {
     let out = frontend(src);
     if out.has_errors() {
         let mut s = String::new();
@@ -490,7 +530,11 @@ fn build_native(src: &SourceFile, lower: bool, output: &std::path::Path, emit_c:
     if !diags.is_empty() {
         return Err(diags.iter().map(|d| d.render(src)).collect());
     }
-    let c = zoni_backend_c::emit(&module).map_err(|e| format!("error: {}", e.0))?;
+    let trap_free = if trap_proofs { proved_trap_free(&module) } else { Default::default() };
+    for &i in &trap_free {
+        eprintln!("`{}`: Z3 proved the lowered code free of traps; its run-time checks are omitted", module.functions[i as usize].name);
+    }
+    let c = zoni_backend_c::emit_with(&module, &trap_free).map_err(|e| format!("error: {}", e.0))?;
     let c_path = output.with_extension("c");
     std::fs::write(&c_path, &c).map_err(|e| format!("cannot write {}: {e}", c_path.display()))?;
     let status = std::process::Command::new(cc)
@@ -853,7 +897,7 @@ fn build_rattle(src: &SourceFile, output: &std::path::Path) -> Result<(), String
 /// Run the prover when Z3 is available and summarise per function.
 fn prove_summaries(m: &zoni_core::Module) -> (Vec<zoni_verify::report::ProofSummary>, Vec<zoni_core::Diagnostic>) {
     let Some(z3) = zoni_prove::z3::find() else { return (vec![], vec![]) };
-    let opts = zoni_prove::Options { z3, timeout_ms: 10000, inline_depth: 4, dump: None };
+    let opts = zoni_prove::Options { z3, timeout_ms: 10000, inline_depth: 4, dump: None, stop_at_failure: false };
     let proofs = zoni_prove::prove_module(m, &opts);
     // No trap is reachable from `f` if its own obligations (including
     // inlined callees) are proved and every callee is trap-free too.

@@ -166,9 +166,21 @@ impl<'a> Printer<'a> {
                     self.line("}");
                 }
             }
-            StmtKind::While { cond, body, step, .. } => {
-                let line = format!("while {} {{", self.expr(cond));
-                self.line(&line);
+            StmtKind::While { cond, body, step, inv } => {
+                if inv.is_empty() {
+                    let line = format!("while {} {{", self.expr(cond));
+                    self.line(&line);
+                } else {
+                    let line = format!("while {}", self.expr(cond));
+                    self.line(&line);
+                    self.indent += 2;
+                    for i in inv {
+                        let line = format!("invariant {}", self.expr(i));
+                        self.line(&line);
+                    }
+                    self.indent -= 2;
+                    self.line("{");
+                }
                 self.indent += 1;
                 self.block(body);
                 self.indent -= 1;

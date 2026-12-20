@@ -102,7 +102,25 @@ struct Env {
     min_len: BTreeMap<VarId, i128>,
     /// `(i, s)`: the value of local `i` is below `len(s)`.
     lt_len: BTreeSet<(VarId, VarId)>,
+    /// Difference constraints `a - b <= k` between integer-valued locals and
+    /// slice lengths, kept closed (every implied constraint is present).
+    diff: BTreeMap<(Node, Node), i128>,
+    /// `Option` locals that hold `Some`.
+    some: BTreeSet<VarId>,
 }
+
+/// A quantity in a difference constraint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Node {
+    /// The value of an integer-valued local.
+    V(VarId),
+    /// The length of a slice local.
+    Len(VarId),
+}
+
+/// Constraints over more quantities than this are not closed (closure is
+/// cubic); they are dropped instead, which only loses precision.
+const MAX_DIFF_NODES: usize = 64;
 
 impl Env {
     fn start() -> Env {
@@ -125,7 +143,9 @@ impl Env {
             .collect();
         let min_len = self.min_len.iter().filter_map(|(k, a)| o.min_len.get(k).map(|b| (*k, (*a).min(*b)))).collect();
         let lt_len = self.lt_len.intersection(&o.lt_len).cloned().collect();
-        Env { reachable: true, ranges, min_len, lt_len }
+        let diff = self.diff.iter().filter_map(|(k, a)| o.diff.get(k).map(|b| (*k, (*a).max(*b)))).collect();
+        let some = self.some.intersection(&o.some).cloned().collect();
+        Env { reachable: true, ranges, min_len, lt_len, diff, some }
     }
     /// Widen `self` (the previous loop head) with `next`: any bound that grew
     /// jumps to the edge of the exact range.
@@ -139,17 +159,133 @@ impl Env {
             if let Some(old) = self.ranges.get(k) {
                 // Widen to the next threshold, so common machine ranges
                 // (bytes, 32-bit words) survive loops.
-                let lo = if r.lo < old.lo { *THRESHOLDS.iter().rev().find(|&&t| t <= r.lo).unwrap_or(&-MAX_EXACT) } else { r.lo };
-                let hi = if r.hi > old.hi { *THRESHOLDS.iter().find(|&&t| t >= r.hi).unwrap_or(&MAX_EXACT) } else { r.hi };
-                out.ranges.insert(*k, Range { lo, hi });
+                // Past the last threshold there is no bound: the range is
+                // dropped (an integer local falls back to its type, an f64
+                // one loses its integer form). Clamping it to 2^53 would
+                // claim a bound the value can exceed (a `u64` sum).
+                let lo = if r.lo < old.lo { THRESHOLDS.iter().rev().find(|&&t| t <= r.lo).copied() } else { Some(r.lo) };
+                let hi = if r.hi > old.hi { THRESHOLDS.iter().find(|&&t| t >= r.hi).copied() } else { Some(r.hi) };
+                match (lo, hi) {
+                    (Some(lo), Some(hi)) => {
+                        out.ranges.insert(*k, Range { lo, hi });
+                    }
+                    _ => {
+                        out.ranges.remove(k);
+                    }
+                }
             }
         }
+        // A difference constraint that weakened is dropped.
+        out.diff = j.diff.iter().filter(|(k, b)| self.diff.get(k).is_some_and(|a| *b <= a)).map(|(k, b)| (*k, *b)).collect();
+        out.tighten();
         out
     }
     fn kill(&mut self, v: VarId) {
         self.ranges.remove(&v);
         self.min_len.remove(&v);
         self.lt_len.retain(|(i, s)| *i != v && *s != v);
+        self.diff.retain(|(a, b), _| !matches!(a, Node::V(x) | Node::Len(x) if *x == v) && !matches!(b, Node::V(x) | Node::Len(x) if *x == v));
+        self.some.remove(&v);
+    }
+
+    /// The constraint `a - b <= k`, as it stands.
+    fn diff_bound(&self, a: Node, b: Node) -> Option<i128> {
+        if a == b { Some(0) } else { self.diff.get(&(a, b)).copied() }
+    }
+
+    /// Add `a - b <= k` and everything it implies (incremental closure).
+    /// A contradiction makes the environment unreachable.
+    fn add_diff(&mut self, a: Node, b: Node, k: i128) {
+        if !self.reachable || a == b {
+            if a == b && k < 0 {
+                *self = Env::dead();
+            }
+            return;
+        }
+        if self.diff_bound(a, b).is_some_and(|old| old <= k) {
+            return;
+        }
+        // z - a <= dz and b - w <= dw give z - w <= dz + k + dw.
+        let mut into_a: Vec<(Node, i128)> = vec![(a, 0)];
+        let mut from_b: Vec<(Node, i128)> = vec![(b, 0)];
+        for (&(x, y), &d) in &self.diff {
+            if y == a {
+                into_a.push((x, d));
+            }
+            if x == b {
+                from_b.push((y, d));
+            }
+        }
+        let mut nodes: BTreeSet<Node> = self.diff.keys().flat_map(|(x, y)| [*x, *y]).collect();
+        nodes.insert(a);
+        nodes.insert(b);
+        if nodes.len() > MAX_DIFF_NODES {
+            return;
+        }
+        for &(z, dz) in &into_a {
+            for &(w, dw) in &from_b {
+                let bound = dz + k + dw;
+                if z == w {
+                    if bound < 0 {
+                        *self = Env::dead();
+                        return;
+                    }
+                    continue;
+                }
+                let e = self.diff.entry((z, w)).or_insert(bound);
+                *e = (*e).min(bound);
+            }
+        }
+    }
+
+    /// After `x = x + c`: every constraint on `x` moves by `c`.
+    fn shift(&mut self, x: VarId, c: i128) {
+        let xn = Node::V(x);
+        let moved: BTreeMap<(Node, Node), i128> = self
+            .diff
+            .iter()
+            .map(|(&(a, b), &k)| ((a, b), if a == xn { k + c } else if b == xn { k - c } else { k }))
+            .collect();
+        self.diff = moved;
+    }
+
+    /// Narrow ranges with the difference constraints.
+    fn tighten(&mut self) {
+        if !self.reachable {
+            return;
+        }
+        for (&(a, b), &k) in &self.diff.clone() {
+            match (a, b) {
+                (Node::V(x), Node::V(y)) => {
+                    let (Some(rx), Some(ry)) = (self.ranges.get(&x).copied(), self.ranges.get(&y).copied()) else { continue };
+                    let nx = Range { lo: rx.lo, hi: rx.hi.min(ry.hi + k) };
+                    let ny = Range { lo: ry.lo.max(rx.lo - k), hi: ry.hi };
+                    self.ranges.insert(x, nx);
+                    self.ranges.insert(y, ny);
+                }
+                // x - len(s) <= k: len(s) >= x - k.
+                (Node::V(x), Node::Len(sl)) => {
+                    if let Some(rx) = self.ranges.get(&x).copied() {
+                        let n = (rx.lo - k).max(0);
+                        let cur = self.min_len.get(&sl).copied().unwrap_or(0);
+                        if n > cur {
+                            self.min_len.insert(sl, n.min(MAX_LEN + 1));
+                        }
+                    }
+                }
+                // len(s) - x <= k: x >= len(s) - k >= min_len(s) - k.
+                (Node::Len(sl), Node::V(x)) => {
+                    if let Some(rx) = self.ranges.get(&x).copied() {
+                        let lo = self.min_len.get(&sl).copied().unwrap_or(0) - k;
+                        self.ranges.insert(x, Range { lo: rx.lo.max(lo), hi: rx.hi });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.ranges.values().any(|r| r.lo > r.hi) || self.min_len.values().any(|&n| n > MAX_LEN) {
+            *self = Env::dead();
+        }
     }
 }
 
@@ -585,9 +721,24 @@ impl Lowerer<'_> {
         let mut out = vec![];
         for s in b {
             if !env.reachable {
-                // Unreachable code is kept but not analyzed further.
-                out.push(s.clone());
-                continue;
+                if !self.rewriting || self.round1 {
+                    // Round 1 does not let unreachable code affect decisions.
+                    out.push(s.clone());
+                    continue;
+                }
+                // Code the analysis proves unreachable may mention locals
+                // retyped to i64 with f64 values. It becomes a trap
+                // (`unwrap(None)`), so it stays valid Core, a prover is asked
+                // to show it unreachable, and if the analysis were wrong the
+                // program would trap rather than compute something else.
+                let span = s.span;
+                // Inside `while true`, which Core and every backend treat as
+                // diverging, so no path is left without a return.
+                let none = Expr::new(ExprKind::None, Ty::option(Ty::Bool), span);
+                let trap = Stmt { kind: StmtKind::Expr(Expr::intrinsic(Intrinsic::Unwrap, vec![none], Ty::Bool, span)), span };
+                let yes = Expr::new(ExprKind::Lit(Lit::Bool(true)), Ty::Bool, span);
+                out.push(Stmt { kind: StmtKind::While { cond: yes, body: vec![trap], step: vec![], inv: vec![] }, span });
+                break;
             }
             let (mut ss, e2) = self.stmt(s, env);
             out.append(&mut ss);
@@ -596,23 +747,63 @@ impl Lowerer<'_> {
         (out, env)
     }
 
-    fn stmt(&mut self, s: &Stmt, env: Env) -> (Block, Env) {
+    /// Forget what an expression may change through in-out arguments before
+    /// it is evaluated, so reads after the call see no stale facts. Writes
+    /// through in-out arguments are definitions with no integer form.
+    fn pre_kill(&mut self, env: &mut Env, e: &Expr) {
+        for t in self.inout_targets(e) {
+            if self.f.locals.get(t as usize).is_some_and(|l| l.ty == Ty::F64) {
+                self.note_def(t, false);
+            }
+            env.kill(t);
+        }
+    }
+
+    fn stmt(&mut self, s: &Stmt, mut env: Env) -> (Block, Env) {
         let span = s.span;
         let mk = |kind| vec![Stmt { kind, span }];
+        match &s.kind {
+            StmtKind::Let { init: e, .. } | StmtKind::Assign { value: e, .. } | StmtKind::AssignField { value: e, .. } | StmtKind::If { cond: e, .. } | StmtKind::Expr(e) | StmtKind::Return(Some(e)) => {
+                self.pre_kill(&mut env, e)
+            }
+            StmtKind::While { cond, .. } => self.pre_kill(&mut env, cond),
+            _ => {}
+        }
         match &s.kind {
             StmtKind::Let { var, init } | StmtKind::Assign { var, value: init } => {
                 let is_let = matches!(s.kind, StmtKind::Let { .. });
                 let mut env = env;
                 let (value, range) = self.define(*var, init, &env);
-                env.kill(*var);
+                let changed = self.inout_targets(init);
+                for v in &changed {
+                    env.kill(*v);
+                }
+                // Relational facts hold only for an exact integer value.
+                let form = if range.is_some() && changed.is_empty() { lin(init) } else { None };
+                match form {
+                    // x = x + c: every relation of x moves by c.
+                    Some((Some(Node::V(y)), c)) if y == *var => {
+                        env.shift(*var, c);
+                        env.lt_len.retain(|(i, _)| i != var);
+                        env.ranges.remove(var);
+                    }
+                    _ => env.kill(*var),
+                }
                 if let Some(r) = range {
                     env.ranges.insert(*var, r);
+                }
+                if range.is_some() && changed.is_empty() {
+                    self.relate(&mut env, *var, init, form);
                 }
                 if let Ty::Slice(_) = init.ty {
                     if let Some(n) = self.min_len_of(init, &env) {
                         env.min_len.insert(*var, n);
                     }
                 }
+                if matches!(value.kind, ExprKind::Some(_)) {
+                    env.some.insert(*var);
+                }
+                env.tighten();
                 let kind = if is_let {
                     StmtKind::Let { var: *var, init: value }
                 } else {
@@ -624,12 +815,19 @@ impl Lowerer<'_> {
                 let mut env = env;
                 let v = self.any(value, &env);
                 env.kill(*var);
+                for t in self.inout_targets(value) {
+                    env.kill(t);
+                }
                 (mk(StmtKind::AssignField { var: *var, path: path.clone(), value: v }), env)
             }
             StmtKind::If { cond, then_, else_ } => {
                 let c = self.boolean(cond, &env);
-                let te = self.refine(&env, cond, true);
-                let ee = self.refine(&env, cond, false);
+                let mut te = self.refine(&env, cond, true);
+                let mut ee = self.refine(&env, cond, false);
+                for t in self.inout_targets(cond) {
+                    te.kill(t);
+                    ee.kill(t);
+                }
                 let (tb, to) = self.block(then_, te);
                 let (eb, eo) = self.block(else_, ee);
                 (mk(StmtKind::If { cond: c, then_: tb, else_: eb }), to.join(&eo))
@@ -639,23 +837,40 @@ impl Lowerer<'_> {
                 // Fixpoint without rewriting.
                 self.rewriting = false;
                 let mut head = env.clone();
+                let mut converged = false;
                 for _ in 0..64 {
                     let next = self.loop_once(cond, body, step, &head).0;
                     let widened = head.widen(&env.join(&next));
                     if widened == head {
+                        converged = true;
                         break;
                     }
                     head = widened;
+                }
+                if !converged {
+                    // No fixpoint: assume nothing about what the loop changes.
+                    head = env.clone();
+                    let mut changed = BTreeSet::new();
+                    self.assigned(cond, body, step, &mut changed);
+                    for v in changed {
+                        head.kill(v);
+                    }
                 }
                 self.rewriting = was;
                 let (next, exit, (c, b2, s2)) = self.loop_once(cond, body, step, &head);
                 let _ = next;
                 // Invariants with an exact restatement stay (dropping one only
                 // weakens what a later prover is asked to show).
-                let inv = {
+                let mut inv: Vec<Expr> = {
                     let rs = self.restate();
                     inv.iter().filter_map(|e| rs.clause(e)).collect()
                 };
+                // What the analysis knows at the loop head becomes invariants
+                // too, so a prover (Z3, Rattle) can check it independently
+                // instead of trusting this pass.
+                if self.rewriting && !self.round1 {
+                    inv.extend(self.inferred_invariants(&head, s.span));
+                }
                 (mk(StmtKind::While { cond: c, body: b2, step: s2, inv }), exit)
             }
             StmtKind::Break => {
@@ -674,15 +889,205 @@ impl Lowerer<'_> {
                 let e2 = e.as_ref().map(|e| self.ret_value(e, &env));
                 (mk(StmtKind::Return(e2)), Env::dead())
             }
-            StmtKind::Expr(e) => (mk(StmtKind::Expr(self.any(e, &env))), env),
+            StmtKind::Expr(e) => {
+                let x = self.any(e, &env);
+                let mut env = env;
+                for t in self.inout_targets(e) {
+                    env.kill(t);
+                }
+                (mk(StmtKind::Expr(x)), env)
+            }
+        }
+    }
+
+    /// A node as an i64 expression of the lowered code, if it has one.
+    fn node_expr(&self, n: Node, span: Span) -> Option<Expr> {
+        match n {
+            Node::V(v) => {
+                let l = self.f.locals.get(v as usize)?;
+                if self.retyped.contains(&v) {
+                    Some(Expr::var(v, I64, span))
+                } else if let Ty::Int(t) = l.ty {
+                    Some(widen_to_i64(Expr::var(v, Ty::Int(t), span), span))
+                } else {
+                    None
+                }
+            }
+            Node::Len(s) => {
+                let l = self.f.locals.get(s as usize)?;
+                if !matches!(l.ty, Ty::Slice(_) | Ty::Vec(_)) {
+                    return None;
+                }
+                let sv = Expr::var(s, l.ty.clone(), span);
+                Some(widen_to_i64(Expr::new(ExprKind::Len(Box::new(sv)), Ty::Int(IntTy::Usize), span), span))
+            }
+        }
+    }
+
+    /// The facts of a loop-head environment as clauses over the lowered
+    /// code: range bounds first (they make the differences well defined),
+    /// then difference constraints not already implied by the ranges.
+    fn inferred_invariants(&self, head: &Env, span: Span) -> Vec<Expr> {
+        if !head.reachable {
+            return vec![];
+        }
+        let lit = |v: i128| int_lit(v, IntTy::I64, span);
+        let le = |a: Expr, b: Expr| Expr::binary(BinOp::Le, a, b, Ty::Bool, span);
+        let mut out = vec![];
+        let range_of = |n: Node| -> Option<Range> {
+            match n {
+                Node::V(v) => head.ranges.get(&v).copied(),
+                Node::Len(s) => Some(Range { lo: head.min_len.get(&s).copied().unwrap_or(0), hi: i128::MAX }),
+            }
+        };
+        for (&v, r) in &head.ranges {
+            let Some(x) = self.node_expr(Node::V(v), span) else { continue };
+            let ty_range = match self.f.locals[v as usize].ty {
+                Ty::Int(t) if !self.retyped.contains(&v) => Range::of_ty(t),
+                _ => Range { lo: -MAX_EXACT, hi: MAX_EXACT },
+            };
+            // Bounds at or past the platform's length limit come from that
+            // assumption, which other provers do not share (Rattle allows
+            // longer slices); the difference constraints carry what matters.
+            if r.lo > ty_range.lo && r.lo.abs() < PLATFORM_MAX_LEN {
+                out.push(le(lit(r.lo), x.clone()));
+            }
+            if r.hi < ty_range.hi && r.hi.abs() < PLATFORM_MAX_LEN {
+                out.push(le(x, lit(r.hi)));
+            }
+        }
+        for (&s, &m) in &head.min_len {
+            if m > 0 {
+                if let Some(x) = self.node_expr(Node::Len(s), span) {
+                    out.push(le(lit(m), x));
+                }
+            }
+        }
+        for (&(a, b), &k) in &head.diff {
+            // Implied by the ranges?
+            if let (Some(ra), Some(rb)) = (range_of(a), range_of(b)) {
+                if ra.hi != i128::MAX && ra.hi.checked_sub(rb.lo).is_some_and(|d| d <= k) {
+                    continue;
+                }
+            }
+            if k.abs() > MAX_EXACT {
+                continue;
+            }
+            let (Some(x), Some(y)) = (self.node_expr(a, span), self.node_expr(b, span)) else { continue };
+            // a - b <= k, as a <= b + k (or a + |k| <= b), with no
+            // subtraction that could leave the range.
+            let clause = match k.cmp(&0) {
+                std::cmp::Ordering::Equal => le(x, y),
+                std::cmp::Ordering::Greater => le(x, Expr::binary(BinOp::Add, y, lit(k), I64, span)),
+                std::cmp::Ordering::Less => le(Expr::binary(BinOp::Add, x, lit(-k), I64, span), y),
+            };
+            out.push(clause);
+        }
+        out
+    }
+
+    /// Locals that calls in `e` change through in-out parameters.
+    fn inout_targets(&self, e: &Expr) -> Vec<VarId> {
+        let mut out = vec![];
+        walk_expr(e, &mut |x| {
+            if let ExprKind::Call(fid, args) = &x.kind {
+                let callee = &self.module.functions[*fid as usize];
+                for (i, a) in args.iter().enumerate() {
+                    if callee.mode(i) == ParamMode::InOut {
+                        if let Some(v) = place_root(a) {
+                            out.push(v);
+                        }
+                    }
+                }
+            }
+        });
+        out
+    }
+
+    /// Every local a loop may change.
+    fn assigned(&self, cond: &Expr, body: &Block, step: &Block, out: &mut BTreeSet<VarId>) {
+        out.extend(self.inout_targets(cond));
+        for b in [body, step] {
+            self.assigned_block(b, out);
+        }
+    }
+
+    fn assigned_block(&self, b: &Block, out: &mut BTreeSet<VarId>) {
+        for s in b {
+            match &s.kind {
+                StmtKind::Let { var, init: e } | StmtKind::Assign { var, value: e } | StmtKind::AssignField { var, value: e, .. } => {
+                    out.insert(*var);
+                    out.extend(self.inout_targets(e));
+                }
+                StmtKind::Expr(e) | StmtKind::Return(Some(e)) => out.extend(self.inout_targets(e)),
+                StmtKind::If { cond, then_, else_ } => {
+                    out.extend(self.inout_targets(cond));
+                    self.assigned_block(then_, out);
+                    self.assigned_block(else_, out);
+                }
+                StmtKind::While { cond, body, step, .. } => self.assigned(cond, body, step, out),
+                _ => {}
+            }
+        }
+    }
+
+    /// Record how `var`, just defined from `init`, relates to other
+    /// quantities: `var = y + c`, `var = min(..)`/`max(..)`, or a constant.
+    fn relate(&self, env: &mut Env, var: VarId, init: &Expr, form: Option<(Option<Node>, i128)>) {
+        let x = Node::V(var);
+        match form {
+            Some((Some(Node::V(y)), _)) if y == var => {}
+            Some((Some(n), c)) => {
+                env.add_diff(x, n, c);
+                env.add_diff(n, x, -c);
+            }
+            Some((None, c)) => {
+                // A constant: relate it to every bounded quantity, so the
+                // relation survives when loops widen the ranges.
+                const BOUND: i128 = 1 << 40;
+                let others: Vec<(VarId, Range)> = env.ranges.iter().filter(|(v, r)| **v != var && r.lo >= -BOUND && r.hi <= BOUND).map(|(v, r)| (*v, *r)).collect();
+                for (z, r) in others {
+                    env.add_diff(x, Node::V(z), c - r.lo);
+                    env.add_diff(Node::V(z), x, r.hi - c);
+                }
+                let lens: Vec<(VarId, i128)> =
+                    self.f.locals.iter().enumerate().filter(|(_, l)| matches!(l.ty, Ty::Slice(_))).map(|(i, _)| (i as VarId, env.min_len.get(&(i as VarId)).copied().unwrap_or(0))).collect();
+                for (sl, n) in lens {
+                    env.add_diff(x, Node::Len(sl), c - n);
+                }
+            }
+            None => match &init.kind {
+                ExprKind::Intrinsic(k @ (Intrinsic::F64Min | Intrinsic::F64Max), args) => {
+                    for a in args {
+                        // An argument that reads `var` itself is about its
+                        // old value (`x = Math.max(x + 1, 10)`).
+                        if let Some((Some(n), c)) = lin(a).filter(|(n, _)| *n != Some(x)) {
+                            if *k == Intrinsic::F64Min {
+                                env.add_diff(x, n, c);
+                            } else {
+                                env.add_diff(n, x, -c);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
         }
     }
 
     /// Analyze one iteration from `head`. Returns the environment flowing
     /// back to the head, the exit environment and the rewritten parts.
     fn loop_once(&mut self, cond: &Expr, body: &Block, step: &Block, head: &Env) -> (Env, Env, (Expr, Block, Block)) {
+        let mut pre = head.clone();
+        self.pre_kill(&mut pre, cond);
+        let head = &pre;
         let c = self.boolean(cond, head);
-        let body_in = self.refine(head, cond, true);
+        let mut body_in = self.refine(head, cond, true);
+        let mut exit_in = self.refine(head, cond, false);
+        for t in self.inout_targets(cond) {
+            body_in.kill(t);
+            exit_in.kill(t);
+        }
         self.loop_stack.push((Env::dead(), Env::dead()));
         let (b2, body_out) = self.block(body, body_in);
         let (brk, cont) = self.loop_stack.pop().unwrap();
@@ -690,7 +1095,7 @@ impl Lowerer<'_> {
         self.loop_stack.push((Env::dead(), Env::dead()));
         let (s2, step_out) = self.block(step, step_in);
         let (brk2, cont2) = self.loop_stack.pop().unwrap();
-        let exit = self.refine(head, cond, false).join(&brk).join(&brk2);
+        let exit = exit_in.join(&brk).join(&brk2);
         (step_out.join(&cont2), exit, (c, b2, s2))
     }
 
@@ -797,6 +1202,30 @@ impl Lowerer<'_> {
                 match r.exact() {
                     Some(r) if r.within(IntTy::I64) => Num::Int(widen_to_i64(x, span), r),
                     _ => Num::Float(Expr::cast(x, Ty::F64, span)),
+                }
+            }
+            ExprKind::Intrinsic(Intrinsic::JsToNumber, args) if matches!(args[0].kind, ExprKind::Var(v) if env.some.contains(&v)) => {
+                // `ToNumber` of an integer option that holds `Some`.
+                let Ty::Option(et) = &args[0].ty else { return Num::Float(self.children(e, env)) };
+                let Some(it) = et.as_int() else { return Num::Float(self.children(e, env)) };
+                let r = Range::of_ty(it);
+                if r.exact().is_none() || !r.within(IntTy::I64) {
+                    return Num::Float(self.children(e, env));
+                }
+                let x = Expr::intrinsic(Intrinsic::Unwrap, vec![args[0].clone()], (**et).clone(), span);
+                Num::Int(widen_to_i64(x, span), r)
+            }
+            ExprKind::Intrinsic(k @ (Intrinsic::F64Min | Intrinsic::F64Max), args) if args.len() == 2 => {
+                // Of exact integers (never NaN or -0), JavaScript's min and
+                // max are the integer min and max.
+                let (na, nb) = (self.num(&args[0], env), self.num(&args[1], env));
+                match (na, nb) {
+                    (Num::Int(x, rx), Num::Int(y, ry)) => {
+                        let is_min = *k == Intrinsic::F64Min;
+                        let r = if is_min { Range { lo: rx.lo.min(ry.lo), hi: rx.hi.min(ry.hi) } } else { Range { lo: rx.lo.max(ry.lo), hi: rx.hi.max(ry.hi) } };
+                        Num::Int(self.select(x, y, is_min, span), r)
+                    }
+                    (na, nb) => Num::Float(Expr::intrinsic(*k, vec![to_f64(na), to_f64(nb)], Ty::F64, span)),
                 }
             }
             ExprKind::Intrinsic(Intrinsic::JsToNumber, args) => {
@@ -909,6 +1338,104 @@ impl Lowerer<'_> {
         }
     }
 
+    /// `min(x, y)` or `max(x, y)` of i64 expressions, each evaluated once.
+    fn select(&mut self, x: Expr, y: Expr, is_min: bool, span: Span) -> Expr {
+        let simple = |e: &Expr| matches!(e.kind, ExprKind::Var(_) | ExprKind::Lit(_)) || matches!(&e.kind, ExprKind::Cast(i) if matches!(i.kind, ExprKind::Var(_) | ExprKind::Len(_)));
+        let pick = |x: Expr, y: Expr| {
+            let op = if is_min { BinOp::Le } else { BinOp::Ge };
+            let c = Expr::binary(op, x.clone(), y.clone(), Ty::Bool, span);
+            Expr::new(ExprKind::Cond(Box::new(c), Box::new(x), Box::new(y)), I64, span)
+        };
+        if (simple(&x) && simple(&y)) || !self.rewriting {
+            return pick(x, y);
+        }
+        let temp = |lw: &mut Self| {
+            let v = (lw.f.locals.len() + lw.extra_locals.len()) as VarId;
+            lw.extra_locals.push(Local { name: format!("$m{v}"), ty: I64, mutable: false, span });
+            v
+        };
+        let (tx, ty) = (temp(self), temp(self));
+        let body = pick(Expr::var(tx, I64, span), Expr::var(ty, I64, span));
+        let inner = Expr::new(ExprKind::Let(ty, Box::new(y), Box::new(body)), I64, span);
+        Expr::new(ExprKind::Let(tx, Box::new(x), Box::new(inner)), I64, span)
+    }
+
+    /// An exact integer comparison for `n / d OP c` or `x OP c` with exact
+    /// integers `n`, `d`, `x` and a double constant `c` that is not an
+    /// integer (see `ratio`). `None` when the pattern does not apply.
+    fn exact_compare(&mut self, op: BinOp, a: &Expr, b: &Expr, env: &Env) -> Option<Expr> {
+        use crate::ratio::{Cmp, quotient_vs_const};
+        let cmp = match op {
+            BinOp::Lt => Cmp::Lt,
+            BinOp::Le => Cmp::Le,
+            BinOp::Gt => Cmp::Gt,
+            BinOp::Ge => Cmp::Ge,
+            _ => return None,
+        };
+        // Constant on the right.
+        let (cmp, lhs, c) = match (&a.kind, &b.kind) {
+            (_, ExprKind::Lit(Lit::F64(c))) => (cmp, a, *c),
+            (ExprKind::Lit(Lit::F64(c)), _) => (cmp.flip(), b, *c),
+            _ => return None,
+        };
+        let (n, d) = match &lhs.kind {
+            ExprKind::Binary(BinOp::Div, n, d) => (&**n, Some(&**d)),
+            _ if c.fract() != 0.0 && c.is_finite() => (lhs, None),
+            _ => return None,
+        };
+        // Probe without rewriting (no reports or temporaries) first.
+        let was = self.rewriting;
+        self.rewriting = false;
+        let nr = self.range_of(n, env);
+        let dr = match d {
+            Some(d) => self.range_of(d, env),
+            None => Some(Range::point(1)),
+        };
+        self.rewriting = was;
+        let (nr, dr) = (nr?, dr?);
+        // A negative divisor: n / d = (-n) / (-d).
+        let (neg, dr) = if dr.lo >= 1 {
+            (false, dr)
+        } else if dr.hi <= -1 {
+            (true, Range { lo: -dr.hi, hi: -dr.lo })
+        } else {
+            return None;
+        };
+        let nr2 = if neg { Range { lo: -nr.hi, hi: -nr.lo } } else { nr };
+        let (p, q, op2) = quotient_vs_const(nr2, dr, cmp, c)?;
+        // The products must not overflow i64.
+        let fits = |r: Range, k: i128| {
+            let m = r.lo.abs().max(r.hi.abs()).checked_mul(k.abs());
+            m.is_some_and(|m| m < (1i128 << 62))
+        };
+        if !fits(nr2, q) || !fits(dr, p) {
+            return None;
+        }
+        let span = lhs.span;
+        let Num::Int(mut x, _) = self.num(n, env) else { return None };
+        let mut y = match d {
+            Some(d) => {
+                let Num::Int(y, _) = self.num(d, env) else { return None };
+                y
+            }
+            None => int_lit(1, IntTy::I64, span),
+        };
+        if neg {
+            x = Expr::new(ExprKind::Unary(UnOp::Neg, Box::new(x)), I64, span);
+            y = Expr::new(ExprKind::Unary(UnOp::Neg, Box::new(y)), I64, span);
+        }
+        let scale = |e: Expr, k: i128| if k == 1 { e } else { Expr::binary(BinOp::Mul, int_lit(k, IntTy::I64, span), e, I64, span) };
+        let left = scale(x, q);
+        let right = if d.is_none() { int_lit(p, IntTy::I64, span) } else { scale(y, p) };
+        let op = match op2 {
+            Cmp::Lt => BinOp::Lt,
+            Cmp::Le => BinOp::Le,
+            Cmp::Gt => BinOp::Gt,
+            Cmp::Ge => BinOp::Ge,
+        };
+        Some(Expr::binary(op, left, right, Ty::Bool, span))
+    }
+
     fn children(&mut self, e: &Expr, env: &Env) -> Expr {
         let mut e2 = e.clone();
         map_children(&mut e2, &mut |c| self.any(c, env));
@@ -1012,6 +1539,9 @@ impl Lowerer<'_> {
                 o.into_f64(span, self)
             }
             ExprKind::Binary(op, a, b) if op.is_comparison() && a.ty == Ty::F64 => {
+                if let Some(x) = self.exact_compare(*op, a, b, env) {
+                    return x;
+                }
                 let na = self.num(a, env);
                 let nb = self.num(b, env);
                 match (na, nb) {
@@ -1086,7 +1616,9 @@ impl Lowerer<'_> {
         let min_len = env.min_len.get(&sv).copied().unwrap_or(0);
         let by_const = r.hi < min_len;
         let by_fact = matches!(idx.kind, ExprKind::Var(iv) if env.lt_len.contains(&(iv, sv)));
-        if by_const || by_fact {
+        // idx = node + c with node - len(s) <= -1 - c.
+        let by_diff = matches!(lin(idx), Some((Some(n), c)) if env.diff_bound(n, Node::Len(sv)).is_some_and(|k| k <= -1 - c));
+        if by_const || by_fact || by_diff {
             self.report.bounds_proved += self.rewriting as u32;
             Some((narrow(i, IntTy::Usize, idx.span), r))
         } else {
@@ -1138,6 +1670,15 @@ impl Lowerer<'_> {
             return env.clone();
         }
         let mut out = env.clone();
+        // A condition that writes through an in-out argument mixes old and
+        // new values of the target: learn nothing from it.
+        let targets = self.inout_targets(cond);
+        if !targets.is_empty() {
+            for t in targets {
+                out.kill(t);
+            }
+            return out;
+        }
         match &cond.kind {
             ExprKind::Lit(Lit::Bool(b)) if *b != truth => return Env::dead(),
             ExprKind::Unary(UnOp::Not, a) => return self.refine(env, a, !truth),
@@ -1165,6 +1706,22 @@ impl Lowerer<'_> {
                     (BinOp::Gt, true) | (BinOp::Le, false) => Rel::Gt,
                     (BinOp::Ge, true) | (BinOp::Lt, false) => Rel::Ge,
                     (BinOp::Eq, true) | (BinOp::Ne, false) => Rel::Eq,
+                    (BinOp::Ne, true) | (BinOp::Eq, false) => {
+                        // `a != k` only trims a range that ends at `k`.
+                        let trim = |r: Range, k: Range| -> (Option<i128>, Option<i128>) {
+                            if k.lo != k.hi {
+                                (None, None)
+                            } else {
+                                (Some(r.lo + (r.lo == k.lo) as i128), Some(r.hi - (r.hi == k.lo) as i128))
+                            }
+                        };
+                        let (alo, ahi) = trim(ra, rb);
+                        let (blo, bhi) = trim(rb, ra);
+                        self.constrain(&mut out, a, alo, ahi);
+                        self.constrain(&mut out, b, blo, bhi);
+                        out.tighten();
+                        return out;
+                    }
                     _ => return out,
                 };
                 // Bounds for each side.
@@ -1177,6 +1734,22 @@ impl Lowerer<'_> {
                 };
                 self.constrain(&mut out, a, a_lo, a_hi);
                 self.constrain(&mut out, b, b_lo, b_hi);
+                if let (Some((Some(na), ca)), Some((Some(nb), cb))) = (lin(a), lin(b)) {
+                    match rel {
+                        Rel::Lt => out.add_diff(na, nb, cb - ca - 1),
+                        Rel::Le => out.add_diff(na, nb, cb - ca),
+                        Rel::Gt => out.add_diff(nb, na, ca - cb - 1),
+                        Rel::Ge => out.add_diff(nb, na, ca - cb),
+                        Rel::Eq => {
+                            out.add_diff(na, nb, cb - ca);
+                            out.add_diff(nb, na, ca - cb);
+                        }
+                    }
+                    out.tighten();
+                    if !out.reachable {
+                        return out;
+                    }
+                }
                 // i < len(s)
                 if let (Some(iv), Some(sv)) = (var_of(a), len_var_of(b)) {
                     if rel == Rel::Lt {
@@ -1239,6 +1812,35 @@ impl Lowerer<'_> {
                 env.min_len.insert(sv, cur.max(lo));
             }
         }
+    }
+}
+
+/// `e` as `node + c` (or a constant `c`), for a value that is an exact
+/// integer: locals, slice lengths, literals, conversions (which keep an
+/// exact integer's value or trap) and `+`/`-` of a constant.
+fn lin(e: &Expr) -> Option<(Option<Node>, i128)> {
+    match &e.kind {
+        ExprKind::Var(v) if matches!(e.ty, Ty::F64 | Ty::Int(_)) => Some((Some(Node::V(*v)), 0)),
+        ExprKind::Len(s) => var_of(s).map(|v| (Some(Node::Len(v)), 0)),
+        ExprKind::Cast(x) if matches!(x.ty, Ty::F64 | Ty::Int(_)) => lin(x),
+        ExprKind::Binary(op @ (BinOp::Add | BinOp::Sub), x, y) => {
+            let (lx, ly) = (lin(x)?, lin(y)?);
+            match (op, lx, ly) {
+                (BinOp::Add, (n, a), (None, b)) | (BinOp::Add, (None, b), (n, a)) => Some((n, a.checked_add(b)?)),
+                (BinOp::Sub, (n, a), (None, b)) => Some((n, a.checked_sub(b)?)),
+                _ => None,
+            }
+        }
+        _ => const_int(e).map(|c| (None, c)),
+    }
+}
+
+/// The local at the root of a place expression (`x`, `x.f.g`).
+fn place_root(e: &Expr) -> Option<VarId> {
+    match &e.kind {
+        ExprKind::Var(v) => Some(*v),
+        ExprKind::Field(b, _) => place_root(b),
+        _ => None,
     }
 }
 

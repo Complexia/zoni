@@ -21,6 +21,20 @@ pub const RUNTIME: &str = include_str!("runtime.h");
 pub struct Unsupported(pub String);
 
 pub fn emit(m: &Module) -> Result<String, Unsupported> {
+    emit_with(m, &std::collections::BTreeSet::new())
+}
+
+/// The run-time checks a trap-freedom proof covers (`zoni_prove`'s trap
+/// obligations: bounds, overflow, division, shifts, conversions, unwraps).
+/// The call-depth check stays: no proof covers it.
+const PROVED_CHECKS: [&str; 6] = ["ZN_OOB", "ZN_OVERFLOW", "ZN_DIV0", "ZN_SHIFT", "ZN_CAST", "ZN_UNWRAP"];
+
+/// Like `emit`, but in the functions of `trap_free`, which a prover has
+/// shown can reach none of the checks in `PROVED_CHECKS`, those checks
+/// become `__builtin_unreachable()`: the C compiler removes them and may use
+/// the fact. If the proof were wrong, that code would have undefined behavior,
+/// so callers must only pass functions proved trap-free.
+pub fn emit_with(m: &Module, trap_free: &std::collections::BTreeSet<FnId>) -> Result<String, Unsupported> {
     let mut e = Emitter { m, types: BTreeMap::new(), type_names: std::collections::HashSet::new(), out: String::new(), tmp: 0, loops: vec![], f: None };
     let mut fns = String::new();
     // Prototypes, so functions may call each other in any order.
@@ -30,9 +44,16 @@ pub fn emit(m: &Module) -> Result<String, Unsupported> {
         let sig = e.signature(f, "")?;
         writeln!(fns, "static {sig};").unwrap();
     }
-    for f in &m.functions {
+    for (i, f) in m.functions.iter().enumerate() {
         e.function(f)?;
-        fns.push_str(&std::mem::take(&mut e.out));
+        let mut code = std::mem::take(&mut e.out);
+        if trap_free.contains(&(i as FnId)) {
+            for k in PROVED_CHECKS {
+                code = code.replace(&format!("zn_trap({k})"), "__builtin_unreachable()");
+            }
+            code.insert_str(0, "/* Proved trap-free: run-time checks omitted. */\n");
+        }
+        fns.push_str(&code);
     }
     let entry = e.entry()?;
     let mut out = String::new();
@@ -56,7 +77,8 @@ struct Emitter<'m> {
     type_names: std::collections::HashSet<String>,
     out: String,
     tmp: u32,
-    loops: Vec<u32>,
+    /// Enclosing loops, innermost last, and whether we are in its step.
+    loops: Vec<(u32, bool)>,
     f: Option<&'m Function>,
 }
 
@@ -273,17 +295,22 @@ impl<'m> Emitter<'m> {
                 let id = self.tmp + 1;
                 self.tmp += 1;
                 let c = self.expr(cond)?;
-                self.loops.push(id);
+                self.loops.push((id, false));
                 let b = self.block(body, d + 1)?;
-                self.loops.pop();
                 // `continue` inside the step starts the next iteration.
-                let st = self.block(step, d + 1)?;
+                self.loops.last_mut().unwrap().1 = true;
+                let st = self.block(step, d + 1);
+                self.loops.pop();
+                let st = st?;
                 format!("{ind}for (;;) {{\n{ind}  if (!({c})) break;\n{b}{ind}  zn_cont_{id}: ;\n{st}{ind}}}\n")
             }
             StmtKind::Break => format!("{ind}break;\n"),
+            // In C, `break` and `continue` in a step act on the innermost
+            // loop, which is the step's own: only a `continue` in a body
+            // needs the jump to the step.
             StmtKind::Continue => match self.loops.last() {
-                Some(id) => format!("{ind}goto zn_cont_{id};\n"),
-                None => format!("{ind}continue;\n"),
+                Some((id, false)) => format!("{ind}goto zn_cont_{id};\n"),
+                _ => format!("{ind}continue;\n"),
             },
             StmtKind::Return(None) => format!("{ind}return 0;\n"),
             StmtKind::Return(Some(e)) => {

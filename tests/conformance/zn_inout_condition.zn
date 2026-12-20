@@ -1,0 +1,19 @@
+// Regression from the sixth adversarial review: `bump(&mut x)` inside a
+// condition changes `x` before the rest of the condition reads it. Facts
+// about the old `x` must not reach the comparison after it.
+fn bump(x: &mut u64) -> bool
+    effects { mutate(x) }
+{
+    x = x + 1
+    true
+}
+
+// `x > 0` is read after `bump` changed `x`, but refined with the old range.
+pub fn f(n: u8) -> bool {
+    let mut x: u64 = 0
+    let mut k: u64 = 0
+    if bump(&mut x) and x > 0 {
+        k = 1
+    }
+    (n as f64) / ((k as f64) + 1.0) > 0.6
+}

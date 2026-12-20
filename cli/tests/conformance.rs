@@ -11,7 +11,7 @@ fn root() -> PathBuf {
 
 fn programs() -> Vec<PathBuf> {
     let mut out = vec![];
-    for dir in ["tests/conformance", "examples/packet", "examples/http", "examples/http/tasks", "examples/ledger", "examples/ledger/mistakes"] {
+    for dir in ["tests/conformance", "examples/packet", "examples/http", "examples/http/tasks", "examples/ledger", "examples/ledger/mistakes", "examples/binary"] {
         for e in std::fs::read_dir(root().join(dir)).unwrap() {
             let p = e.unwrap().path();
             if p.extension().is_some_and(|x| x == "ts" || x == "zn") {
@@ -183,6 +183,39 @@ fn evidence_goes_stale() {
     let (ok, out) = zoni(&["evidence", ev.to_str().unwrap()]);
     assert!(!ok);
     assert!(out.contains("memo_ok") && out.contains("callee `memo_ok` changed"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The C backend omits run-time checks only in functions Z3 proves
+/// trap-free after number lowering, says which, and keeps every check with
+/// `--no-trap-proofs` or where the proof fails.
+#[test]
+fn trap_proofs_omit_checks() {
+    if z3().is_none() || !have("clang") {
+        eprintln!("skipping: needs z3 and clang");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zoni-trap-proofs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("sniff");
+    let exe_s = exe.to_str().unwrap();
+    let (ok, text) = zoni(&["build", "--emit-c", "examples/binary/sniff.ts", "-o", exe_s]);
+    assert!(ok, "{text}");
+    for f in ["looksBinary", "highShare"] {
+        assert!(text.contains(&format!("`{f}`: Z3 proved the lowered code free of traps")), "{text}");
+    }
+    let c = std::fs::read_to_string(exe.with_extension("c")).unwrap();
+    assert!(c.contains("Proved trap-free"), "no proved function in the C");
+    let (ok, text) = zoni(&["build", "--emit-c", "--no-trap-proofs", "examples/binary/sniff.ts", "-o", exe_s]);
+    assert!(ok && !text.contains("Z3 proved"), "{text}");
+    let c = std::fs::read_to_string(exe.with_extension("c")).unwrap();
+    assert!(!c.contains("Proved trap-free") && !c.contains("__builtin_unreachable()"), "checks omitted with --no-trap-proofs");
+    // A reachable trap behind an inlined `while true` callee keeps its check.
+    let (ok, text) = zoni(&["build", "tests/soundness/inline_loop_result.zn", "-o", exe_s]);
+    assert!(ok, "{text}");
+    assert!(!text.contains("`readSeven`: Z3 proved") && !text.contains("`readFar`: Z3 proved"), "{text}");
+    let out = Command::new(&exe).args(["readSeven", "hex:01"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("trap"), "readSeven did not trap: {out:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
