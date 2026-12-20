@@ -26,6 +26,8 @@ pub struct Translated {
     pub from_core: usize,
     /// Core `ensures` clauses with no translation.
     pub untranslated: usize,
+    /// Why there are no clauses at all, if that is not just a missing contract.
+    pub why_none: Option<String>,
 }
 
 pub fn ensures(m: &Module, f: &Function) -> Translated {
@@ -36,7 +38,9 @@ pub fn ensures(m: &Module, f: &Function) -> Translated {
         t.entry = true;
         match t.clause(r) {
             Some(p) => reqs.push(p),
-            None => return Translated { untranslated: c.ensures.len(), ..Default::default() },
+            None => {
+                return Translated { untranslated: c.ensures.len(), why_none: Some("a `requires` has no Rattle translation".into()), ..Default::default() };
+            }
         }
     }
     let mut out = vec![];
@@ -60,7 +64,8 @@ pub fn ensures(m: &Module, f: &Function) -> Translated {
             None => skipped += usize::from(k < c.ensures.len()),
         }
     }
-    Translated { clauses: out, from_core, untranslated: skipped }
+    let why_none = (out.is_empty() && !c.ensures.is_empty()).then(|| "no `ensures` clause has a Rattle translation".to_string());
+    Translated { clauses: out, from_core, untranslated: skipped, why_none }
 }
 
 struct Tr<'m> {
@@ -139,8 +144,18 @@ impl<'m> Tr<'m> {
             ExprKind::Intrinsic(Intrinsic::Unwrap, a) => {
                 let (key, d) = self.term(&a[0])?;
                 let (some, u) = self.split.get(&key)?.clone();
+                if some {
+                    return Some((u, d));
+                }
                 // `unwrap` of `None` traps: the clause is not defined there.
-                Some(if some { (u, d) } else { ("0".into(), BOT.into()) })
+                // The stand-in only has to have the payload's type.
+                let dummy = match &e.ty {
+                    Ty::Bool => "false",
+                    Ty::Int(t) if t.signed() => "pos 0",
+                    Ty::Int(_) => "0",
+                    _ => return None,
+                };
+                Some((dummy.into(), BOT.into()))
             }
             _ => None,
         }

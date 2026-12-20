@@ -238,12 +238,15 @@ fn rattle_proves_contracts() {
     let out_dir = std::env::temp_dir().join(format!("zoni-rattle-contracts-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&out_dir);
     let cases = [
-        ("examples/ledger/transfer.zn", "`transfer`: Rattle proved 6 ensures clause(s)"),
-        ("examples/ledger/mistakes/omitted-credit.zn", "`transfer`: Rattle did not prove"),
-        ("examples/ledger/mistakes/rejects-all.zn", "`transfer`: Rattle did not prove"),
-        ("examples/ledger/mistakes/allocating-helper.zn", "`transfer`: Rattle did not prove"),
+        ("examples/ledger/transfer.zn", "`transfer`: Rattle proved 6 ensures clause(s) (1 implied by the declaration)"),
+        ("examples/ledger/mistakes/omitted-credit.zn", "`transfer`: 6 ensures clause(s) (1 implied by the declaration) left out"),
+        ("examples/ledger/mistakes/rejects-all.zn", "`transfer`: 6 ensures clause(s) (1 implied by the declaration) left out"),
+        ("examples/ledger/mistakes/allocating-helper.zn", "`transfer`: 6 ensures clause(s) (1 implied by the declaration) left out"),
         // `result.unwrap() == 0` on `None` and a narrowing cast are not defined.
-        ("tests/soundness/contract_well_defined.zn", "`f`: Rattle did not prove"),
+        ("tests/soundness/contract_well_defined.zn", "`f`: 1 ensures clause(s) left out"),
+        ("tests/rattle/contracts.zn", "`ob`: Rattle proved 1 ensures clause(s)"),
+        ("tests/rattle/contracts.zn", "`oi`: Rattle proved 1 ensures clause(s)"),
+        ("tests/rattle/contracts.zn", "`wrong`: 1 ensures clause(s) and `result == body` left out"),
     ];
     for (file, want) in cases {
         let out = Command::new(env!("CARGO_BIN_EXE_zoni"))

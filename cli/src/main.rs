@@ -679,6 +679,11 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
         }
         std::fs::write(&p, text).map_err(|e| format!("cannot write {}: {e}", p.display()))
     };
+    // Builds share the module, so one at a time: from writing the crate to
+    // copying the executable, under an exclusive lock.
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let lock = std::fs::File::create(dir.join(".lock")).map_err(|e| format!("cannot create the build lock: {e}"))?;
+    lock.lock().map_err(|e| format!("cannot take the build lock: {e}"))?;
     w("MODULE.bazel", format!("bazel_dep(name = \"rattle\")\nlocal_path_override(module_name = \"rattle\", path = {:?})\n", root.display().to_string()))?;
     w(".bazelversion", std::fs::read_to_string(root.join(".bazelversion")).unwrap_or_else(|_| "9.3.1\n".into()))?;
     w(".bazelrc", "build --incompatible_strict_action_env\nbuild --sandbox_default_allow_network=false\n".into())?;
@@ -696,9 +701,10 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
     let with_contract: Vec<&zoni_core::Function> =
         module.functions.iter().filter(|f| !zoni_backend_rattle::contract_clauses(&module, f).is_empty()).collect();
     let mut skip = std::collections::BTreeSet::new();
-    loop {
+    let mut rejected = false;
+    let rt = loop {
         let rt = zoni_backend_rattle::emit_with(&module, zoni_backend_rattle::Flavor::Rattle, Some(&skip)).map_err(|e| format!("error: {}", e.0))?;
-        w("src/main.rt", rt)?;
+        w("src/main.rt", rt.clone())?;
         let out = std::process::Command::new(&bazel)
             .args(["build", "//:prog", "--noshow_progress"])
             .current_dir(&dir)
@@ -708,7 +714,7 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
             .and_then(|c| c.wait_with_output())
             .map_err(|e| format!("cannot run {}: {e}", bazel.to_string_lossy()))?;
         if out.status.success() {
-            break;
+            break rt;
         }
         let err = String::from_utf8_lossy(&out.stderr);
         if std::env::var_os("ZONI_RATTLE_DEBUG").is_some() {
@@ -720,23 +726,44 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
             .map(|f| f.name.clone())
             .collect();
         if failed.is_empty() {
-            eprint!("{err}");
-            return Err(format!("the proved Rattle build failed (see above; the crate is {})", dir.join("src/main.rt").display()));
+            // Not an unproved goal (a translated clause that does not type
+            // check, say): build once more with no contracts at all.
+            let all: std::collections::BTreeSet<String> = with_contract.iter().map(|f| f.name.clone()).collect();
+            if all.is_subset(&skip) {
+                eprint!("{err}");
+                return Err(format!("the proved Rattle build failed (see above; the crate is {})", dir.join("src/main.rt").display()));
+            }
+            rejected = true;
+            skip = all;
+            continue;
         }
         skip.extend(failed);
+    };
+    // What Bazel proved is what this build wrote.
+    if std::fs::read_to_string(dir.join("src/main.rt")).ok().as_deref() != Some(rt.as_str()) {
+        return Err(format!("{} changed during the build; build again", dir.join("src/main.rt").display()));
     }
     if !quiet {
-        for f in &with_contract {
+        for f in module.functions.iter().filter(|f| !f.contract.ensures.is_empty() || !zoni_backend_rattle::contract_clauses(&module, f).is_empty()) {
             let t = zoni_backend_rattle::contract(&module, f);
+            if t.clauses.is_empty() {
+                eprintln!("  `{}`: contract not stated to Rattle: {}", f.name, t.why_none.unwrap_or_default());
+                continue;
+            }
             let derived = t.clauses.len() - t.from_core;
             let what = match (t.from_core, derived) {
                 (n, 0) => format!("{n} ensures clause(s)"),
                 (0, _) => "`result == body`".to_string(),
                 (n, _) => format!("{n} ensures clause(s) and `result == body`"),
             };
+            let what = match t.from_core {
+                n if n > 0 && f.contract.implied > 0 => format!("{what} ({} implied by the declaration)", f.contract.implied),
+                _ => what,
+            };
             let rest = if t.untranslated > 0 { format!("; {} clause(s) have no Rattle translation", t.untranslated) } else { String::new() };
             if skip.contains(&f.name) {
-                eprintln!("  `{}`: Rattle did not prove {what}, so they are left out (`zoni prove` checks the contract on Core){rest}", f.name);
+                let why = if rejected { "Rattle rejected the translated clauses" } else { "Rattle could not prove all of them" };
+                eprintln!("  `{}`: {what} left out, since {why} (`zoni prove` checks the contract on Core){rest}", f.name);
             } else {
                 eprintln!("  `{}`: Rattle proved {what} about the compiled code{rest}", f.name);
             }

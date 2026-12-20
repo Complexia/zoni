@@ -1,0 +1,14 @@
+// Shifts of every width: the amount is a u32 whatever the shifted type, and
+// an amount at or past the width traps (third review, journal E16).
+
+pub fn shl8(x: u8, n: u32) -> u8 {
+    x << n
+}
+
+pub fn shr16(x: i16, n: u32) -> i16 {
+    x >> n
+}
+
+pub fn shl64(x: u64, n: u32) -> u64 {
+    x << n
+}

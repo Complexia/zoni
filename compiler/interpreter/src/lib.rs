@@ -99,6 +99,9 @@ pub enum TrapKind {
     RequiresViolated,
     /// An `ensures` clause was false on return (contract checking only).
     EnsuresViolated,
+    /// Contract arithmetic went past 128 bits, so the clause is undecided
+    /// here (contract checking only).
+    ContractTooLarge,
     /// A loop invariant was false on entry to the loop (contract checking only).
     InvariantEntryViolated,
     /// A loop invariant was false at the loop head after an iteration
@@ -119,6 +122,7 @@ impl TrapKind {
             TrapKind::FuelExhausted => "step limit exceeded",
             TrapKind::RequiresViolated => "precondition violated",
             TrapKind::EnsuresViolated => "postcondition violated",
+            TrapKind::ContractTooLarge => "contract arithmetic beyond 128 bits (not checked)",
             TrapKind::InvariantEntryViolated => "loop invariant false on entry",
             TrapKind::InvariantViolated => "loop invariant not preserved",
         }
@@ -325,9 +329,12 @@ impl<'m> Interpreter<'m> {
 
     fn int_result(&self, frame: &Frame, t: IntTy, v: Option<i128>, span: Span) -> R<Value> {
         if self.math {
-            if let Some(v) = v {
-                return Ok(Value::Int(v));
-            }
+            return match v {
+                Some(v) => Ok(Value::Int(v)),
+                // Contract arithmetic is mathematical; past 128 bits this
+                // interpreter cannot decide the clause (it is not a trap).
+                None => self.trap(frame, TrapKind::ContractTooLarge, span),
+            };
         }
         match v {
             Some(v) if t.contains(v) => Ok(Value::Int(v)),

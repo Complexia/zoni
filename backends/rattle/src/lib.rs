@@ -106,7 +106,12 @@ pub fn contract_clauses(m: &Module, f: &Function) -> Vec<String> {
 
 /// `contract_clauses`, with counts for a report.
 pub fn contract(m: &Module, f: &Function) -> contracts::Translated {
-    if has_loop(&f.body) { Default::default() } else { contracts::ensures(m, f) }
+    if has_loop(&f.body) {
+        let why_none = (!f.contract.ensures.is_empty()).then(|| "it has a loop (Rattle would need its invariants as AnTT proofs)".to_string());
+        contracts::Translated { untranslated: f.contract.ensures.len(), why_none, ..Default::default() }
+    } else {
+        contracts::ensures(m, f)
+    }
 }
 
 fn has_loop(b: &Block) -> bool {
@@ -440,6 +445,8 @@ impl<'m> Emitter<'m> {
         let Ty::Int(t) = a.ty else { return Err(Unsupported(format!("`{sym}` on {}", a.ty))) };
         let bits = t.bits();
         let tn = t.name();
+        // A shift amount has its own type (Core's is `u32`).
+        let sn = if let Ty::Int(u) = b.ty { u.name() } else { tn };
         self.ordered(&[a, b], |n| {
             let (x, y) = (&n[0], &n[1]);
             match op {
@@ -453,7 +460,7 @@ impl<'m> Emitter<'m> {
                 BinOp::BitXor => format!("({x} ^ {y})"),
                 BinOp::Shl | BinOp::Shr => {
                     let f = if op == BinOp::Shl { "wrapping_shl" } else { "wrapping_shr" };
-                    format!("if {y} < (0 as {tn}) || {y} >= ({bits} as {tn}) {{ return Err(Trap::Shift); }} else {{ {x}.{f}({y} as u32) }}")
+                    format!("if {y} < (0 as {sn}) || {y} >= ({bits} as {sn}) {{ return Err(Trap::Shift); }} else {{ {x}.{f}({y} as u32) }}")
                 }
                 _ => unreachable!(),
             }

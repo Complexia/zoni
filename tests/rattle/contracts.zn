@@ -1,0 +1,23 @@
+// Contracts stated to Rattle (third review, journal E16). Each true one is
+// proved about the compiled code; the false one is left out.
+
+// A guarded unwrap of an Option<bool> or Option<i32>: the stand-in for
+// `unwrap` on `None` has the payload's type.
+pub fn ob(x: Option<bool>) -> bool
+    ensures x.is_none() or (x.unwrap() == result)
+{
+    x.unwrap_or(false)
+}
+
+pub fn oi(x: Option<i32>) -> i32
+    ensures x.is_none() or (x.unwrap() == result)
+{
+    x.unwrap_or(0)
+}
+
+// False: never reported as proved.
+pub fn wrong(x: u32) -> u32
+    ensures result == 1
+{
+    0
+}

@@ -303,3 +303,29 @@ Across the soundness tests, no clause that Z3 refutes is proved by Rattle.
 **A bug the cross-check caught.** The first translation treated `unwrap` of `None` and narrowing casts as total. Rattle then "proved" `result.unwrap() == 0` for a function that returns `None`. Comparing Rattle's verdicts with Z3's on the soundness suite exposed this before it shipped. Definedness is now translated explicitly.
 
 **Trust.** A clause Rattle proves is a theorem about the machine code, against Rattle's model, with Rattle's trusted base. Its meaning as the Core clause rests on the translator in `contracts.rs`, which is about 300 lines, tested but not verified. Two independent checkers that agree, Z3 on Core and AnTT on the compiled code, make a translation or encoding bug in either less likely to go unnoticed.
+
+## 2026-12-20 · E16: Third adversarial review (the Rattle backend)
+
+**Setup.** A fresh agent attacked the claim that "Rattle proved a function's contract" means its Core contract holds. It wrote 31 false contracts, covering:
+- Option splits and short-circuit `unwrap`;
+- signed values and exact subtraction;
+- `old` against new on `&mut`, and `requires` that read entry values;
+- struct fields, casts, slice lengths and `bool` equality;
+- library edge cases;
+- callers that rely on a callee's conditional `ensures`;
+- recursion and dead functions.
+
+Rattle proved none of the 31. The tactic is strong enough for these shapes: the 11 true versions were all proved. The translation itself held up. What failed was the plumbing around it:
+
+| Finding | Fix |
+| --- | --- |
+| **Two concurrent proved builds shared the cached Bazel module.** A false contract was reported as proved, and the user got the other program's executable | An exclusive file lock covers the whole write, build and copy sequence. After the build, zoni checks that the crate Bazel built is the one it wrote |
+| A guarded `unwrap` of an `Option<bool>` or `Option<i32>` emitted a `0` stand-in of the wrong type, which failed the whole build | The stand-in has the payload's type. A struct payload is not translated. A build that fails for any reason other than unproved goals is retried with no contracts |
+| Shifts of types other than `u32` did not compile with `rustc` or Rattle | The range check uses the amount's type (`tests/conformance/zn_shifts.zn`) |
+| Functions whose contracts were not translated were missing from the report | Every function with a contract gets a line: proved, left out (and why), or not stated, because of a loop or an untranslated `requires` or `ensures` |
+| The report said "did not prove N clauses" when one failed, and counted declaration-implied clauses as written | "N clause(s) left out, since Rattle could not prove all of them", with implied clauses called out |
+| The interpreter's contract checking trapped with "overflow" on mathematical arithmetic past 128 bits, while Z3 and Rattle proved the clause | The trap is now "contract arithmetic beyond 128 bits (not checked)", which is undecided rather than false |
+
+Regression tests: `tests/rattle/contracts.zn` and the `rattle_proves_contracts` test (run when `ZONI_RATTLE` and `ZONI_BAZEL` are set), plus `zn_shifts.zn` in the conformance set.
+
+**Lesson.** The proof checkers were sound; the build orchestration was not. A claim about an artifact is only as good as the link between the report and the bytes that were checked. Locking and re-reading the checked crate close that gap for concurrent builds on one machine.
