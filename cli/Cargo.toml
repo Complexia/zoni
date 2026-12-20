@@ -14,4 +14,5 @@ zoni-core.workspace = true
 zoni-interp.workspace = true
 zoni-ts.workspace = true
 zoni-codegen.workspace = true
+zoni-backend-c.workspace = true
 clap.workspace = true

@@ -42,6 +42,30 @@ enum Cmd {
         /// Skip Node (for machines without it).
         #[arg(long)]
         no_node: bool,
+        /// Also build and compare the native executable (C backend).
+        #[arg(long)]
+        native: bool,
+    },
+    /// Compile the native functions to a standalone executable.
+    ///
+    /// The executable runs one call (`./out readLength hex:ffffffff`) or a
+    /// batch of `function<TAB>args` lines from stdin. It contains no
+    /// JavaScript engine.
+    Build {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Skip proof-justified number lowering.
+        #[arg(long)]
+        no_lower: bool,
+        /// Write the generated C next to the executable.
+        #[arg(long)]
+        emit_c: bool,
+        /// C compiler to use.
+        #[arg(long, default_value = "clang")]
+        cc: String,
+        #[arg(long, default_value = "-O2")]
+        opt: String,
     },
     /// Run a native function in the reference interpreter.
     ///
@@ -108,7 +132,21 @@ fn real_main() -> ExitCode {
             print!("{}", zoni_core::print::module_to_string(&module));
             ExitCode::SUCCESS
         }
-        Cmd::Diff { file, cases, seed, no_node } => {
+        Cmd::Build { file, output, no_lower, emit_c, cc, opt } => {
+            let Some(src) = load(&file) else { return ExitCode::from(2) };
+            let output = output.unwrap_or_else(|| file.with_extension(""));
+            match build_native(&src, !no_lower, &output, emit_c, &cc, &opt) {
+                Ok(()) => {
+                    eprintln!("built {}", output.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Cmd::Diff { file, cases, seed, no_node, native } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
             let out = zoni_ts::lower(&src);
             report(&src, &out.diagnostics, false);
@@ -128,6 +166,16 @@ fn real_main() -> ExitCode {
             }
             engines.push(Box::new(diff::Interp { label: "core", module: &out.module }));
             engines.push(Box::new(diff::Interp { label: "lowered", module: &lowered }));
+            let tmp = std::env::temp_dir().join(format!("zoni-diff-{}", std::process::id()));
+            if native {
+                let exe = tmp.join("native");
+                let _ = std::fs::create_dir_all(&tmp);
+                if let Err(e) = build_native(&src, true, &exe, false, "clang", "-O2") {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+                engines.push(Box::new(diff::Process { label: "native".into(), program: exe, args: vec![] }));
+            }
             match diff::compare(&mut engines, &cs) {
                 Ok(ms) => {
                     for m in &ms {
@@ -186,6 +234,40 @@ fn real_main() -> ExitCode {
             }
         }
     }
+}
+
+/// TypeScript -> Core -> (lowered) Core -> C -> executable.
+fn build_native(src: &SourceFile, lower: bool, output: &std::path::Path, emit_c: bool, cc: &str, opt: &str) -> Result<(), String> {
+    let out = zoni_ts::lower(src);
+    if out.has_errors() {
+        let mut s = String::new();
+        for d in &out.diagnostics {
+            s.push_str(&d.render(src));
+        }
+        return Err(s);
+    }
+    let module = if lower { zoni_codegen::numbers::lower_numbers(&out.module).0 } else { out.module };
+    let diags = zoni_core::check::check_module(&module);
+    if !diags.is_empty() {
+        return Err(diags.iter().map(|d| d.render(src)).collect());
+    }
+    let c = zoni_backend_c::emit(&module).map_err(|e| format!("error: {}", e.0))?;
+    let c_path = output.with_extension("c");
+    std::fs::write(&c_path, &c).map_err(|e| format!("cannot write {}: {e}", c_path.display()))?;
+    let status = std::process::Command::new(cc)
+        .args([opt, "-std=gnu11", "-fwrapv", "-w", "-o"])
+        .arg(output)
+        .arg(&c_path)
+        .arg("-lm")
+        .status()
+        .map_err(|e| format!("cannot run {cc}: {e}"))?;
+    if !emit_c {
+        let _ = std::fs::remove_file(&c_path);
+    }
+    if !status.success() {
+        return Err(format!("{cc} failed with {status}"));
+    }
+    Ok(())
 }
 
 fn load(path: &PathBuf) -> Option<SourceFile> {

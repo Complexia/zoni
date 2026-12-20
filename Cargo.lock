@@ -929,10 +929,18 @@ name = "zoni"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "zoni-backend-c",
  "zoni-codegen",
  "zoni-core",
  "zoni-interp",
  "zoni-ts",
+]
+
+[[package]]
+name = "zoni-backend-c"
+version = "0.0.1"
+dependencies = [
+ "zoni-core",
 ]
 
 [[package]]

@@ -1,0 +1,92 @@
+# Zoni Core specification (v0)
+
+Zoni Core is the language every frontend lowers into and every backend consumes. This document is normative. The reference interpreter (`compiler/interpreter`) is its executable form. When they disagree, the disagreement is a bug in one of them, and the conformance suite should grow a case that exposes it.
+
+## Values and types
+
+| Type | Values |
+| --- | --- |
+| `()` | The unit value |
+| `bool` | `true`, `false` |
+| `u8` `u16` `u32` `u64` `usize` `i8` `i16` `i32` `i64` | Mathematical integers in the type's range. `usize` is 64 bits on every supported target |
+| `f64` | IEEE 754 binary64, including `-0`, infinities and NaN |
+| `&[T]` | A borrowed, read-only view of a sequence of `T` |
+| `Vec<T>` | An owned heap buffer. Creating one is an allocation |
+| `Option<T>` | `None` or `Some(v)` |
+| struct | A record of named fields (reserved, not yet produced by a frontend) |
+
+**Slice invariant.** A slice holds at most 2^53 − 1 elements (the ECMAScript limit for typed arrays). Backends may rely on this, for example to convert a length to `i64` without a check.
+
+## Functions and statements
+
+A function has typed parameters, a return type, a set of locals, and a body. Every local is bound exactly once by `let` (or by a let-expression) before use. A local is mutable only if declared so. A function whose return type is not `()` must not reach the end of its body. The checker (`compiler/core/src/check.rs`) rejects such functions conservatively.
+
+| Statement | Meaning |
+| --- | --- |
+| `let x = e` | Evaluate `e` and bind `x` |
+| `x = e` | Evaluate `e` and update the mutable local `x` |
+| `if c { A } else { B }` | Evaluate `c`, then run one block |
+| `while c { B } step { S }` | Loop: evaluate `c`, stop if false, run `B` then `S`. `continue` in `B` jumps to `S`. `break` in `B` or `S` leaves the loop |
+| `return e` | Leave the function with `e` |
+
+## Evaluation order
+
+Every operand is evaluated left to right, exactly once, before the operation (except `&&`, `||` and `if c { a } else { b }`, which evaluate only what they need). Call arguments are evaluated left to right before the call. Intrinsic arguments are all evaluated before the intrinsic runs.
+
+## Traps
+
+A trap ends the program's current top-level call with a reported reason and location. Traps are the only failure mode. There are no exceptions.
+
+| Trap | Raised by |
+| --- | --- |
+| arithmetic overflow | `+ - *` and unary `-` on integers when the result is out of range, and `MIN / -1` |
+| division by zero | integer `/` and `%` with a zero divisor |
+| index out of bounds | `s[i]` with `i >= len(s)`, and `subslice` outside the view |
+| shift amount too large | `<<`, `>>` with an amount outside `[0, bits)` |
+| unwrap of None | `unwrap(None)` |
+| value does not fit the target type | a checked numeric cast whose value is out of range or not integral |
+| call depth limit exceeded | resource exhaustion (the limit is an implementation parameter) |
+
+## Operations
+
+**Integers.** Arithmetic is exact and checked. `/` truncates toward zero and `%` takes the sign of the dividend. Bitwise `& | ^ ~` work on the two's complement representation. `<<` discards bits shifted out. `>>` is arithmetic on signed types and logical on unsigned types. Wrapping and saturating forms are intrinsics.
+
+**f64.** IEEE 754 binary64 with round-to-nearest-even. `%` is `fmod` (the result has the sign of the dividend). Comparisons are IEEE: NaN is unordered and `-0 == +0`.
+
+**Casts** (`e as T`): integer to integer is checked. Integer to f64 rounds to nearest, which is exact for magnitudes up to 2^53. f64 to integer is checked: the value must be integral and in range. f64 to f64 is the identity.
+
+**Slices.** `len(s)` is a `usize`. `s[i]` traps out of bounds and `s.get(i)` returns an `Option`.
+
+**Let-expressions.** `{ let x = a; b }` binds `x` to `a` for the evaluation of `b`.
+
+## Intrinsics
+
+| Intrinsic | Signature | Meaning |
+| --- | --- | --- |
+| `js_index` | `(&[T], f64) -> Option<T>` | ECMAScript integer-indexed get. `Some` iff the index is finite, integral and in `[0, len)`. `-0` reads element 0 |
+| `js_to_number` | `(Option<int>) -> f64` | `None` gives NaN. `Some(v)` gives `v` |
+| `js_to_int32` | `(f64) -> i32` | ECMA-262 ToInt32: NaN and infinities give 0, otherwise truncate and reduce modulo 2^32 |
+| `js_to_uint32` | `(f64) -> u32` | ECMA-262 ToUint32 |
+| `wrapping_add/sub/mul` | `(int, int) -> int` | Exact result reduced modulo 2^bits |
+| `wrapping_shl/shr` | `(int, u32) -> int` | Shift by `amount mod bits` |
+| `saturating_add/sub` | `(int, int) -> int` | Exact result clamped to the type's range |
+| `is_some`, `unwrap`, `unwrap_or` | | Option access. `unwrap(None)` traps |
+| `to_vec` | `(&[T]) -> Vec<T>` | Copy into a new heap buffer. **Allocation** |
+| `as_slice` | `(Vec<T>) -> &[T]` | Borrow a buffer. No copy |
+| `subslice` | `(&[T], usize, usize) -> &[T]` | `[lo, hi)`. Traps unless `lo <= hi <= len` |
+| `js_subarray` | `(&[T], f64, f64) -> &[T]` | ECMAScript `subarray` clamping (relative indices, NaN as 0). No copy |
+| `ascii_lower` | `(u8) -> u8` | Maps `A`–`Z` to `a`–`z` |
+| `f64_floor/trunc/abs` | `(f64) -> f64` | `Math.floor`, `Math.trunc`, `Math.abs` |
+| `f64_min/max` | `(f64, f64) -> f64` | `Math.min`/`Math.max` of two numbers: NaN-propagating, and `-0 < +0` |
+
+## Effects
+
+The inferred effect set of a function is the union of its body's effects and its callees' effects. In v0 there are two effects. `alloc` covers `to_vec`. `panic` covers any reachable trap other than resource exhaustion. See `compiler/verification`.
+
+## Display
+
+Results are shown the way JavaScript's `String(v)` would show the corresponding TypeScript value: `Number::toString(10)` for f64 (shortest round-trip digits, with ties going to the even digit), decimal for integers, `true`/`false`, and `undefined` for `None` and `()`.
+
+## Versioning
+
+This is Core v0. Any change to the meaning of an existing operation is a new version, recorded in `docs/JOURNAL.md`, with conformance cases that distinguish the old and new behavior.

@@ -183,6 +183,8 @@ struct Scope {
     /// Names declared later in this block: using one now is a TDZ error in
     /// JavaScript, so we reject it rather than resolve to an outer binding.
     pending: HashSet<String>,
+    /// Names whose declaration failed: uses are not reported again.
+    poisoned: HashSet<String>,
 }
 
 struct FnCx {
@@ -375,6 +377,17 @@ impl Lowerer<'_> {
                 None => {
                     cx.pre.clear();
                     ok = false;
+                    if let Statement::VariableDeclaration(d) = s {
+                        let scope = cx.scopes.last_mut().unwrap();
+                        for decl in &d.declarations {
+                            if let ast::BindingPattern::BindingIdentifier(id) = &decl.id {
+                                let n = id.name.as_str().to_string();
+                                if scope.pending.remove(&n) {
+                                    scope.poisoned.insert(n);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -652,6 +665,9 @@ impl Lowerer<'_> {
 
     fn lookup(&mut self, cx: &FnCx, name: &str, span: oxc_span::Span) -> Option<Binding> {
         for scope in cx.scopes.iter().rev() {
+            if scope.poisoned.contains(name) && !scope.names.contains_key(name) {
+                return None;
+            }
             if scope.pending.contains(name) {
                 self.err(codes::TDZ, span, format!("`{name}` is used before its declaration"))?;
             }

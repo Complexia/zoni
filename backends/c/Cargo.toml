@@ -1,0 +1,9 @@
+[package]
+name = "zoni-backend-c"
+description = "Unverified C backend for Zoni Core (compiled with Clang/LLVM)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zoni-core.workspace = true
