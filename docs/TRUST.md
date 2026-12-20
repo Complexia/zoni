@@ -8,6 +8,9 @@ Every claim Zoni makes is labeled **proved**, **checked at run time**, **tested*
 | TypeScript → Core translation | Tested | Differential tests against Node 26 (`zoni diff`). No proof yet |
 | Core well-formedness | Checked | `compiler/core/src/check.rs` re-validates every module, independently of the frontend |
 | Number lowering (f64 → i64, unchecked reads) | Tested | Interval analysis. Differential tests compare lowered and original Core. On the Rattle path, Rattle re-proves every bound the lowered code relies on |
+| `.zn` parsing and lowering | Tested | Conformance and rejection suites. Ownership and borrow rules are enforced by the frontend; Core re-checks borrow shapes at calls |
+| SMT proofs (`zoni prove`, Z3 5.5.0) | Proved, relative to the encoding | Symbolic execution of Core over mathematical integers (`compiler/prove`). Z3 and the encoding are trusted. Callee contracts are assumed at call sites and proved separately. Every refutation is replayed in the reference interpreter before it is reported as a bug. Encoding gaps: `f64`, slices of non-integers |
+| Evidence freshness | Checked | `zoni evidence` compares fingerprints of each function's Core and its transitive callees with the saved ones |
 | C backend | Tested | Unverified. Checked arithmetic and bounds are kept unless the type makes them redundant |
 | Clang/LLVM | Assumed | |
 | Rattle backend | Planned | Rattle proves memory safety, absence of overflow and bounds violations, and the generated contracts against its x86-64 model. Its frontend (`.rt` → MIR) is trusted (see Rattle's threat model) |

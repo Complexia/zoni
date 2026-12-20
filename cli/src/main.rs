@@ -51,6 +51,20 @@ enum Cmd {
         file: PathBuf,
         #[arg(long)]
         json: bool,
+        /// Save the evidence, fingerprinted, to this file.
+        #[arg(long)]
+        save: Option<PathBuf>,
+    },
+    /// Check whether saved evidence still describes the code.
+    ///
+    /// Evidence is tied to a fingerprint of each function's Core and of
+    /// everything it calls. Editing a function, or any callee, makes its
+    /// saved claims stale. Exits non-zero when anything is stale.
+    Evidence {
+        /// A file written by `zoni verify --save`.
+        evidence: PathBuf,
+        /// The source to compare with (defaults to the one recorded).
+        file: Option<PathBuf>,
     },
     /// Compile the native functions to a standalone executable.
     ///
@@ -159,7 +173,7 @@ fn real_main() -> ExitCode {
             print!("{}", zoni_core::print::module_to_string(&module));
             ExitCode::SUCCESS
         }
-        Cmd::Verify { file, json } => {
+        Cmd::Verify { file, json, save } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
             let out = frontend(&src);
             report(&src, &out.diagnostics, json);
@@ -200,6 +214,23 @@ fn real_main() -> ExitCode {
                 print!("{}", zoni_verify::report::render(&ev));
             }
             let violated = ev.iter().any(|f| f.claims.iter().any(|c| c.status == zoni_verify::report::Status::Violated));
+            if let Some(path) = save {
+                let fps = zoni_verify::evidence::fingerprints(&out.module);
+                let claims: serde_json::Value = serde_json::from_str(&zoni_verify::report::to_json(&ev)).unwrap_or_default();
+                let fns: Vec<serde_json::Value> = fps
+                    .iter()
+                    .map(|fp| {
+                        let c = claims.as_array().and_then(|a| a.iter().find(|x| x["function"] == fp.name.as_str())).map(|x| x["claims"].clone()).unwrap_or_default();
+                        serde_json::json!({"function": fp.name, "own": fp.own, "deep": fp.deep, "deps": fp.deps, "claims": c})
+                    })
+                    .collect();
+                let doc = serde_json::json!({"zoni_evidence": 1, "file": file.display().to_string(), "functions": fns});
+                if let Err(e) = std::fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()) {
+                    eprintln!("error: cannot write {}: {e}", path.display());
+                    return ExitCode::from(2);
+                }
+                eprintln!("saved evidence for {} functions to {}", fps.len(), path.display());
+            }
             if violated || diags.iter().any(|d| d.is_error()) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
         Cmd::Build { file, output, no_lower, emit_c, cc, opt } => {
@@ -262,6 +293,59 @@ fn real_main() -> ExitCode {
                     eprintln!("error: {e}");
                     ExitCode::FAILURE
                 }
+            }
+        }
+        Cmd::Evidence { evidence, file } => {
+            let text = match std::fs::read_to_string(&evidence) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("error: cannot read {}: {e}", evidence.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let doc: serde_json::Value = match serde_json::from_str(&text) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("error: {} is not an evidence file: {e}", evidence.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let file = file.unwrap_or_else(|| PathBuf::from(doc["file"].as_str().unwrap_or("")));
+            let Some(src) = load(&file) else { return ExitCode::from(2) };
+            let out = frontend(&src);
+            if out.has_errors() {
+                report(&src, &out.diagnostics, false);
+                println!("all evidence for {} is stale: the file no longer compiles", file.display());
+                return ExitCode::FAILURE;
+            }
+            let saved: Vec<(String, String, String)> = doc["functions"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|f| (f["function"].as_str().unwrap_or("").to_string(), f["own"].as_str().unwrap_or("").to_string(), f["deep"].as_str().unwrap_or("").to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut stale = 0;
+            for (name, st) in zoni_verify::evidence::freshness(&saved, &out.module) {
+                use zoni_verify::evidence::Freshness;
+                let what = match &st {
+                    Freshness::Current => "current".to_string(),
+                    Freshness::Changed => format!("STALE    `{name}` changed since the evidence was produced"),
+                    Freshness::CalleeChanged(cs) => format!("STALE    callee {} changed", cs.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ")),
+                    Freshness::Removed => format!("STALE    `{name}` no longer exists"),
+                };
+                if st != Freshness::Current {
+                    stale += 1;
+                }
+                println!("  {name:<24} {what}");
+            }
+            if stale > 0 {
+                println!("{stale} of {} functions have stale evidence; rerun `zoni verify --save`", saved.len());
+                ExitCode::FAILURE
+            } else {
+                println!("all evidence is current");
+                ExitCode::SUCCESS
             }
         }
         Cmd::Prove { file, function, json, smt, timeout } => {
@@ -412,12 +496,16 @@ fn prove_summaries(m: &zoni_core::Module) -> (Vec<zoni_verify::report::ProofSumm
         }
         for o in &p.obligations {
             match &o.status {
-                zoni_prove::Status::Refuted { args, replay } => diags.push(
-                    Diagnostic::error("ZP0001", o.span, format!("`{}` can fail: {} is not guaranteed", p.name, o.kind.describe().trim_end_matches(" holds")))
+                zoni_prove::Status::Refuted { args, replay } => {
+                    let mut d = Diagnostic::error("ZP0001", o.span, format!("`{}` can fail: {} is not guaranteed", p.name, o.kind.describe().trim_end_matches(" holds")))
                         .with_note(format!("counterexample: {}", args.join(", ")))
-                        .with_note(format!("replayed in the interpreter: {replay}"))
-                        .with_help("fix the code, or the contract if it states the wrong thing; `zoni prove` lists every obligation"),
-                ),
+                        .with_note(format!("replayed in the interpreter: {replay}"));
+                    if let Some(at) = replay.at {
+                        let what = if replay.returned.is_some() { "the `return` that ran" } else { "where it failed" };
+                        d = d.with_label(at, what);
+                    }
+                    diags.push(d.with_help("fix the code, or the contract if it states the wrong thing; `zoni prove` lists every obligation"));
+                }
                 zoni_prove::Status::Unproved { args, note } => diags.push(
                     Diagnostic::warning("ZP0002", o.span, format!("could not prove that {} in `{}`", o.kind.describe(), p.name))
                         .with_note(format!("solver model: {}", args.join(", ")))
@@ -466,7 +554,10 @@ fn prove_text(src: &SourceFile, p: &zoni_prove::FnProof) -> String {
         let (tag, extra) = match &o.status {
             Status::Proved => ("proved ", String::new()),
             Status::Unknown => ("UNKNOWN", " solver gave up".to_string()),
-            Status::Refuted { args, replay } => ("REFUTED", format!("\n           counterexample: ({})\n           replay: {replay}", args.join(", "))),
+            Status::Refuted { args, replay } => {
+                let at = replay.at.map(|s| format!(" (line {})", src.line_col(s.lo).0)).unwrap_or_default();
+                ("REFUTED", format!("\n           counterexample: ({})\n           replay: {replay}{at}", args.join(", ")))
+            }
             Status::Unproved { args, note } => ("UNPROVED", format!("\n           model: ({})\n           {note}", args.join(", "))),
         };
         s.push_str(&format!("  {tag}  {:<44} {}{via}{extra}\n", o.kind.describe(), loc(src, o.span)));
@@ -499,7 +590,7 @@ fn prove_json(src: &SourceFile, p: &zoni_prove::FnProof) -> String {
                 Status::Unknown => ("unknown", String::new()),
                 Status::Refuted { args, replay } => (
                     "refuted",
-                    format!(",\"counterexample\":[{}],\"replay\":{}", args.iter().map(|a| json_str(a)).collect::<Vec<_>>().join(","), json_str(replay)),
+                    format!(",\"counterexample\":[{}],\"replay\":{}", args.iter().map(|a| json_str(a)).collect::<Vec<_>>().join(","), json_str(&replay.to_string())),
                 ),
                 Status::Unproved { args, note } => (
                     "unproved",

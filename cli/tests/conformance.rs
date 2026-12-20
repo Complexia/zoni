@@ -120,12 +120,12 @@ fn ledger_mistakes_are_caught() {
 
     let (ok, text) = zoni(&["verify", "examples/ledger/mistakes/omitted-credit.zn"]);
     assert!(!ok);
-    assert!(text.contains("ZP0001") && text.contains("postcondition 2"), "{text}");
+    assert!(text.contains("ZP0001") && text.contains("ensures clause 2"), "{text}");
     assert!(text.contains("replayed in the interpreter: postcondition violated"), "{text}");
 
     let (ok, text) = zoni(&["verify", "examples/ledger/mistakes/rejects-all.zn"]);
     assert!(!ok);
-    assert!(text.contains("ZP0001") && text.contains("postcondition 1"), "{text}");
+    assert!(text.contains("ZP0001") && text.contains("ensures clause 1"), "{text}");
 }
 
 #[test]
@@ -143,4 +143,30 @@ fn zn_loop_proofs() {
     // unproved (the model does not reproduce), never as a bug.
     let block = text.split("\n\n").find(|b| b.starts_with("count_zeros")).unwrap();
     assert!(block.contains("UNPROVED") && !block.contains("REFUTED"), "{block}");
+}
+
+/// Saved evidence goes stale when the function or any callee changes, and
+/// survives reformatting.
+#[test]
+fn evidence_goes_stale() {
+    let dir = std::env::temp_dir().join(format!("zoni-evidence-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("t.zn");
+    let ev = dir.join("e.json");
+    let text = std::fs::read_to_string(root().join("examples/ledger/transfer.zn")).unwrap();
+    std::fs::write(&src, &text).unwrap();
+    let (ok, out) = zoni(&["verify", src.to_str().unwrap(), "--save", ev.to_str().unwrap()]);
+    assert!(ok || z3().is_none(), "{out}");
+    let (ok, out) = zoni(&["evidence", ev.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    // Reformatting is not a change.
+    std::fs::write(&src, text.replace("    if from.balance < amount {", "    if  from.balance<amount  {")).unwrap();
+    let (ok, out) = zoni(&["evidence", ev.to_str().unwrap()]);
+    assert!(ok, "{out}");
+    // Changing a helper invalidates its callers.
+    std::fs::write(&src, text.replace("    memo.len() <= MAX_MEMO\n", "    memo.len() < MAX_MEMO\n")).unwrap();
+    let (ok, out) = zoni(&["evidence", ev.to_str().unwrap()]);
+    assert!(!ok);
+    assert!(out.contains("memo_ok") && out.contains("callee `memo_ok` changed"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

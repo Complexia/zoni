@@ -164,7 +164,19 @@ pub fn lower_file(file: &ast::File) -> (Module, Vec<Diagnostic>) {
     for f in fn_items {
         functions.push(lw.function(f));
     }
-    let module = Module { name: "zn".into(), structs: lw.g.structs.clone(), functions };
+    let mut result_errors = vec![];
+    for f in &file.items {
+        if let Item::Fn(f) = f {
+            if let Some(TypeExpr::Generic(n, args, _)) = &f.ret {
+                if n == "Result" && args.len() == 2 {
+                    if let Some(vs) = lw.enum_variants(&args[1]) {
+                        result_errors.push((f.name.clone(), vs));
+                    }
+                }
+            }
+        }
+    }
+    let module = Module { name: "zn".into(), structs: lw.g.structs.clone(), functions, result_errors };
     (module, lw.diags)
 }
 
@@ -184,6 +196,8 @@ struct FnCx {
     flexible: HashSet<VarId>,
     /// Names whose declaration failed; uses report nothing more.
     poisoned: HashSet<String>,
+    /// Locals holding a `Result` (lowered to `Option<u32>`).
+    result_locals: HashSet<VarId>,
 }
 
 impl FnCx {
@@ -200,6 +214,7 @@ impl FnCx {
             written: HashMap::new(),
             flexible: HashSet::new(),
             poisoned: HashSet::new(),
+            result_locals: HashSet::new(),
         }
     }
     fn lookup(&self, n: &str) -> Option<VarId> {
@@ -310,11 +325,15 @@ impl Lowerer {
     }
 
     fn enum_count(&self, t: &TypeExpr) -> Option<usize> {
+        self.enum_variants(t).map(|v| v.len())
+    }
+
+    fn enum_variants(&self, t: &TypeExpr) -> Option<Vec<String>> {
         let mut t = t.clone();
         for _ in 0..32 {
             let TypeExpr::Named(n, _) = &t else { return None };
             if let Some(vs) = self.g.enums.get(n) {
-                return Some(vs.len());
+                return Some(vs.iter().map(|v| format!("{n}.{v}")).collect());
             }
             t = self.g.aliases.get(n)?.clone();
         }
@@ -359,6 +378,14 @@ impl Lowerer {
             self.diags.truncate(before);
         }
         self.function_once(f)
+    }
+
+    fn is_result(&self, cx: &FnCx, e: &ir::Expr) -> bool {
+        match &e.kind {
+            K::Call(f, _) => self.g.fns.values().any(|s| s.id == *f && s.result),
+            K::Var(v) => cx.result_locals.contains(v),
+            _ => false,
+        }
     }
 
     fn note_flex(&mut self, cx: &FnCx, e: &ir::Expr, t: &Ty) {
@@ -447,6 +474,7 @@ impl Lowerer {
             let tag = ir::Expr::intrinsic(Intrinsic::Unwrap, vec![r], Ty::Int(IntTy::U32), sp);
             let lt = ir::Expr::binary(CB::Lt, tag, ir::Expr::lit_int(n as i128, IntTy::U32, sp), Ty::Bool, sp);
             contract.ensures.push(ir::Expr::binary(CB::Or, not(some), lt, Ty::Bool, sp));
+            contract.implied += 1;
         }
         // Body.
         let mut body = self.block(&mut cx, &f.body, true);
@@ -633,9 +661,13 @@ impl Lowerer {
         }
         self.consume(cx, &e)?;
         // Temporaries may have been created while lowering `init`.
+        let is_result = self.is_result(cx, &e);
         let v = cx.declare(name, e.ty.clone(), mutable, sp);
         if flexible && v == next && want.is_none() {
             cx.flexible.insert(v);
+        }
+        if is_result {
+            cx.result_locals.insert(v);
         }
         Ok(vec![CStmt { kind: SK::Let { var: v, init: e }, span: sp }])
     }
@@ -1405,6 +1437,22 @@ impl Lowerer {
         };
         let rt = r.ty.clone();
         let usize_t = Ty::Int(IntTy::Usize);
+        if self.is_result(cx, &r) {
+            need(self, 0)?;
+            let some = ir::Expr::intrinsic(Intrinsic::IsSome, vec![r.clone()], Ty::Bool, sp);
+            return match m {
+                "is_ok" => Ok(not(some)),
+                "is_err" => Ok(some),
+                "unwrap_err" => Ok(ir::Expr::intrinsic(Intrinsic::Unwrap, vec![r], Ty::Int(IntTy::U32), sp)),
+                _ => {
+                    self.push(
+                        Diagnostic::error("ZN0106", sp, format!("`Result` has no method `{m}`"))
+                            .with_help("use `.is_ok()`, `.is_err()` or `.unwrap_err()` (which traps on `Ok`)"),
+                    );
+                    Err(())
+                }
+            };
+        }
         match (m, &rt) {
             ("len", Ty::Slice(_) | Ty::Vec(_)) => {
                 need(self, 0)?;

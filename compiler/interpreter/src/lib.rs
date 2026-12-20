@@ -130,6 +130,9 @@ pub struct Trap {
 
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
+    /// The most recently executed `return`: after a call, the one that
+    /// ended the outermost function.
+    pub last_return: Option<Span>,
     pub steps: u64,
     pub allocations: u64,
     pub allocated_elements: u64,
@@ -299,6 +302,7 @@ impl<'m> Interpreter<'m> {
                     Some(e) => self.expr(frame, e)?,
                     None => Value::Unit,
                 };
+                self.stats.last_return = Some(s.span);
                 Ok(Flow::Return(v))
             }
             StmtKind::Expr(e) => {

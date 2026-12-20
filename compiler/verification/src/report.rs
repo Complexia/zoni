@@ -78,11 +78,36 @@ pub fn build_with(m: &Module, fx: &[FnEffects], lowering: &numbers::Report, viol
                 Effect::Panic => "panic",
             })
             .collect();
+        let mut shown: Vec<String> = effs.iter().map(|s| s.to_string()).collect();
+        // In-out parameters: the frontend checks writes against `mutate(..)`.
+        for (i, &p) in f.params.iter().enumerate() {
+            if f.mode(i) == ParamMode::InOut {
+                shown.push(format!("mutate({})", f.locals[p as usize].name));
+            }
+        }
+        let declared = f.contract.effects.as_ref();
+        let undeclared: Vec<&str> = match declared {
+            Some(d) => e
+                .effects()
+                .iter()
+                .filter(|x| !d.contains(x) && !(no_traps && **x == Effect::Panic))
+                .map(|x| if *x == Effect::Alloc { "alloc" } else { "panic" })
+                .collect(),
+            None => vec![],
+        };
         claims.push(Claim {
             property: "effects".into(),
-            value: if effs.is_empty() { "none".into() } else { effs.join(", ") },
-            status: if violated("effects") { Status::Violated } else { Status::Proved },
-            by: if no_traps && e.panic.is_some() { "call-graph effect inference + SMT proof of trap freedom".into() } else { "call-graph effect inference".into() },
+            value: if shown.is_empty() { "none".into() } else { shown.join(", ") },
+            status: if violated("effects") || !undeclared.is_empty() { Status::Violated } else { Status::Proved },
+            by: if !undeclared.is_empty() {
+                format!("call-graph effect inference: `{}` is not in the declared effects", undeclared.join("`, `"))
+            } else if no_traps && e.panic.is_some() {
+                "call-graph effect inference + SMT proof of trap freedom".into()
+            } else if declared.is_some() {
+                "call-graph effect inference, checked against the declared effects".into()
+            } else {
+                "call-graph effect inference (no effects declared)".into()
+            },
         });
         claims.push(Claim {
             property: "heap allocations per call".into(),
@@ -145,16 +170,16 @@ pub fn build_with(m: &Module, fx: &[FnEffects], lowering: &numbers::Report, viol
             }
         }
         let n_req = f.contract.requires.len();
-        let n_ens = f.contract.ensures.len();
+        let n_ens = f.contract.ensures.len() - f.contract.implied.min(f.contract.ensures.len());
         if let Some(p) = proof.filter(|p| p.unsupported.is_none() && n_ens + n_req > 0) {
             let (status, value) = if p.vacuous {
                 (Status::Violated, "requires are unsatisfiable (vacuous)".to_string())
             } else if p.contract_refuted > 0 {
-                (Status::Violated, format!("{} of {} obligations refuted", p.contract_refuted, p.contract_total))
+                (Status::Violated, format!("{} of {} proof obligations refuted", p.contract_refuted, p.contract_total))
             } else if p.contract_proved == p.contract_total {
                 (Status::Proved, format!("{n_req} requires, {n_ens} ensures"))
             } else {
-                (Status::Unknown, format!("{} of {} obligations proved", p.contract_proved, p.contract_total))
+                (Status::Unknown, format!("{} of {} proof obligations proved", p.contract_proved, p.contract_total))
             };
             claims.push(Claim { property: "contract".into(), value, status, by: "SMT proof (Z3), counterexamples replayed in the interpreter".into() });
         } else if n_req + n_ens > 0 {

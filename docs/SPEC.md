@@ -28,6 +28,13 @@ A function has typed parameters, a return type, a set of locals, and a body. Eve
 | `if c { A } else { B }` | Evaluate `c`, then run one block |
 | `while c { B } step { S }` | Loop: evaluate `c`, stop if false, run `B` then `S`. `continue` in `B` jumps to `S`. `break` in `B` or `S` leaves the loop |
 | `return e` | Leave the function with `e` |
+| `x.f.g = e` | Update one field path of a mutable struct local |
+
+Loops carry optional **invariants**: boolean clauses that hold each time the condition is about to be evaluated. They are checked under contract semantics (below).
+
+**In-out parameters** model exclusive borrows (`&mut T`). The callee works on a copy, and the caller's place (a local or a field path of one) receives the final value when the call returns. Each in-out argument must be a mutable place. In-out arguments of one call must not overlap, and no other argument of that call may read them. Under those rules, copy-in/copy-out cannot be told apart from passing a pointer.
+
+**Contracts.** `requires` clauses are evaluated on entry. `ensures` clauses are evaluated on return, with `result` for the return value and `old(p)` for a parameter's entry value. In contract clauses integer arithmetic is mathematical: it cannot overflow, and comparisons are on the true values. `effects`, `allocations` and `panics never` are static claims checked by `zoni verify`. The interpreter checks the boolean clauses when asked (`zoni run --contracts`), and traps with `precondition violated`, `postcondition violated` or `loop invariant violated`.
 
 ## Evaluation order
 

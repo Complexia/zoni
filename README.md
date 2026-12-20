@@ -4,6 +4,8 @@
 
 Zoni is a research compiler. It takes individual TypeScript functions that opt in with a `"use native"` directive, translates them into **Zoni Core** (a small language with a precisely defined meaning and a reference interpreter), and compiles Core to standalone native executables. Every result carries a record of what was proved, checked, tested, assumed or left unknown.
 
+It also has `.zn`, a small systems language with contracts for code agents maintain ([docs/ZN.md](docs/ZN.md)). It lowers to the same Core, and `zoni prove` checks its contracts with Z3, replaying every counterexample in the interpreter before calling it a bug. See [examples/ledger](examples/ledger) for a proved credit transfer and three planted mistakes.
+
 > Status: early research prototype. Nothing here is production ready. See [docs/STATUS.md](docs/STATUS.md) for what works today and [docs/JOURNAL.md](docs/JOURNAL.md) for the experiment log.
 
 ```typescript
@@ -21,6 +23,7 @@ cargo build --release
 zoni check examples/packet/packet.ts         # which functions are eligible, and why not
 zoni core  examples/packet/packet.ts         # the Core translation
 zoni run   examples/packet/packet.ts readLength hex:ffffffff   # 4294967295
+zoni prove examples/ledger/transfer.zn       # needs z3 (or ZONI_Z3=/path/to/z3)
 ```
 
 ## Layout
@@ -30,7 +33,9 @@ zoni run   examples/packet/packet.ts readLength hex:ffffffff   # 4294967295
 | `compiler/core` | Core IR, types, effects, well-formedness checker, printer |
 | `compiler/interpreter` | The reference interpreter: the executable definition of Core |
 | `compiler/typescript` | Native eligibility checks and TypeScript → Core translation |
-| `compiler/verification` | Effects, allocation budgets, contracts and evidence |
+| `compiler/zoni` | The `.zn` frontend: parser, typing, ownership checks, lowering to Core |
+| `compiler/verification` | Effects, allocation budgets, evidence reports and fingerprints |
+| `compiler/prove` | SMT proofs (Z3) of contracts and trap freedom, with counterexample replay |
 | `compiler/codegen` | Shared lowering and proof-justified optimizations |
 | `backends/rattle` | Rattle + AnTT source generation (verified x86-64 Linux path) |
 | `backends/c` | Development backend through Clang/LLVM (unverified) |

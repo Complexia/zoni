@@ -54,3 +54,42 @@ This is the same shape as the Rust and C++ result on Apple Silicon in the propos
 **Result.** See `examples/http/README.md`. The case-insensitive attempt that copies with `slice` passes 272 differential cases and is rejected with `ZV0102`. The diagnostic names `buf.slice(at, at + name.length)` and the path `valueStart → fieldMatches → slice`, and suggests `subarray`. The in-place repair verifies and still agrees with Node. Native builds count 1 allocation and 0 allocations respectively.
 
 **Observed friction.** `ZT0302` forces `?? 0` on element reads that the bounds check already protects, because the interval analysis does not track relations between parameters (`at + k < buf.length`). Candidate fix: relational facts of the form `x + c < len(s)`.
+
+## 2026-12-20 · E5: Credit transfer in `.zn`, proved with Z3
+
+**Hypothesis.** A small systems language with contracts next to the signature, plus symbolic execution into SMT, can prove a credit transfer correct (conservation, recipient overflow rejected, accounts unchanged on failure, no traps, no allocation) and catch the plan's three planted mistakes with diagnostics an agent can act on.
+
+**Built.** The `.zn` frontend (`compiler/zoni`), the prover (`compiler/prove`: Core → SMT-LIB over mathematical integers, with merging at joins, loop cuts at invariants, modular calls to functions with contracts, inlining otherwise, small-model counterexamples and replay in the interpreter), `zoni prove`, and integration into `zoni verify`.
+
+**Result.** `examples/ledger/transfer.zn` proves completely: 3 overflow sites and 6 postconditions in `transfer` (one of them implied by the frontend), and every obligation in its scalar driver. `zoni verify` reports `effects mutate(from), mutate(to)`, `allocations 0` and no reachable traps, all proved. The three mistakes:
+
+| Mistake | Caught by | What the agent sees |
+| --- | --- | --- |
+| The memo helper copies the memo (`memo.to_vec()`) | Allocation budget | `ZV0102` at `memo.to_vec()`, path `transfer → memo_ok → to_vec` |
+| The recipient is never credited | Postcondition 2 (conservation) | `ZP0001`: counterexample `from.balance = 1000, to.balance = 1000, amount = 1`, replay "postcondition violated", the final account states |
+| A disabled feature flag rejects every transfer | Postcondition 1 (`success iff ...`) | `ZP0001`: counterexample `from.balance = 1, to.balance = 0, amount = 1`, "returned `Err(TransferError.InsufficientFunds)`", the `return` that ran |
+
+The same prover handles loops when given invariants. `tests/conformance/zn_loops.zn` proves FNV-1a (bounds and conversions), a byte sum bounded by `255 * len`, a search, integer square root by binary search (14 obligations including nonlinear invariants), and a clamped add. A deliberately invariant-free counter is reported **unproved**, not refuted: the solver's model does not reproduce in the interpreter, and the report says an invariant is missing.
+
+**Caveat.** The encoding is trusted (see `docs/TRUST.md`). `f64` is not encoded, so TypeScript functions currently get their evidence from interval analysis and differential tests, not from Z3.
+
+## 2026-12-20 · E6: Fresh agents repair the planted mistakes from diagnostics alone
+
+**Setup.** For each mistake, a fresh agent got one file (with the "planted mistake" header removed), a wrapper for the `zoni` binary, and the rules: do not change the contract, signatures or types; do not read the compiler's source, docs or examples. The agents used the same model as the implementer, with no other context.
+
+**Result.** All three repaired their file in two `zoni verify` runs (one to see the failure, one to confirm the fix), with 2–3 tool calls each:
+
+| Mistake | Repair |
+| --- | --- |
+| Allocating helper | Replaced `let copy = memo.to_vec(); copy.len() <= MAX_MEMO` with `memo.len() <= MAX_MEMO` |
+| Omitted credit | Added `to.balance += amount` |
+| Rejects every transfer | Removed the `TRANSFERS_ENABLED` constant and its guard. Its reason: the contract leaves no room for a kill switch |
+
+**What the agents said was missing.** All of it has been addressed:
+1. The effects row said `none` while the contract declared `mutate(..)`, and it said `proved` while the allocation budget was violated. It now lists `mutate(from), mutate(to)` and marks an undeclared `alloc` as violated.
+2. A refutation should say what happened. Replays now report the returned value as `Err(TransferError.InsufficientFunds)`, the `return` that ran and the final values of `&mut` parameters.
+3. "1 of 6 obligations" did not match the 5 written clauses. Implied clauses are now labelled `(implied)` and not counted as written. Clauses are numbered as "ensures clause N".
+4. `r.unwrap_or(0)` on a `Result` type-checked. `Result` now offers only `is_ok`, `is_err` and `unwrap_err`.
+5. An empty memo printed as `hex:`. It now prints `hex: (empty)`.
+
+**Stale evidence.** `zoni verify --save` writes fingerprinted evidence, and `zoni evidence` checks it. Editing `memo_ok` makes `memo_ok` stale, and makes `transfer` and `outcome` stale through their callee. Reformatting changes nothing.

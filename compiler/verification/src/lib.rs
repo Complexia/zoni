@@ -5,4 +5,5 @@
 //! prover), checked at run time, tested, assumed, or unknown.
 
 pub mod effects;
+pub mod evidence;
 pub mod report;

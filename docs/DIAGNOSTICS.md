@@ -21,6 +21,29 @@ Every diagnostic has a stable code, a primary location, and optional notes, help
 | ZT0302 | A value that may be `undefined` where a `number` is required |
 | ZT0303 | A function that can fall off its end without returning its declared type |
 
+## `.zn` frontend (`ZN`)
+
+| Code | Meaning |
+| --- | --- |
+| ZN0001 | Syntax error |
+| ZN0101 | Unknown name, type or function |
+| ZN0102 | Type mismatch (no implicit conversions; the help suggests `as T`) |
+| ZN0103 | An integer literal that does not fit its type |
+| ZN0104 | A construct `.zn` v0 does not support |
+| ZN0105 | Wrong number of arguments |
+| ZN0106 | Unknown field, variant, constant or method, or missing struct fields |
+| ZN0107 | Something defined or given twice |
+| ZN0201 | Assignment to something immutable: a `let` without `mut`, a value parameter, a shared borrow or a loop counter |
+| ZN0202 | Use of a value after it was moved |
+| ZN0203 | A value declared outside a loop is moved inside it |
+| ZN0204 | A move out of a field or out of a borrow |
+| ZN0205 | A borrow problem at a call: a missing `&mut`, the same place borrowed mutably twice, or a place read while it is mutably borrowed |
+| ZN0206 | A borrow of the wrong kind, or assignment into a slice |
+| ZN0301 | A contract-only form (`old`, `result`, `success`, `implies`, ...) outside its clause |
+| ZN0302 | A `&mut` parameter written without `mutate(..)` in a declared effect list, or an unknown effect |
+| ZN0303 | Warning: a `Result` is ignored |
+| ZN0304 | A function that can reach the end of its body without returning a value |
+
 ## Core (`ZC`)
 
 | Code | Meaning |
@@ -35,5 +58,13 @@ Every diagnostic has a stable code, a primary location, and optional notes, help
 | ZV0101 | An effect outside the declared effect set |
 | ZV0102 | An allocation on a path declared `allocations 0` |
 | ZV0103 | A reachable trap in a function declared `panics never` |
-| ZV0201 | A postcondition that may not hold (with a counterexample when one is found) |
-| ZV0202 | A precondition of a callee that may not hold at a call site |
+
+## Proofs (`ZP`)
+
+Emitted by `zoni verify` when Z3 is available (`$ZONI_Z3`, or `z3` on `PATH`). `zoni prove` prints every obligation.
+
+| Code | Meaning |
+| --- | --- |
+| ZP0001 | An obligation is refuted. Z3 found inputs that satisfy `requires`, and the reference interpreter reproduced the failure on them. The diagnostic gives the counterexample, the failure, the `return` that ran, the returned value and the final values of `&mut` parameters |
+| ZP0002 | Warning: an obligation is unproved. Z3 found a model, but the interpreter does not fail on it. The proof is missing a fact, usually a loop `invariant` |
+| ZP0003 | The preconditions are unsatisfiable, so every proof about the function is vacuous |

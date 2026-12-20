@@ -43,11 +43,13 @@ pub enum ObKind {
     InvariantEntry,
     InvariantPreserved,
     Ensures(usize),
+    /// A clause the frontend added (see `Contract::implied`).
+    Implied(String),
 }
 
 impl ObKind {
     pub fn is_trap(&self) -> bool {
-        !matches!(self, ObKind::CalleeRequires(..) | ObKind::InvariantEntry | ObKind::InvariantPreserved | ObKind::Ensures(_))
+        !matches!(self, ObKind::CalleeRequires(..) | ObKind::InvariantEntry | ObKind::InvariantPreserved | ObKind::Ensures(_) | ObKind::Implied(_))
     }
     pub fn describe(&self) -> String {
         match self {
@@ -61,7 +63,8 @@ impl ObKind {
             ObKind::CalleeRequires(f, i) => format!("precondition {} of `{f}` holds", i + 1),
             ObKind::InvariantEntry => "the loop invariant holds on entry".into(),
             ObKind::InvariantPreserved => "the loop invariant is preserved".into(),
-            ObKind::Ensures(i) => format!("postcondition {} holds", i + 1),
+            ObKind::Ensures(i) => format!("ensures clause {} holds", i + 1),
+            ObKind::Implied(what) => format!("{what} (implied)"),
         }
     }
 }
@@ -71,7 +74,7 @@ pub enum Status {
     Proved,
     /// The solver found a counterexample and the interpreter reproduced the
     /// failure on it.
-    Refuted { args: Vec<String>, replay: String },
+    Refuted { args: Vec<String>, replay: Replay },
     /// The solver found a model, but replaying it did not fail: the proof
     /// needs more information (usually a loop invariant).
     Unproved { args: Vec<String>, note: String },
@@ -165,9 +168,19 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
         let result = cx.name_val(result, "result");
         let st = cx.merge(sts).expect("a reachable return");
         let mut fr = Frame { f, env: st.env.clone(), entry: entry.clone(), result: Some(result), via: None, ret_ty: f.ret.clone() };
+        let written = f.contract.ensures.len() - f.contract.implied.min(f.contract.ensures.len());
         for (i, e) in f.contract.ensures.iter().enumerate() {
             let t = cx.contract_expr(&mut fr, e);
-            cx.obs.push(Obligation { kind: ObKind::Ensures(i), span: e.span, via: None, reach: st.reach.clone(), cond: t.bool(), status: Status::Unknown });
+            let kind = if i < written {
+                ObKind::Ensures(i)
+            } else {
+                let what = match m.result_errors.iter().find(|(n, _)| n == &f.name) {
+                    Some((_, vs)) => format!("error values are variants of `{}`", vs.first().and_then(|v| v.split('.').next()).unwrap_or("the error enum")),
+                    None => "frontend fact".to_string(),
+                };
+                ObKind::Implied(what)
+            };
+            cx.obs.push(Obligation { kind, span: e.span, via: None, reach: st.reach.clone(), cond: t.bool(), status: Status::Unknown });
         }
     }
     if let Some(u) = cx.unsupported.take() {
@@ -1113,15 +1126,76 @@ fn model_value(z: &mut z3::Z3, m: &Module, t: &Ty, v: &SVal) -> Option<zoni_inte
 
 /// Run the function on the model with contract checks; describe the
 /// failure if one occurs.
-fn replay(m: &Module, fid: FnId, args: Vec<zoni_interp::Value>) -> Option<String> {
+/// What happened when a counterexample was run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replay {
+    /// The failure the interpreter reported.
+    pub failure: String,
+    /// Where it failed (traps) or the `return` that ran (postconditions).
+    pub at: Option<Span>,
+    /// The returned value, when the function returned.
+    pub returned: Option<String>,
+    /// Final values of `&mut` parameters, when the function returned.
+    pub finals: Vec<String>,
+}
+
+impl std::fmt::Display for Replay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.failure)?;
+        if let Some(r) = &self.returned {
+            write!(f, "; it returned {r}")?;
+        }
+        if !self.finals.is_empty() {
+            write!(f, " leaving {}", self.finals.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
+fn replay(m: &Module, fid: FnId, args: Vec<zoni_interp::Value>) -> Option<Replay> {
+    let f = &m.functions[fid as usize];
     let mut it = zoni_interp::Interpreter::new(m);
     it.check_contracts = true;
     it.fuel = 10_000_000;
-    match it.call(fid, args, Span::DUMMY) {
-        Ok(_) => None,
-        Err(t) if t.kind == zoni_interp::TrapKind::FuelExhausted => None,
-        Err(t) => Some(format!("{} in `{}`", t.kind.describe(), t.function)),
+    let t = match it.call(fid, args.clone(), Span::DUMMY) {
+        Ok(_) => return None,
+        Err(t) if t.kind == zoni_interp::TrapKind::FuelExhausted => return None,
+        Err(t) => t,
+    };
+    let mut r = Replay { failure: format!("{} in `{}`", t.kind.describe(), t.function), at: Some(t.span), returned: None, finals: vec![] };
+    if t.kind == zoni_interp::TrapKind::EnsuresViolated && t.function == f.name {
+        // Run again without contracts to see what the function did.
+        let mut it = zoni_interp::Interpreter::new(m);
+        it.fuel = 10_000_000;
+        if let Ok((v, finals)) = it.call_full(fid, args, Span::DUMMY) {
+            r.at = it.stats.last_return;
+            r.returned = Some(show_result(m, f, &v));
+            for (i, &p) in f.params.iter().enumerate() {
+                if f.mode(i) == ParamMode::InOut {
+                    if let Some(x) = finals.get(i) {
+                        r.finals.push(format!("{} = {}", f.locals[p as usize].name, show_typed(m, &f.locals[p as usize].ty, x)));
+                    }
+                }
+            }
+        }
     }
+    Some(r)
+}
+
+/// A return value, as `Ok(())`/`Err(E.Variant)` for lowered `Result`s.
+pub fn show_result(m: &Module, f: &Function, v: &zoni_interp::Value) -> String {
+    if let Some((_, vs)) = m.result_errors.iter().find(|(n, _)| n == &f.name) {
+        if let zoni_interp::Value::Opt(o) = v {
+            return match o {
+                None => "Ok(())".into(),
+                Some(x) => match x.as_ref() {
+                    zoni_interp::Value::Int(k) => format!("Err({})", vs.get(*k as usize).cloned().unwrap_or_else(|| k.to_string())),
+                    other => format!("Err({})", show_value(m, other)),
+                },
+            };
+        }
+    }
+    show_typed(m, &f.ret, v)
 }
 
 /// Render a value with struct and field names.
@@ -1151,7 +1225,13 @@ pub fn show_value(m: &Module, v: &zoni_interp::Value) -> String {
         Value::Slice(b, s, l) => {
             let shown = (*l).min(32);
             let bytes: String = b[*s..s + shown].iter().map(|x| format!("{:02x}", x.as_int())).collect();
-            if shown < *l { format!("hex:{bytes}… ({l} bytes)") } else { format!("hex:{bytes}") }
+            if *l == 0 {
+                "hex: (empty)".into()
+            } else if shown < *l {
+                format!("hex:{bytes}… ({l} bytes)")
+            } else {
+                format!("hex:{bytes}")
+            }
         }
         Value::Vec(b) => format!("vec[{}]", b.len()),
     }

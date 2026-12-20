@@ -12,6 +12,9 @@ pub struct Module {
     pub name: String,
     pub structs: Vec<StructDef>,
     pub functions: Vec<Function>,
+    /// For functions returning `Result<(), E>` (lowered to `Option<u32>`):
+    /// the variant names of `E`, so tools can show `Err(Variant)`.
+    pub result_errors: Vec<(String, Vec<String>)>,
 }
 
 impl Module {
@@ -67,6 +70,9 @@ pub struct Contract {
     pub allocations: Option<u64>,
     /// The function promises that no trap is reachable.
     pub panics_never: bool,
+    /// The last `implied` clauses of `ensures` were added by the frontend
+    /// (for example "an error tag is a variant of its enum"), not written.
+    pub implied: usize,
     pub span: Span,
 }
 
