@@ -557,7 +557,7 @@ pub(crate) fn parse_file<'a>(allocator: &'a Allocator, file: &'a SourceFile) -> 
         // accepts and erases.
         let unchecked: HashSet<u32> = type_only_shorthand_imports(&ret.program).map(|s| s.start).collect();
         ret.diagnostics.retain(|d| d.labels.first().is_none_or(|l| !unchecked.contains(&(l.offset() as u32))));
-        let erased = early::erased_method_decorators(&ret.program);
+        let erased = early::erased(&ret.program);
         ret.diagnostics.retain(|d| !early::swc_accepts(&d.message, d.labels.first().map(|l| (l.offset() as usize, l.len() as usize)), text, &erased));
         ret
     };

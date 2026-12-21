@@ -1,8 +1,9 @@
 // Type stripping erases abstract members whole, with their decorators,
 // modifiers and `accessor`, and erases overloads with their decorators,
 // also where oxc's parser reports a TypeScript grammar error that swc does
-// not (`static abstract`, `private abstract`, `abstract async`, a
-// decorator on an overload, a generator overload).
+// not (`static abstract`, `private abstract`, `abstract async`, an
+// abstract method with a private name, a decorator on an overload, a
+// generator overload).
 // run: f 2
 function dec(..._: any[]): any {}
 abstract class A {
@@ -15,6 +16,9 @@ abstract class A {
   private abstract p(): void
   abstract async q(): Promise<void>
   abstract *r(): Iterator<number>
+  static abstract #t(): void
+  abstract get #u(): number
+  static abstract ["constructor"](): void
 }
 class B {
   @dec m(): void

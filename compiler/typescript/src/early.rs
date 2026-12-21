@@ -600,7 +600,8 @@ impl<'a, 't> Visit<'a> for Walker<'t> {
             // `accessor` field) outside an abstract class.
             for e in &c.body.body {
                 let span = match e {
-                    ast::ClassElement::MethodDefinition(m) if m.r#type.is_abstract() => Some(m.span),
+                    // swc does not check an abstract method with a private name here.
+                    ast::ClassElement::MethodDefinition(m) if m.r#type.is_abstract() && !m.key.is_private_identifier() => Some(m.span),
                     ast::ClassElement::PropertyDefinition(p) if p.r#type.is_abstract() => Some(p.span),
                     _ => None,
                 };
@@ -628,6 +629,9 @@ impl<'a, 't> Visit<'a> for Walker<'t> {
         let s = self.save();
         if it.r#type.is_abstract() {
             self.kept = false;
+            if it.key.is_private_identifier() {
+                self.error(it.key.span(), "an abstract `accessor` field cannot have a private name (TypeScript and Node's type stripping reject it)".into());
+            }
         }
         if self.kept {
             self.refuse(it.span, "an `accessor` field (V8 does not run it)");
@@ -653,13 +657,14 @@ impl<'a, 't> Visit<'a> for Walker<'t> {
     }
 
     /// swc parses an index signature's parameter (`{ [yield: string]: T }`)
-    /// as a name: a reserved word in strict mode code, or `await` there or
-    /// after the file's first `import` or `export` statement (in a
-    /// `declare` declaration too), is a syntax error (`eval` and
-    /// `arguments` are not).
+    /// as a name: a reserved word or `await` is a syntax error where swc
+    /// reads strict mode code by a `"use strict"` or a class, and after the
+    /// file's first `import` or `export` statement (in a `declare`
+    /// declaration too), but not before it (`eval` and `arguments` are
+    /// fine).
     fn visit_ts_index_signature_name(&mut self, it: &ast::TSIndexSignatureName<'a>) {
         let name = it.name.as_str();
-        if (self.swc && STRICT_RESERVED.contains(&name)) || (name == "await" && (self.after_import || self.swc_strict)) {
+        if (self.after_import || self.swc_strict) && (STRICT_RESERVED.contains(&name) || name == "await") {
             let w = self.where_();
             self.error(it.span, format!("`{name}` cannot be an index signature's parameter {w}"));
         }
@@ -825,40 +830,67 @@ impl<'a, 't> Visit<'a> for Walker<'t> {
     fn visit_export_specifier(&mut self, _it: &ast::ExportSpecifier<'a>) {}
 }
 
-/// Whether `d`, a diagnostic of oxc's parser, is one of the TypeScript
-/// grammar errors that Node's type stripping (swc) does not report, for
-/// code it erases: a decorator on an overload, an abstract method or a
-/// constructor overload (`@dec m(): void;`); `static abstract`, `private
-/// abstract` and `abstract async` (swc accepts these orders, not `abstract
-/// private` or `async abstract`); and a generator overload or ambient
-/// generator (`function* g(): T;`, `declare function* g(): T`).
-/// `label` is the diagnostic's first label (offset, length).
-pub(crate) fn swc_accepts(message: &str, label: Option<(usize, usize)>, text: &str, erased_decorators: &HashSet<u32>) -> bool {
+/// Whether a diagnostic of oxc's parser (`message`, with its first label
+/// `label`: offset and length) is one of the TypeScript grammar errors that
+/// Node's type stripping (swc) does not report, for code it erases: a
+/// decorator on an overload, an abstract method or a constructor overload
+/// (`@dec m(): void;`); `static abstract` (not on a member named
+/// `constructor`), `private abstract` and `abstract async` (swc accepts
+/// these orders, not `abstract private` or `async abstract`); an abstract
+/// method with a private name (`abstract #m(): void`, not a field); and a
+/// generator overload or ambient generator (`function* g(): T;`, `declare
+/// function* g(): T`).
+pub(crate) fn swc_accepts(message: &str, label: Option<(usize, usize)>, text: &str, erased: &Erased) -> bool {
     let Some((offset, len)) = label else { return false };
     let at = text.get(offset..offset + len).unwrap_or("");
     match message {
-        "A decorator can only decorate a method implementation, not an overload." | "Decorators are not valid here." => erased_decorators.contains(&(offset as u32)),
-        "'static' modifier cannot be used with 'abstract' modifier." => true,
+        "A decorator can only decorate a method implementation, not an overload." | "Decorators are not valid here." => erased.decorators.contains(&(offset as u32)),
+        "'static' modifier cannot be used with 'abstract' modifier." => !erased.constructors.iter().any(|s| s.start as usize <= offset && offset < s.end as usize),
         "'private' modifier cannot be used with 'abstract' modifier." => at == "abstract",
         "'async' modifier cannot be used with 'abstract' modifier." => at == "async",
+        // oxc labels a method's private name, but a field's `abstract`.
+        "'abstract' modifier cannot be used with a private identifier." => at.starts_with('#'),
         "An overload signature cannot be declared as a generator." | "Generators are not allowed in an ambient context." => true,
         _ => false,
     }
 }
 
-/// The start of each decorator of a method that type stripping erases (an
-/// abstract method, or one without a body).
-pub(crate) fn erased_method_decorators(program: &ast::Program) -> HashSet<u32> {
-    struct Collect(HashSet<u32>);
+/// What `swc_accepts` needs to know of the program.
+pub(crate) struct Erased {
+    /// The start of each decorator of a method that type stripping erases
+    /// (an abstract method, or one without a body).
+    decorators: HashSet<u32>,
+    /// The class members named `constructor` (not computed).
+    constructors: Vec<oxc_span::Span>,
+}
+
+pub(crate) fn erased(program: &ast::Program) -> Erased {
+    struct Collect(Erased);
     impl<'a> Visit<'a> for Collect {
+        fn visit_class_element(&mut self, it: &ast::ClassElement<'a>) {
+            let key = match it {
+                ast::ClassElement::MethodDefinition(m) => Some(&m.key),
+                ast::ClassElement::PropertyDefinition(p) => Some(&p.key),
+                ast::ClassElement::AccessorProperty(p) => Some(&p.key),
+                _ => None,
+            };
+            if let Some(k) = key
+                && !k.is_computed()
+                && k.static_name().is_some_and(|n| n == "constructor")
+            {
+                self.0.constructors.push(it.span());
+            }
+            walk::walk_class_element(self, it);
+        }
+
         fn visit_method_definition(&mut self, it: &ast::MethodDefinition<'a>) {
             if it.r#type.is_abstract() || it.value.body.is_none() {
-                self.0.extend(it.decorators.iter().map(|d| d.span.start));
+                self.0.decorators.extend(it.decorators.iter().map(|d| d.span.start));
             }
             walk::walk_method_definition(self, it);
         }
     }
-    let mut c = Collect(HashSet::new());
+    let mut c = Collect(Erased { decorators: HashSet::new(), constructors: vec![] });
     c.visit_program(program);
     c.0
 }
