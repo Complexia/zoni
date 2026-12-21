@@ -228,6 +228,25 @@ pub fn pick_arg(t: &Ty, numbers: &[String], overridden: bool, rng: &mut Rng) -> 
     }
 }
 
+/// Check that every case calls an exported function with as many
+/// arguments as it has parameters, each of a type the command line can
+/// pass (a `// @case` line is written by hand).
+pub fn check_cases(m: &Module, cases: &[Case]) -> Result<(), String> {
+    for c in cases {
+        let Some(f) = m.functions.iter().find(|f| f.name == c.function && f.exported) else {
+            return Err(format!("`@case {}`: no exported native function `{}`", c.function, c.function));
+        };
+        let tys = f.param_tys();
+        if tys.len() != c.args.len() {
+            return Err(format!("`@case {}`: `{}` takes {} arguments, but the case gives {}", c.function, c.function, tys.len(), c.args.len()));
+        }
+        for (t, a) in tys.iter().zip(&c.args) {
+            crate::parse_arg(t, a).map_err(|e| format!("`@case {}`: {e}", c.function))?;
+        }
+    }
+    Ok(())
+}
+
 /// Generate cases for every exported native function.
 pub fn generate_cases(m: &Module, src: &SourceFile, per_fn: usize, seed: u64) -> Vec<Case> {
     let overrides = number_overrides(src);
@@ -240,7 +259,8 @@ pub fn generate_cases(m: &Module, src: &SourceFile, per_fn: usize, seed: u64) ->
         let tys = f.param_tys();
         // Structs and in-out parameters have no command-line form; drive
         // such functions through scalar entry points.
-        if tys.iter().any(|t| matches!(t, Ty::Struct(_))) || (0..tys.len()).any(|i| f.mode(i) != zoni_core::ParamMode::Value) {
+        // Neither do options (`number | undefined`).
+        if tys.iter().any(|t| matches!(t, Ty::Struct(_) | Ty::Option(_))) || (0..tys.len()).any(|i| f.mode(i) != zoni_core::ParamMode::Value) {
             continue;
         }
         let numbers: Vec<String> =

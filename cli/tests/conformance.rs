@@ -87,6 +87,31 @@ fn rejections_have_stable_codes() {
     }
 }
 
+/// `zoni diff` reports a `@case` it cannot run instead of panicking, and
+/// skips exported functions whose parameters have no command-line form.
+#[test]
+fn diff_checks_cases() {
+    let bin = env!("CARGO_BIN_EXE_zoni");
+    let diff = |f: &str| Command::new(bin).args(["diff", "--no-node"]).arg(root().join(f)).output().unwrap();
+    let out = diff("tests/diff/case_arity.ts");
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("`f` takes 2 arguments, but the case gives 1") && !text.contains("panicked"), "{text}");
+
+    let out = diff("tests/diff/optional_case.ts");
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("cannot pass an argument of type Option<f64>") && !text.contains("panicked"), "{text}");
+
+    let out = diff("tests/conformance/ts_optional_entry.ts");
+    let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("warning[ZT0106]") && text.contains("0 mismatches"), "{text}");
+    let check = Command::new(bin).args(["check", "--json"]).arg(root().join("tests/conformance/ts_optional_entry.ts")).output().unwrap();
+    assert!(check.status.success());
+    assert!(String::from_utf8_lossy(&check.stdout).contains("\"code\":\"ZT0106\""));
+}
+
 #[test]
 fn hidden_allocation_is_caught() {
     let bin = env!("CARGO_BIN_EXE_zoni");

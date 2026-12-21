@@ -13,22 +13,22 @@ A function opts in by starting its body with the directive `"use native"`. Every
 | Area | Supported |
 | --- | --- |
 | Declarations | Top-level `function` and `export function` with `"use native"` |
-| Parameter types | `number`, `boolean`, `Uint8Array` (a borrowed, read-only view) |
-| Return types | `number`, `boolean`, `void`, `number \| undefined` |
+| Parameter types | `number`, `boolean`, `Uint8Array` (a borrowed, read-only view; `Uint8Array<ArrayBuffer>`, `<ArrayBufferLike>` and `<SharedArrayBuffer>` are the same view), `number \| undefined`. Optional `x?: number` and defaults `x = d`, `x: number = d` for `number` parameters (below) |
+| Return types | `number`, `boolean`, `void`, `number \| undefined`, annotated or inferred (below) |
 | Statements | `const`, `let`, `if`/`else`, `while`, `do`/`while`, `for (;;)`, `break`, `continue`, `return`, blocks, expression statements |
 | Assignments | `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `<<=`, `>>=`, `>>>=`, `&=`, `\|=`, `^=`, `++`, `--` on local variables, as statements |
 | Operators | `+ - * / %` on numbers, `< <= > >=`, `===`, `!==`, `& \| ^ ~ << >> >>>`, unary `- + !`, `&&`/`\|\|` on booleans, `??`, `?:` |
-| Values | Number and boolean literals, `undefined`, `NaN`, `Infinity`, `Number.MAX_SAFE_INTEGER` and the other `Number` constants |
+| Values | Number and boolean literals, `undefined`, `NaN`, `Infinity`, `Number.MAX_SAFE_INTEGER` and the other `Number` constants, module-level `const` bindings of number and boolean literals (below) |
 | Bytes | `.length`, `bytes[i]`, `bytes.subarray(begin?, end?)` (a view, no copy), `bytes.slice(begin?, end?)` (a copy: an allocation) |
 | Math | `Math.floor`, `Math.trunc`, `Math.abs`, `Math.min(a, b)`, `Math.max(a, b)` |
-| Calls | Other `"use native"` functions in the same file, including recursion |
+| Calls | Other `"use native"` functions in the same file, including recursion. Missing trailing arguments for optional and default parameters are `undefined` |
 | Narrowing | `x !== undefined && ..x..`, `x === undefined \|\| ..x..`, `x !== undefined ? ..x.. : ..`, and `if (x === undefined) return ..` before uses of `x`. These narrow a `const` or, in `ensures`, `result` |
 | Contracts | Directives after `"use native"`: `"requires <expr>"`, `"ensures <expr>"` (with `result`), `"allocations N"`, `"effects { .. }"`, `"panics never"`. `zoni prove` checks them with Z3 under exact IEEE-754 semantics |
 | Loop invariants | `"invariant <expr>"` directives at the start of a loop body: they hold each time the loop tests its condition. Plain TypeScript ignores them |
 
 ## Rejected (for now)
 
-Strings and template literals, objects, arrays, classes, closures, `null`, BigInt, `**`, loose equality (`==`, `!=`), `switch`, `try`/`throw`, `for…in`/`for…of`, labels, `var`, destructuring, default/optional/rest parameters, generics, `async`/generators, calls to functions without `"use native"`, assignments used as values, and `&&`/`||` on non-booleans (they return an operand, not a boolean). Each produces a diagnostic. See [DIAGNOSTICS.md](DIAGNOSTICS.md).
+Strings and template literals, objects, arrays, classes, closures, `null`, BigInt, `**`, loose equality (`==`, `!=`), `switch`, `try`/`throw`, `for…in`/`for…of`, labels, `var`, destructuring, rest parameters, optional and default parameters other than `number`, contracts on functions with a default parameter, module-level bindings other than literal `const`s, imported names, generics, `async`/generators, calls to functions without `"use native"`, assignments used as values, and `&&`/`||` on non-booleans (they return an operand, not a boolean). Each produces a diagnostic. See [DIAGNOSTICS.md](DIAGNOSTICS.md).
 
 ## Notable translations
 
@@ -42,6 +42,37 @@ Strings and template literals, objects, arrays, classes, closures, `null`, BigIn
 | `x ?? d` | `is_some(x) ? x : d`, where `d` runs only if needed |
 | `do { B } while (c)` | `while true { B } step { if !c { break } }`, so `continue` re-tests `c` |
 | Falling off the end of a `number \| undefined` function | `return None` |
+| `function f(x: number, k = 2)` | `fn f(x: f64, k$arg: Option<f64>)`, starting with `let k = if is_some(k$arg) { unwrap(k$arg) } else { 2.0 }` |
+| `f(1)` for that `f` | `f(1.0, None)` |
+| `const K = 48` read in a native function | `48.0` |
+
+## Inferred return types
+
+A function without a return type annotation gets one from its body: the types of the values its `return` statements give (`undefined` for `return;`), plus `undefined` if it can reach its end. The function is then translated exactly as if it had been annotated with that type, so every value is checked against it as usual.
+
+| Returned | Inferred |
+| --- | --- |
+| nothing, `return;` or `undefined` only | `void` |
+| only booleans | `boolean` |
+| only numbers, and it cannot reach its end | `number` |
+| numbers, element reads (`bytes[i]`), `number \| undefined` values and `undefined` | `number \| undefined` |
+| anything else (`boolean \| undefined`, a number and a boolean, a `Uint8Array`) | rejected (`ZT0102`) |
+
+An element read is `number | undefined` even though TypeScript types it `number`: out of range it is `undefined`. A function whose return type depends on its own, through calls to unannotated functions, is rejected (`ZT0102`); TypeScript cannot infer it either. Async functions and generators are not inferred.
+
+## Module-level constants
+
+A top-level `const X = <literal>`, where the literal is a number (possibly negated, as in `-0`) or a boolean, with no type annotation or the matching `number`/`boolean`, is read by native functions as that literal. Nothing else at the top level is: not `let`, not computed initializers (`const K = 1 << 4`), not enums, and not imported names, since a file is analyzed alone.
+
+Reading a `const` before its declaration has run throws a `ReferenceError`, so Zoni accepts a read only when the constant is always initialized by the time the function can run:
+- a function declaration is hoisted, so it can be called before the rest of the module runs. It may read `X` only if the module evaluates no imports (an import cycle could call it first; `import type` is fine) and everything that runs before `X`'s declarator only declares things: every earlier top-level statement, and every earlier declarator of the same `const` (in `const Y = f(1), X = 3`, `f` runs first). Declaring things means functions, types, and names bound to literals or function values; a destructuring pattern does not count, since its defaults run code;
+- an arrow function or function expression bound to a `const` (`zoni analyze`) exists only once its own statement has run, so it may read constants declared in earlier statements.
+
+Otherwise the read is rejected (`ZT0201`).
+
+## Optional and default parameters
+
+`x?: number` (also `x?: number | undefined`) is a `number | undefined` parameter. `x = d` or `x: number = d` takes `d`, which must be a `number`, whenever the argument is `undefined`, whether it was left out or passed explicitly. Defaults are evaluated left to right on entry, only when needed, with the earlier parameters in scope; reading a later parameter is a temporal dead zone error (`ZT0203`). A native caller may leave out trailing optional and default arguments; each missing one is `undefined`. Defaults of other types are rejected, and so are `requires`/`ensures` clauses on a function with a default parameter, since a clause speaks of the arguments before the defaults apply. A `number | undefined` parameter has no command-line form, so an exported function with one is not an entry point of an executable: `zoni check` warns (`ZT0106`), `zoni build` leaves it out, and `zoni diff` tests it only through other exported functions (a `// @case` line for it is an error).
 
 ## Proofs
 
@@ -49,9 +80,11 @@ Strings and template literals, objects, arrays, classes, closures, `null`, BigIn
 
 The encoding keeps a value that is provably an exact integer (|v| ≤ 2^53, never `-0`, possibly NaN behind a flag) in linear integer arithmetic. Byte arithmetic and comparisons, such as the four-byte reader, therefore prove in milliseconds. A loop-carried `number` that enters a loop as an exact integer stays one at the loop head. That is not assumed: every sum, difference or product that could pass 2^53, and every back edge that brings a non-integer, adds an obligation "the number stays an exact integer". FNV-1a written with `*` instead of `Math.imul` fails it, correctly: the product reaches 2^56, and JavaScript rounds it. Floating-point division and products of arbitrary doubles are bit-blasted and can time out. They are reported as unknown, never as proved. `tests/soundness/ts_numbers.ts` collects the edges.
 
-## Temporal dead zone
+## Temporal dead zone and shadowing
 
-Using a `let`/`const` before its declaration in the same block is a `ReferenceError` in JavaScript. Zoni rejects it statically (`ZT0203`) instead of resolving the name to an outer binding.
+Using a `let`/`const` before its declaration in the same block is a `ReferenceError` in JavaScript. Zoni rejects it statically (`ZT0203`) instead of resolving the name to an outer binding. The same holds for a parameter read by an earlier parameter's default.
+
+Any local, parameter or top-level declaration hides the global of the same name, including while it is in its temporal dead zone: with `const Math = 5` later in the block, or a parameter `Math` after the default being evaluated, `Math.abs(x)` is a TDZ error, never the builtin. Likewise a local or parameter hides a native function of the same name, so `g(g)` with a parameter `g` is a call of a number, which is rejected. A `let` or `const` in the function body that reuses a parameter's name is a JavaScript `SyntaxError`, and is rejected (`ZT0001`).
 
 ## Boundary
 

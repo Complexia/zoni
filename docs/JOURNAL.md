@@ -706,6 +706,66 @@ Over all 55 challenged functions: 2,361 mutants; killed 693 → 1,100; survived 
 
 **Lesson.** The challenge found weak contracts in most examples, including those that had already been through five adversarial reviews. The reviews asked whether a proof could be wrong. This asks whether a correct proof says anything. A survivor with a concrete input reads like a counterexample and is as easy to act on. "Possibly equivalent" is often a weak input generator, not an equivalent mutant: sampling bytes from the file's `// @case` lines turned many of the HTTP parser's from equivalent to killed or concrete.
 
+## 2026-12-21 · E25: First compatibility work from the scoreboard
+
+**Setup.** E22's scoreboard suggested the cheapest unlocks: inferred return types (20 clean single-blocker functions), `Uint8Array<ArrayBuffer>` type arguments (67 blocked), and module-level constants. We implemented those and optional and default `number` parameters, one at a time, and measured the corpus after each (`corpus/analyze.sh`, numbers in [COMPATIBILITY.md](COMPATIBILITY.md)).
+
+**What changed.**
+- **Inferred return types.** A function without a return type annotation gets the type its returned values and its reachable end give: `void`, `boolean`, `number` or `number | undefined` (an element read counts as `number | undefined`, unlike in TypeScript). It is then lowered exactly as if annotated with it, so every value is checked against it on the existing path. A function whose type depends on itself through calls is rejected, as TypeScript does, and so is a combination outside the subset (`boolean | undefined`, `number` and `boolean`). Functions are inferred in dependency order, so they can call each other in any order.
+- **Module-level constants.** A top-level `const X = <number or boolean literal>` is read as the literal. The read must not happen before the declaration has run, which throws a `ReferenceError`. A function declaration is hoisted and can be called before the rest of the module runs: by earlier top-level code, or through an import cycle. It may read `X` only if the module evaluates no imports and every earlier top-level statement only declares things. An arrow or function expression bound to a `const` may read constants of earlier statements. This is a static rule, not an assumption: the six corpus functions it rejects are function declarations in modules that import values.
+- **`Uint8Array<ArrayBuffer>`**, `<ArrayBufferLike>` and `<SharedArrayBuffer>`: the same view as `Uint8Array`.
+- **Optional and default `number` parameters.** `x?: number` is a `number | undefined` parameter. A default applies whenever the argument is `undefined`, including an explicit `undefined`, and is evaluated left to right with only the earlier parameters in scope. Native callers may leave out trailing optional arguments, which become `undefined`. Contracts on functions with a default are rejected, since a clause speaks of the arguments before the defaults apply.
+
+**Results.**
+
+| Step | Eligible |
+| --- | ---: |
+| before | 36 of 3138 (1.1%) |
+| + inferred return types | 56 |
+| + type arguments | 56 |
+| + module-level literal constants | 57 |
+| + optional and default `number` parameters | 57 (1.8%) |
+
+- Return-type inference gave all 20 of E22's clean predictions: fflate's bit and byte readers and uuid's MD5 and SHA-1 helpers, which are now 9 and 10 eligible functions where there were none.
+- Type arguments and optional parameters unlocked nothing, as E22 predicted. They do remove 67 and 775 reported blockers and uncover hidden ones: uuid's `offset ??= 0` and `offset + 16` on an optional parameter, which used to be skipped uses.
+- Module-level literal constants unlocked one function, hono's `parseIPv6HexCode`. Top-level constants in this corpus are almost all objects, arrays and computed values.
+- All 57 build with clang. Z3 proves 56 vacuously (no obligations). fflate's `b8` has two unproved "exact integer" obligations, since its product can pass 2^53.
+
+**Two defects found, both older than this work.**
+
+| Defect | Fix |
+| --- | --- |
+| The Core checker treated `while true { .. } step { if !c { break } }`, the translation of `do … while (c)`, as a loop that never exits: it looked for a `break` in the body only. A function ending in a `do … while` therefore had no final `return`. Annotated `number` it was accepted, and annotated `number \| undefined` it lacked its `return undefined`. The interpreter printed `undefined`, C returned garbage and Rust trapped (10 of 14 cases wrong). Inference would have inferred `number` for such a function | `block_diverges` also looks in the step (`compiler/core/src/check.rs`). `tests/reject/do_while_falls_off.ts` is now rejected (ZT0303), and `loopExit`/`loopExitTyped` in `tests/conformance/ts_infer_return.ts` agree on every engine |
+| A top-level declaration named `Math`, `Number`, `NaN`, `Infinity` or `undefined` did not hide the global. With `const Math = { floor: … }`, a native `Math.floor(x)` was translated as the builtin: `f(1.5)` gave 9007199254740992 where Node gives 10 | Top-level value names hide those globals, so such uses are rejected (`tests/reject/shadowed_globals.ts`, `shadowed_nan.ts`) |
+
+**Tests.** `tests/conformance/ts_infer_return.ts`, `ts_module_consts.ts`, `ts_type_args.ts` and `ts_optional_params.ts` (3,437 cases with the suite's seed, 0 mismatches across Node, Core, lowered Core, C, `rustc`, Rattle and proved Rattle). Fourteen new rejection tests in `tests/reject/` (and nine more after the review, below). The analysis fixtures now cover each feature. `check`, `core` and `verify` print byte-identical output, before and after, for every earlier test and example (183 comparisons). An argument of type `number | undefined` still has no command-line form, so the optional-parameter tests drive internal functions through exported ones.
+
+**Not done, and why.**
+- **Imported constants and functions** (date-fns' unit conversions, 12 clean). They need cross-file resolution. Faking it per file would not be sound.
+- **Enums** (jsonc-parser's `CharacterCodes`). Node's type stripping does not run them, and a non-`const` enum is a mutable object.
+- **Computed constants** (`const K = 1 << 4`, `2 ** 32`). They would need constant folding with exact JavaScript semantics.
+- **Narrowing parameters.** `x !== undefined` narrows only `const` bindings, so an optional parameter is usable only through `??`, `=== undefined` and passing it on. Narrowing parameters that are never assigned would be the next small step. `??=` is also unsupported.
+- **`boolean` optional and default parameters.** They need a `boolean | undefined` type.
+
+**Lesson.** The scoreboard's `clean` column predicted the unlocks exactly (20 and 1). `only` without `clean` predicted nothing: the features with large `blocks` counts mostly uncovered the next blocker. Both defects were found by asking, of each new feature, what the code it relies on assumes: inference relies on the fall-off check, and module constants on name resolution at the top level.
+
+**Adversarial review (the eighth).** An independent review of this branch found two defects in the new features, both translations of code that throws in JavaScript into code that returns a value, and four older ones.
+
+| Finding | Fix |
+| --- | --- |
+| `const Y = f(1), X = 3`: `f` reads `X` before it is initialized (a `ReferenceError` when the module loads), but only earlier *statements* were checked, so `x + X` became `x + 3`. Also through `export const` | Each declarator counts: a constant is initialized first only if no earlier declarator of its statement runs code. A destructuring declarator never counts as running nothing, since its defaults run code (`const { a = f(1) } = 0 as {}`) (`tests/reject/module_const_declarator.ts`, `_export.ts`, `module_const_pattern_default.ts`) |
+| `function f(y = Math.abs(-2), Math = 1)`: the parameter `Math` is in its TDZ while `y`'s default runs, which throws. The checks for `Math.f(..)` and `Number.CONST` looked only at bound names, not at names in their TDZ, so the builtin was used. The local form, `const a = Math.abs(x); const Math = 5`, predates this work | One test, `is_global`, covers locals, parameters, names in their TDZ, rejected names and top-level declarations, for `Math`, `Number`, `NaN`, `Infinity` and `undefined` (`default_param_global_tdz*.ts`, `local_global_tdz*.ts`) |
+| (older) A parameter or local named like a native function did not hide it: `g(g)` with a parameter `g` called the native `g`, where JavaScript throws a `TypeError` | Calls check local scopes first (`call_shadowed_function.ts`) |
+| (older) `let a` in a function body that redeclares the parameter `a`, a `SyntaxError`, was accepted | Rejected with ZT0001 (`param_redeclared.ts`) |
+| (older) `zoni diff` panicked ("unbound local") on a `@case` line with fewer arguments than parameters | Every case is checked first: an exported function, the right number of arguments, each of a type the command line can pass (`tests/diff/case_arity.ts`, `optional_case.ts`, test `diff_checks_cases`) |
+| An exported function with an optional or default parameter was reported `native` by `zoni check`. `zoni build` then left it out silently, and `zoni diff` aborted the whole file | `zoni check` warns (ZT0106, new), and `zoni diff` skips it as it does functions with struct parameters (`tests/conformance/ts_optional_entry.ts`) |
+
+The corpus scoreboard is byte-identical after these fixes, and so is the output of `check`, `core` and `verify` on every earlier test and example.
+
+**Lesson.** Both new defects were the TDZ again, at a finer grain than the rule had been written for: declarators within a statement, and parameters within a parameter list. A rule about "before" has to name the unit of evaluation it orders.
+
+**Open.** The fixes themselves have not been reviewed again.
+
 ## 2026-12-21 · E26: Guarded entries for exported functions
 
 **Problem.** Number lowering specializes a function's `number` parameters only when every call inside the module passes an integer (E9, E23). An exported function can be called with anything, so its parameters stayed `f64`, together with every local derived from them. In `bench/sniff`, the loop counter `i < iterations` stayed a double, and so did everything compared with it.

@@ -7,6 +7,7 @@ pub mod codes {
     pub const UNINITIALIZED: &str = "ZT0103";
     pub const DUPLICATE: &str = "ZT0104";
     pub const LOOSE_EQUALITY: &str = "ZT0105";
+    pub const NO_ENTRY: &str = "ZT0106";
     pub const UNKNOWN_NAME: &str = "ZT0201";
     pub const CALLS_NON_NATIVE: &str = "ZT0202";
     pub const TDZ: &str = "ZT0203";
