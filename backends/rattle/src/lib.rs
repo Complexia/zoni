@@ -366,7 +366,7 @@ impl<'m> Emitter<'m> {
                     format!("{ind}if {c} {{\n{t}{ind}}} else {{\n{e}{ind}}}\n")
                 }
             }
-            StmtKind::While { cond, body, step, inv } => {
+            StmtKind::While { cond, body, step, inv, .. } => {
                 self.tmp += 1;
                 let id = self.tmp;
                 // Rattle's loop state holds the variables still in use, so

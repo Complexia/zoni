@@ -366,21 +366,38 @@ fn real_main() -> ExitCode {
             if strict || evidence.is_some() {
                 let out = frontend(&src);
                 let v = verify_module(&src, &out.module, prove_options_build());
-                let settings = strict::Settings { backend: &backend, proved, lowered: !no_lower, trap_proofs: trap_proofs && backend == "c", output: &output, strict, target: &target };
-                let (doc, failures) = strict::assemble(&src, &file, &out.module, &v, &info, &settings);
+                let settings = strict::Settings { backend: &backend, proved, lowered: !no_lower, trap_proofs: trap_proofs && backend == "c", output: &output, strict, cc: &cc, target: &target };
+                let (mut doc, failures) = strict::assemble(&src, &file, &out.module, &v, &info, &settings);
+                // A failed strict build leaves nothing behind that could be
+                // mistaken for its output: not the executable or addon, not
+                // the C, not the addon's declarations (which this build wrote).
+                let failed = strict && !failures.is_empty();
+                if failed {
+                    let _ = std::fs::remove_file(&output);
+                    let _ = std::fs::remove_file(output.with_extension("c"));
+                    if node {
+                        let _ = std::fs::remove_file(output.with_extension("d.ts"));
+                    }
+                    doc["output"]["removed"] = serde_json::json!(true);
+                }
                 if let Some(p) = &evidence {
                     if let Err(e) = std::fs::write(p, serde_json::to_string_pretty(&doc).unwrap() + "\n") {
                         eprintln!("error: cannot write {}: {e}", p.display());
+                        if strict {
+                            let _ = std::fs::remove_file(&output);
+                            if node {
+                                let _ = std::fs::remove_file(output.with_extension("d.ts"));
+                            }
+                        }
                         return ExitCode::from(2);
                     }
                     eprintln!("wrote the build's evidence to {}", p.display());
                 }
-                if strict && !failures.is_empty() {
+                if failed {
                     eprintln!("error: strict build failed: {} requested guarantee(s) not established", failures.len());
                     for f in &failures {
                         eprintln!("  {f}");
                     }
-                    let _ = std::fs::remove_file(&output);
                     return ExitCode::FAILURE;
                 }
                 if strict {
@@ -682,7 +699,7 @@ fn proved_trap_free(module: &zoni_core::Module) -> std::collections::BTreeSet<u3
     // it qualifies (each proved the `requires` at its calls).
     for (i, p) in proofs.iter().enumerate() {
         let f = &module.functions[i];
-        if p.all_proved() && (f.contract.requires.is_empty() || !f.exported) {
+        if p.proved_except_termination() && (f.contract.requires.is_empty() || !f.exported) {
             out.insert(i as u32);
         }
     }
@@ -963,6 +980,9 @@ pub(crate) struct RattleOutcome {
     /// Rattle proved every stated clause (else they were left out).
     pub proved: bool,
     pub rejected: bool,
+    /// Left out after a build error that named no function (the build was
+    /// retried first): not a verdict about this contract.
+    pub unexplained: bool,
 }
 
 fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, quiet: bool) -> Result<Vec<RattleOutcome>, String> {
@@ -1012,6 +1032,10 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
     // Functions left out because Rattle rejected (not just failed to prove)
     // what was stated.
     let mut rejected = std::collections::BTreeSet::new();
+    // Left out after an error that named no function, which may come from
+    // Bazel or the machine rather than from the contracts.
+    let mut unexplained = std::collections::BTreeSet::new();
+    let mut retried = false;
     let (rt, invariants) = loop {
         let (rt, invariants) = zoni_backend_rattle::emit_proved(&module, &skip, &no_invariants).map_err(|e| format!("error: {}", e.0))?;
         // Bazel builds every source and proof file in the module, so only
@@ -1071,15 +1095,31 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
             rejected.insert(f.clone());
             skip.insert(f);
         }
+        if progress {
+            // A new build: a later unexplained error gets its own retry.
+            retried = false;
+        }
         if !progress {
-            // An error that points nowhere useful: build once more with no
-            // contracts at all.
+            // An error that points nowhere useful may be transient (a busy
+            // machine, the Bazel server): build the same thing once more
+            // before giving anything up.
+            if !retried {
+                retried = true;
+                continue;
+            }
+            retried = false;
+            // Still failing: build once more with no contracts at all, and
+            // say so, with the error.
             let open: Vec<String> = open.iter().map(|f| f.name.clone()).collect();
             if open.is_empty() {
                 eprint!("{err}");
                 return Err(format!("the proved Rattle build failed (see above; the crate is {})", dir.join("src/main.rt").display()));
             }
-            rejected.extend(open.iter().cloned());
+            eprintln!("warning: the proved Rattle build failed twice with an error that names no function; building without the contracts of {}:", open.join(", "));
+            for l in err.lines().filter(|l| !l.trim().is_empty()).take(8) {
+                eprintln!("  | {l}");
+            }
+            unexplained.extend(open.iter().cloned());
             skip.extend(open);
         }
     };
@@ -1102,6 +1142,7 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
                 why_none: t.why_none.clone(),
                 proved: !t.clauses.is_empty() && !skip.contains(&f.name),
                 rejected: rejected.contains(&f.name),
+                unexplained: unexplained.contains(&f.name),
             });
             if quiet {
                 continue;
@@ -1130,7 +1171,13 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
                 rest += &format!("; {} clause(s) have no exact integer restatement after number lowering", t.unrestated);
             }
             if skip.contains(&f.name) {
-                let why = if rejected.contains(&f.name) { "Rattle rejected what was stated" } else { "Rattle could not prove all of them" };
+                let why = if unexplained.contains(&f.name) {
+                    "the Rattle build failed with an error that names no function (see the warning)"
+                } else if rejected.contains(&f.name) {
+                    "Rattle rejected what was stated"
+                } else {
+                    "Rattle could not prove all of them"
+                };
                 eprintln!("  `{}`: {what} left out, since {why} (`zoni prove` checks the contract on Core){rest}", f.name);
             } else {
                 eprintln!("  `{}`: Rattle proved {what} about the compiled code, for every call that returns{rest}", f.name);
@@ -1235,8 +1282,17 @@ fn prove_details(m: &zoni_core::Module, opts: &zoni_prove::Options) -> (Vec<zoni
     let proofs = zoni_prove::prove_module(m, opts);
     // No trap is reachable from `f` if its own obligations (including
     // inlined callees) are proved and every callee is trap-free too.
+    // A proof assumes the contracts of the callees it does not inline, so
+    // it only counts when those contracts are established; and no proof
+    // covers the call-depth limit, which recursion can reach.
     let n = m.functions.len();
-    let mut safe: Vec<bool> = proofs.iter().map(|p| p.traps_proved() && !p.vacuous).collect();
+    let established = strict::contracts_established(m, &proofs);
+    let depth = zoni_verify::effects::depth_can_trap(m);
+    let mut safe: Vec<bool> = proofs
+        .iter()
+        .enumerate()
+        .map(|(i, p)| p.traps_proved() && !p.vacuous && !depth[i] && p.assumed.iter().all(|g| established.get(g).copied().unwrap_or(false)))
+        .collect();
     loop {
         let mut changed = false;
         for i in 0..n {
@@ -1292,7 +1348,7 @@ fn prove_details(m: &zoni_core::Module, opts: &zoni_prove::Options) -> (Vec<zoni
         .iter()
         .zip(safe)
         .map(|(p, safe)| {
-            let contract: Vec<_> = p.obligations.iter().filter(|o| !o.kind.is_trap()).collect();
+            let contract: Vec<_> = p.obligations.iter().filter(|o| o.kind.is_contract()).collect();
             zoni_verify::report::ProofSummary {
                 name: p.name.clone(),
                 no_traps: if p.unsupported.is_some() { None } else { Some(safe) },
@@ -1329,6 +1385,7 @@ fn prove_text(src: &SourceFile, p: &zoni_prove::FnProof) -> String {
             // well-definedness obligations is not proved.
             Status::Proved if undefined_somewhere(p, o) => ("proved ", "\n           only where the clause is defined: a well-definedness obligation for it is not proved".to_string()),
             Status::Proved => ("proved ", String::new()),
+            Status::Unknown if zoni_prove::opaque_kind(&o.kind) => ("UNKNOWN", " not encoded".to_string()),
             Status::Unknown => ("UNKNOWN", " solver gave up".to_string()),
             Status::Refuted { args, replay } => {
                 let at = replay.at.map(|s| format!(" (line {})", src.line_col(s.lo).0)).unwrap_or_default();

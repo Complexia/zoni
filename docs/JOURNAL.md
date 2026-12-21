@@ -840,10 +840,24 @@ The contract proofs in a build use a fixed Z3 resource budget (50,000,000 per ob
 
 **Regression test.** `strict_builds` in `cli/tests/conformance.rs`.
 
+**Adversarial review.** An independent review confirmed that no unproved, unsupported, vacuous or assumed contract got through, and that `zoni verify` was unchanged on 105 files. It also found these defects, now fixed and covered by tests:
+1. **`panics never` and `effects {}` passed on recursion that always traps on the call-depth limit.** Strict passed, the evidence said "no traps", and the executable exited with "call depth limit exceeded". The effect analysis and the proof fixpoint both ignored that trap. Now a call that can recur, or a call chain as long as the limit, is a panic site with the reason (`zoni_verify::effects::depth_can_trap`), and no trap proof covers it. This changes `zoni verify` too: recursive functions no longer claim to have no reachable traps.
+2. **Trap freedom was reported as proved when the proof assumed a refuted callee contract** (`b[small(x)]` with `small`'s `ensures result < 4` refuted). The C build was not affected, because its check omission already required every assumed callee to be fully proved. Now every report requires the assumed contracts to be established (`strict::contracts_established`, the same greatest fixpoint the contracts use).
+3. **The source hash was read from disk after the build,** so an edit during the build was recorded instead of the compiled text. Now the loaded text is hashed.
+4. **A failed strict build left the executable behind when the evidence could not be written.** Now the executable and the C file are removed before the evidence is written, and the evidence records `"removed": true`.
+5. **A refuted loop invariant passed strict when the function had no contract.** Invariants now count as stated guarantees.
+6. **A contract with only `requires` could never pass a strict proved Rattle build.** Without an `ensures`, the compiled code has nothing left to prove, so it now reports "nothing to prove".
+
+A full test run then exposed a pre-existing reporting defect on the proved Rattle path. When Bazel failed with an error that named no function (here, most likely contention between two parallel proved builds on a loaded machine), every contract was left out and labelled "Rattle rejected what was stated". Strict builds still failed, so nothing was overstated, but an ordinary build lost its proved contracts to noise, under a false reason. Such a build is now retried once. If it fails again, it prints the error, and the evidence says the contracts were left out after "an error that names no function".
+
+Smaller fixes: the trusted base names the C compiler that was used. The trap-freedom entry says "proved" or "not established", with the analysis's reachable traps listed separately. Tests: `tests/strict/review.zn` and `tests/strict/requires_only.zn` in `strict_builds`.
+
 **Open.**
 - Termination beyond loop-free code needs `decreases` clauses.
 - `zoni verify --save` and build evidence use two schemas. `zoni evidence` should also check build evidence against the executable's hash.
 - The TypeScript → Core translation is tested, not proved, and the evidence lists it as trusted.
+- On the proved Rattle path, a contract left out of an `.internal` clone does not appear in the evidence: only the Core name is looked up.
+- `strict_builds` returns early, and passes, when Z3 or Clang is missing, as the other tool-dependent tests do. It prints "skipping". Reports from full runs count those lines.
 
 ## 2026-12-21 · E28: Node and Bun native addons
 
@@ -886,3 +900,60 @@ The contract proofs in a build use a fixed Z3 resource budget (50,000,000 per ob
 - **Cost.** Each Uint8Array argument now costs one call of the captured getter. On this machine, `find` on a 10-byte buffer went from 114 to 243 ns per call in Node and from 160 to 288 ns in Bun. The figures were measured under load, so compare the ratios rather than the earlier 76/140 ns. The getter could be skipped on hosts whose `napi_is_arraybuffer` was shown at load to reject every kind of shared memory (Node). That optimization is not done yet.
 
 The `.c` file is still written next to the output and removed afterwards unless `--emit-c` is given, as for executables, so a user's `foo.c` next to `foo.ts` would be overwritten. Fixing that, together with the executable target, is on the backlog.
+
+## 2026-12-21 · E29: Termination measures
+
+**Problem.** Build evidence (E27) separated partial correctness from termination, but it could establish termination only for code without loops or recursion. Every loop got "only partial correctness is claimed", even a loop as simple as a countdown. A proved `ensures` on a function that may never return says little.
+
+**Built.**
+- **Syntax.** `.zn` accepts `decreases e1, e2, ..` on `while` loops (next to `invariant`) and on functions. The clauses are integer expressions, under contract semantics (mathematical integers), compared lexicographically. A `for` loop gets the implicit measure `end - i`, which the prover checks like a written one.
+- **Core and checks.** Core carries `While.dec` and `Contract.decreases`, plus `decreases_stated`, which records whether the source wrote any measure (implicit ones do not count). `zoni_core::ir::call_sccs` computes the call graph's cycles (Tarjan). The Core checker requires integer measures, and one length across a recursive cycle.
+- **Proof obligations** (`compiler/prove`). Both kinds are termination obligations, kept apart from trap and partial-correctness obligations:
+  - **`Decreases`** for loops. At each back edge, the measure at the start of the iteration (taken after the invariants are assumed, before the condition is evaluated) is non-negative, and the measure now is lexicographically smaller.
+  - **`DecreasesCall`** for a call within a recursive cycle, inlined or not. The callee's measure on its arguments is smaller than the caller's measure on entry, which is non-negative.
+
+  Well-definedness of a measure is not an obligation. Any total reading of its clauses is a valid measure, and compiled code never evaluates it.
+- **Interpreter.** `zoni run --contracts` checks both kinds at run time and traps with "termination measure did not decrease". A refuted termination obligation is therefore replayed like every other refutation.
+- **What counts as termination** (`strict::terminates`). A function terminates if it, and every function it can reach, are each fine on their own:
+  - every loop has a measure;
+  - a function in a recursive cycle has a measure;
+  - Z3 proved every termination obligation.
+
+  A measure proof may assume loop invariants, callee preconditions and assumed callee contracts. So wherever a measure is involved, here or in any function reachable from here, those must be established too. Loop-free, non-recursive code still terminates structurally.
+- **Strict builds.** A stated measure is a requested guarantee: `--strict` fails unless termination is established, and it names the reason. Termination means every call that meets the `requires` ends, by returning or by trapping, without relying on the call-depth limit. Measures are proved on the source's Core. Number lowering drops them from the lowered code, and Rattle is not asked to prove termination.
+
+**Results.**
+- `tests/strict/terminates.zn` passes strict, with termination "proved" for every function. It covers a countdown, `gcd` by recursion, a lexicographic pair, mutual recursion with one measure, a `for` loop without a written measure, and a loop whose measure relies on a callee's established `ensures`.
+- `tests/strict/terminates_fails.zn` fails with exactly 7 named failures:
+  - `spin`: a measure that does not decrease. It is unproved, not refuted, because without an invariant the loop variable is unconstrained at the head, and the model's input does not fail.
+  - `same`: refuted, and replayed by the interpreter.
+  - `skip`: the measure relies on a refuted invariant.
+  - `uses_grow`: the measure relies on a refuted callee contract.
+  - `ping`: a measured function in a cycle with an unmeasured one.
+  - The remaining two failures are the refuted invariant and the refuted contract themselves.
+- `tests/reject/zn_decreases_bool.zn` rejects a boolean measure (ZN0102).
+
+**Trust.** Unchanged in kind: termination is proved on Core by Z3, under the same encoding as the other proofs (TRUST.md). It says nothing about resource exhaustion, and the call-depth trap is a trap, not non-termination.
+
+**Open.**
+- TypeScript has no `decreases` syntax yet. Its loops get "not established" unless they are loop-free.
+- Measures over `number` (exact-integer `f64`) are not supported.
+- A loop measure could often be inferred from the loop's condition and the range analysis's facts (`n - i` for `i < n` with `i` increasing).
+
+**Review (ninth adversarial review).** Fix first. Three confirmed defects, each with a regression test:
+- **The loop measure was taken after the condition.** A condition with side effects (a call that changes an in-out argument) could move the measure, so a loop that never ends was "proved" to terminate. The prover and the interpreter now take the measure before the condition. `tests/strict/terminates_review.zn` `cond` is refuted.
+- **Relied obligations were checked only for direct callees.** A measured function whose callee's callee had a refuted precondition still counted as terminating. The check is now transitive. Also, a function with no contract at all had unproved callee preconditions ignored by `--strict`; it now fails with "precondition N of `h` is refuted". `f` in the same file.
+- **A call in a contract clause assumed the callee's `ensures`.** This defect is older than measures. In an invariant, measure or `ensures`, a call to a function that never returns made its vacuous `ensures` available, so the invariant became `false` and every obligation after it was "proved". The C build then omitted a bounds check that can fail. `tests/soundness/contract_call_vacuity.zn` segfaulted before the fix. A call in a contract clause is now inlined only if the callee is loop-free and not recursive (`zoni_core::ir::loop_free`), which means it returns or traps. Otherwise it is an unknown value. Its preconditions are obligations either way. The executable now traps with "index out of bounds", and a conformance test checks that. `vac` in `terminates_review.zn` is "unproved".
+
+**Re-review (tenth adversarial review).** No false termination claim and no false trap proof. Three regressions from the contract-call change were confirmed. Each let an `ensures` be reported proved while `zoni run --contracts` fails it. Each has a case in `tests/soundness/contract_call_callees.zn`:
+- **A callee that is not followed** (loops, recursion, depth) skipped its own `requires`. Now its preconditions are obligations, except where evaluating them would recurse.
+- **Traps inside such a callee were no longer checked.** A clause call that is not followed now carries an obligation "the call to `g` returns without failing". It is never sent to Z3 and stays unknown ("not encoded"). So a clause calling a function with a loop is never proved well-defined, and its `ensures` reads "only where the clause is defined". That is weaker than before the change, whose proofs for such calls could be vacuous.
+- **The interpreter ran a callee called from a clause with contract arithmetic,** while the prover assumed its machine-typed result. Callees now run with machine arithmetic in the interpreter too, as the prover inlines them.
+
+The review also found older crashes, now fixed:
+- A `requires` that calls its own function (directly or through another) overflowed the prover's stack. A callee's preconditions are now evaluated with the callee on the prover's stack, so the nested call is opaque.
+- Replaying a counterexample that recurses to the call-depth limit overflowed a prover thread's 2 MiB stack (`zoni verify`, `build --strict`). Prover threads now get 1 GiB, as the main thread does.
+
+Still open from that review: a constant shift in a clause goes through bit-vectors and wraps an out-of-range value (`(x + 1) >> 1` with `x == 255`). This is older than E29 and is recorded in STATE.md.
+
+Also changed: an interpreter measure whose evaluation traps is skipped rather than reported, matching the prover (well-definedness is not an obligation). `FnProof::all_proved` now includes termination obligations. Trap proofs use `proved_except_termination`, because a trap proof does not depend on termination.

@@ -1,0 +1,96 @@
+// Calls in contract clauses to callees the prover does not follow there
+// (they have a loop or recursion) (review 10). Each `ensures` was reported
+// proved although `zoni run --contracts` fails it.
+
+// The callee's `requires` was skipped: `f` is called with `x <= 1000`.
+fn opt_g(x: u32) -> u32
+    requires x > 1000
+{
+    let mut i: u32 = 0;
+    while i < 1
+        invariant i <= 1
+        decreases 1 - i
+    {
+        i = i + 1;
+    }
+    x
+}
+
+// expect opt_f: refuted
+pub fn opt_f(x: u32) -> u32
+    ensures opt_g(x) >= 0
+{
+    x
+}
+
+// The callee always traps; nothing showed the call returns.
+fn wd_g(x: u32) -> u32 {
+    let mut i: u32 = 0;
+    while i < 1
+        invariant i <= 1
+        decreases 1 - i
+    {
+        i = i + 1;
+    }
+    x / (x - x)
+}
+
+// expect wd_f: not-proved
+pub fn wd_f(x: u32) -> u32
+    ensures wd_g(x) >= 0
+{
+    x
+}
+
+// The interpreter ran the callee with contract arithmetic, so `big(255)`
+// returned 256 while the prover assumed a `u8`. Callees now run with
+// machine arithmetic in both, and `big(255)` overflows.
+fn big(x: u8) -> u8 {
+    let mut i: u32 = 0;
+    while i < 1
+        invariant i <= 1
+        decreases 1 - i
+    {
+        i = i + 1;
+    }
+    x + 1
+}
+
+// expect big_f: not-proved
+pub fn big_f(x: u8) -> u8
+    ensures big(x) <= 255
+{
+    x
+}
+
+// A `requires` that calls its own function, directly or through another,
+// overflowed the prover's stack.
+// expect self_g: not-proved
+fn self_g(x: u32) -> bool
+    requires self_g(x)
+{
+    true
+}
+
+// expect self_f: not-proved
+pub fn self_f(x: u32) -> bool {
+    self_g(x)
+}
+
+// expect mut_a: not-proved
+fn mut_a(x: u32) -> bool
+    requires mut_b(x)
+{
+    true
+}
+
+fn mut_b(x: u32) -> bool
+    requires mut_a(x)
+{
+    true
+}
+
+// expect mut_f: not-proved
+pub fn mut_f(x: u32) -> bool {
+    mut_a(x)
+}

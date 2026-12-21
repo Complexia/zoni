@@ -1,0 +1,11 @@
+// A contract with only `requires` has nothing to prove about the compiled
+// code: a strict proved Rattle build passes (journal E27).
+pub fn half(x: u32) -> u32
+    requires x % 2 == 0
+{
+    let mut y: u32 = x;
+    if y > 0 {
+        y = y / 2;
+    }
+    y
+}

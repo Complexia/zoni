@@ -88,6 +88,19 @@ pub fn analyze(m: &Module) -> Vec<FnEffects> {
         calls.push(c.calls);
         discharged.push(c.discharged);
     }
+    // The call-depth limit is a trap too (SPEC.md): a call that can recur,
+    // or a call chain as long as the limit, can reach it.
+    let reach = reachability(&calls);
+    let chain = chain_lengths(&calls, &reach);
+    for i in 0..n {
+        if let Some(&(_, span)) = calls[i].iter().find(|&&(g, _)| reach[g as usize].contains(&i)) {
+            let label = format!("a recursive call can exceed the call-depth limit ({} calls)", zoni_core::MAX_CALL_DEPTH);
+            direct[i].push(Site { effect: Effect::Panic, span, label });
+        } else if chain[i] >= zoni_core::MAX_CALL_DEPTH as usize {
+            let span = m.functions[i].span;
+            direct[i].push(Site { effect: Effect::Panic, span, label: "its call chain can reach the call-depth limit".into() });
+        }
+    }
     let mut out: Vec<FnEffects> = m
         .functions
         .iter()
@@ -144,6 +157,59 @@ pub fn analyze(m: &Module) -> Vec<FnEffects> {
         out[i].alloc_bound = alloc_bound(m, i as FnId, &mut memo, &mut visiting);
     }
     out
+}
+
+/// For each function, the functions its calls can reach (itself only
+/// through a cycle).
+fn reachability(calls: &[Vec<(FnId, Span)>]) -> Vec<BTreeSet<usize>> {
+    (0..calls.len())
+        .map(|i| {
+            let mut seen = BTreeSet::new();
+            let mut work: Vec<usize> = calls[i].iter().map(|&(g, _)| g as usize).collect();
+            while let Some(g) = work.pop() {
+                if seen.insert(g) {
+                    work.extend(calls[g].iter().map(|&(h, _)| h as usize));
+                }
+            }
+            seen
+        })
+        .collect()
+}
+
+/// The most frames a call of each function can stack, counting itself;
+/// `usize::MAX` if it can reach a cycle.
+fn chain_lengths(calls: &[Vec<(FnId, Span)>], reach: &[BTreeSet<usize>]) -> Vec<usize> {
+    fn go(i: usize, calls: &[Vec<(FnId, Span)>], reach: &[BTreeSet<usize>], memo: &mut Vec<Option<usize>>) -> usize {
+        if let Some(v) = memo[i] {
+            return v;
+        }
+        let v = if reach[i].contains(&i) || reach[i].iter().any(|&g| reach[g].contains(&g)) {
+            usize::MAX
+        } else {
+            1 + calls[i].iter().map(|&(g, _)| go(g as usize, calls, reach, memo)).max().unwrap_or(0)
+        };
+        memo[i] = Some(v);
+        v
+    }
+    let mut memo = vec![None; calls.len()];
+    (0..calls.len()).map(|i| go(i, calls, reach, &mut memo)).collect()
+}
+
+/// Functions from which a call can reach the call-depth limit: they can
+/// recur, or call something that can, or their call chains are as long as
+/// the limit. No proof covers that trap.
+pub fn depth_can_trap(m: &Module) -> Vec<bool> {
+    let calls: Vec<Vec<(FnId, Span)>> = m
+        .functions
+        .iter()
+        .map(|f| {
+            let mut c = Collector { f, sites: vec![], calls: vec![], discharged: vec![], guards: vec![] };
+            c.block(&f.body);
+            c.calls
+        })
+        .collect();
+    let reach = reachability(&calls);
+    chain_lengths(&calls, &reach).into_iter().map(|l| l >= zoni_core::MAX_CALL_DEPTH as usize).collect()
 }
 
 fn alloc_bound(m: &Module, f: FnId, memo: &mut Vec<Option<Bound>>, visiting: &mut Vec<bool>) -> Bound {
