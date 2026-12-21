@@ -19,7 +19,7 @@ TypeScript and `.zn` compiled to native code that competes with Rust and C++, wi
 | --- | --- | --- |
 | WS1 | Verification integrity: spec challenges, strict builds, evidence | `zoni verify --challenge` (mutants plus Z3) in progress on branch `challenge`. `--strict` and structured evidence are next |
 | WS2 | Translation verification gaps | Rattle proves the compiled code, and number-lowering restatements are exact (E19). The open gaps are listed in TRUST.md |
-| WS3 | TypeScript compatibility | `zoni analyze` scoreboard over a pinned corpus in progress on branch `analyze` |
+| WS3 | TypeScript compatibility | `zoni analyze` scoreboard over a pinned corpus. Branch `compat` (E24): inferred return types, module-level literal constants, `Uint8Array<…>` type arguments, optional and default `number` parameters; 57 of 3138 corpus functions eligible |
 | WS4 | Performance | A difference-bound domain, integer `Math.min`/`max` and exact ratio comparisons (the first real workload, E22+). `bench/http` and `bench/sniff` |
 | WS5 | Adoption | `zoni check/core/diff/verify/prove/build/run` exist. Node/Bun bindings and `zoni.toml` are not started |
 | WS6 | `.zn` language | Structs, slices, options, loops and contracts. Generics, traits and ownership are not started |

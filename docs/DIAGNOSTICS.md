@@ -8,11 +8,11 @@ Every diagnostic has a stable code, a primary location, and optional notes, help
 | --- | --- |
 | ZT0001 | TypeScript syntax error |
 | ZT0101 | A construct outside the native subset |
-| ZT0102 | Missing type annotation on a parameter or return type |
+| ZT0102 | Missing type annotation on a parameter, or a missing return type annotation where the return type cannot be inferred within the subset (or depends on itself through calls) |
 | ZT0103 | `let`/`const` without an initializer |
 | ZT0104 | A native function is declared twice |
 | ZT0105 | Loose equality (`==`, `!=`) |
-| ZT0201 | Unknown name |
+| ZT0201 | Unknown name, or a module-level constant the function could read before it is initialized |
 | ZT0202 | Call to a function without `"use native"` |
 | ZT0203 | Use before declaration (temporal dead zone) |
 | ZT0204 | Assignment to a `const` |
