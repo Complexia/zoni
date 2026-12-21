@@ -22,6 +22,7 @@ fn programs() -> Vec<PathBuf> {
     // `tests/rattle/contracts.zn` takes options, which have no command-line form.
     out.push(root().join("tests/rattle/loops.zn"));
     out.push(root().join("tests/rattle/ts_contracts.ts"));
+    out.push(root().join("tests/rattle/ts_ranges.ts"));
     out.sort();
     out
 }
@@ -325,6 +326,8 @@ fn param_facts() {
     assert!(func("skip").contains("data[i as usize]"), "{core}");
     // `dec`'s argument never settles: it stays a double, alone.
     assert!(func("dec").starts_with("fn dec(x: f64) -> f64"), "{core}");
+    // The dead branch's `h(k + 2)` is not observed (review 14).
+    assert!(func("h").starts_with("fn h(x: i64) -> i64"), "{core}");
     // The stated ranges and inferred invariants hold when checked at run time.
     for (f, arg, want) in [("words", "hex:20206162636420206566", "6"), ("wordsBack", "hex:20206162636420206566", "6"), ("total", "hex:00ff2041", "5"), ("spaces", "hex:612062", "0"), ("drift", "hex:202020", "-3")] {
         let (ok, text) = zoni(&["run", "--lowered", "--contracts", file, f, arg]);
@@ -333,6 +336,14 @@ fn param_facts() {
     if z3().is_none() {
         eprintln!("skipping the proofs: z3 not available (set ZONI_Z3)");
         return;
+    }
+    // A callee with a `requires` but no `ensures` is inlined, so its caller
+    // keeps its trap proof (review 14).
+    if have("clang") {
+        let exe = std::env::temp_dir().join(format!("zoni-param-facts-{}", std::process::id()));
+        let (ok, text) = zoni(&["build", file, "-o", exe.to_str().unwrap()]);
+        assert!(ok && text.contains("`readTwo`: Z3 proved the lowered code free of traps"), "{text}");
+        let _ = std::fs::remove_file(&exe);
     }
     let (_, text) = zoni(&["prove", "--lowered", file]);
     // `total` keeps one open obligation about its `f64` sum, which no
@@ -586,6 +597,26 @@ fn rattle_proves_contracts() {
         });
         assert!(*ok && text.contains(want), "{file}: want `{want}` in\n{text}");
     }
+    // Rattle proves a specialized function's contract assuming the ranges
+    // number lowering stated, and does not check callers. A strict build
+    // counts it only where Z3 proves every call meets them (journal E31,
+    // review 14): `classAfterSpaces`'s range is known only to the analysis.
+    let ev = out_dir.join("ranges.json");
+    let out = Command::new(env!("CARGO_BIN_EXE_zoni"))
+        .current_dir(root())
+        .args(["build", "--backend", "rattle", "--proved", "--strict", "--evidence"])
+        .arg(&ev)
+        .args(["tests/rattle/ts_ranges.ts", "-o"])
+        .arg(out_dir.join("ranges"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(!out.status.success() && text.contains("1 requested guarantee(s) not established"), "{text}");
+    assert!(text.contains("`classAfterSpaces`: contract weakened in the compiled code") && text.contains("which are not established: Z3 does not establish them at the calls in `anyHighWord`"), "{text}");
+    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ev).unwrap()).unwrap();
+    let status = |f: &str| doc["functions"].as_array().unwrap().iter().find(|x| x["name"] == f).unwrap()["compiled_code_contract"]["status"].as_str().unwrap().to_string();
+    assert_eq!(status("classAfterSpaces"), "partly proved");
+    assert_eq!(status("classAt"), "proved");
 }
 
 /// `zoni challenge` (journal E24). The contract `readLength` had before E24

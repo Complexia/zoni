@@ -1951,7 +1951,10 @@ impl Lowerer<'_> {
         for (i, a) in args.iter().enumerate() {
             if a.ty == Ty::F64 {
                 let n = self.num(a, env);
-                if self.round1 {
+                // A call the analysis finds unreachable (a dead branch of
+                // `c ? a : b`, say) records no observation: under the
+                // assumed facts it never runs (see `lower_fixpoint`).
+                if self.round1 && env.reachable {
                     self.obs.push((fid, i, match &n { Num::Int(_, r) => Some(*r), Num::Float(_) => None }));
                 }
                 if spec.get(i).copied().flatten().is_some() || ptys.get(i) == Some(&I64) {

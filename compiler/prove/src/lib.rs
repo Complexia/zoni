@@ -14,9 +14,9 @@
 //! at joins (`ite`), so the formula grows linearly with the function.
 //! Loops are cut with their invariants: variables the loop writes are
 //! havocked, the invariant is assumed at the head and re-proved after the
-//! step. Calls to functions with contracts are modular (prove `requires`,
-//! assume `ensures`); calls to functions without contracts are inlined up
-//! to a fixed depth.
+//! step. Calls to functions with an `ensures` are modular (prove
+//! `requires`, assume `ensures`); calls to other functions are inlined up
+//! to a fixed depth, with their `requires` proved at the call.
 //!
 //! The encoding is sound with respect to the reference interpreter for the
 //! supported fragment (integers, bools, structs, options, byte slices).
@@ -1629,13 +1629,13 @@ impl<'m> Cx<'m> {
     /// A call: modular when the callee has a contract, inlined otherwise.
     fn call(&mut self, fr: &Frame, fid: FnId, args: Vec<SVal>, sp: Span, reach: &str) -> (SVal, Vec<SVal>) {
         let g = &self.m.functions[fid as usize];
-        // A callee whose only contract is the parameter ranges number
-        // lowering stated (`Contract::specialized`) is inlined like one
-        // without a contract, and the ranges are obligations at the call.
-        // A modular call would add nothing (there is no `ensures` to
-        // assume), but lose what inlining knows about the result.
-        let ranges_only = g.contract.ensures.is_empty() && g.contract.specialized == g.contract.requires.len();
-        let has_contract = !ranges_only;
+        // A callee without `ensures` (only a `requires`, such as the
+        // parameter ranges number lowering states, `Contract::specialized`)
+        // is inlined like one without a contract, and its `requires` are
+        // obligations at the call. A modular call would add nothing (there
+        // is no `ensures` to assume), but lose what inlining knows about
+        // the result.
+        let has_contract = !g.contract.ensures.is_empty();
         let mut genv: Env = vec![None; g.locals.len()];
         for (i, &p) in g.params.iter().enumerate() {
             genv[p as usize] = args.get(i).cloned();

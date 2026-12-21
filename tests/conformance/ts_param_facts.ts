@@ -107,6 +107,43 @@ export function spaces(data: Uint8Array): number {
   return count(data, 1) + count(data, 0)
 }
 
+// A callee with a `requires` and no `ensures` is inlined, with its
+// `requires` checked at the call (review 14). Once its `requires` was
+// restated, a modular call lost what the caller needs about the result, and
+// `readTwo` was no longer proved trap-free.
+function firstOr(data: Uint8Array, i: number): number {
+  "use native"
+  "requires i >= 0"
+  if (i >= data.length) return 0
+  return i
+}
+
+export function readTwo(data: Uint8Array): number {
+  "use native"
+  if (data.length === 0) return 0
+  const j = firstOr(data, 1)
+  return data[j] ?? 7
+}
+
+// A call in a branch the analysis finds unreachable records no observation
+// (review 14): `mid` is only called with `m = 1`, so `h(k + 2)` never runs
+// and must not cost `h` its specialization.
+function h(x: number): number {
+  "use native"
+  return x + 1
+}
+
+function mid(data: Uint8Array, m: number): number {
+  "use native"
+  const k = data.length
+  return m === 1 ? h(k) : h(k + 2)
+}
+
+export function viaLiveBranch(data: Uint8Array): number {
+  "use native"
+  return mid(data, 1)
+}
+
 // @case words hex:
 // @case words hex:20
 // @case words hex:2020
@@ -129,3 +166,8 @@ export function spaces(data: Uint8Array): number {
 // @case spaces hex:
 // @case spaces hex:2020
 // @case spaces hex:612062
+// @case readTwo hex:
+// @case readTwo hex:05
+// @case readTwo hex:0509
+// @case viaLiveBranch hex:
+// @case viaLiveBranch hex:0102
