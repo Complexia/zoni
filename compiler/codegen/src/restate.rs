@@ -13,11 +13,22 @@
 //! * a `-0` from `-x` or `x * 0` compares like `0`, and nothing restated
 //!   here can tell them apart.
 //!
+//! Parameters are retyped only by specialization to the module's own calls
+//! (an internal function whose callers all pass exact integers in a range).
+//! Number lowering states that range as a `requires` of the lowered
+//! function, so its lowered contract is explicitly about those calls only
+//! (`Contract::specialized`). Within a `requires`, a specialized parameter is
+//! restated over that range: for every exact integer argument the stated
+//! range admits, the clause means what it means for the same double. In an `ensures` or a loop
+//! invariant it is not restated (journal E21): a clause restated there would
+//! be proved for the module's integer calls and read as proved for every
+//! double the source contract covers.
+//!
 //! Anything else (division, other conversions, `f64` values that were not
-//! retyped, and parameters, which are retyped only by specialization to the
-//! module's own calls) has no restatement, and the clause is left out.
+//! retyped, and parameters outside `requires`) has no restatement, and the
+//! clause is left out.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zoni_core::ir::*;
 use zoni_core::{IntTy, Ty};
@@ -37,6 +48,10 @@ pub struct Restate<'a> {
     /// The return type changed from `f64` (or `Option<f64>`) to `i64`
     /// (`Option<i64>`), with this range.
     pub ret: Option<Range>,
+    /// For a `requires` only: specialized parameters with their stated
+    /// range (the bounds number lowering states as a `requires`, others
+    /// widened to ±2^53). `None` for any other clause.
+    pub params: Option<&'a BTreeMap<VarId, Range>>,
 }
 
 fn has_f64(t: &Ty) -> bool {
@@ -103,8 +118,14 @@ impl Restate<'_> {
                 (v.fract() == 0.0 && v.is_finite() && (-MAX_EXACT..=MAX_EXACT).contains(&i)).then(|| (Expr::lit_int(i, IntTy::I64, sp), Range::point(i)))
             }
             // A parameter is retyped only when every call in the module
-            // passes an integer (specialization). The contract is about every
-            // double its `requires` allows, so a parameter is not restated.
+            // passes an integer in a range (specialization). In a `requires`
+            // (evaluated on entry) it is restated over that range, which the
+            // lowered function also requires. Elsewhere it is not: the clause
+            // would hold for the module's calls only (journal E21).
+            ExprKind::Var(v) if self.params.and_then(|p| p.get(v)).is_some() => {
+                let r = self.params.and_then(|p| p.get(v)).copied()?;
+                exact(r).map(|r| (Expr::new(ExprKind::Var(*v), I64, sp), r))
+            }
             ExprKind::Var(v) | ExprKind::Old(v) if self.retyped.contains(v) && !self.f.params.contains(v) => {
                 let kind = if matches!(e.kind, ExprKind::Var(_)) { ExprKind::Var(*v) } else { ExprKind::Old(*v) };
                 Some((Expr::new(kind, I64, sp), any))
