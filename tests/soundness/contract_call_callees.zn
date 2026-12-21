@@ -94,3 +94,112 @@ fn mut_b(x: u32) -> bool
 pub fn mut_f(x: u32) -> bool {
     mut_a(x)
 }
+
+// A constant right shift went through bit-vectors, which wrap an
+// out-of-range clause value first: `(x + 1) >> 1` was 0 for `x == 255`,
+// where the interpreter computes 128.
+fn half(y: u8) -> u8 {
+    y >> 1
+}
+
+// expect shr_call: refuted
+pub fn shr_call(x: u8) -> u8
+    requires x == 255
+    ensures half(x + 1) == 0
+{
+    x
+}
+
+// expect shr_direct: refuted
+pub fn shr_direct(x: u8) -> u8
+    requires x == 255
+    ensures (x + 1) >> 1 == 0
+{
+    x
+}
+
+// expect wshr_direct: refuted
+pub fn wshr_direct(x: u8) -> u8
+    requires x == 255
+    ensures (x + 1).wrapping_shr(1) == 0
+{
+    x
+}
+
+// A clause call past the inlining depth was given a value in its type's
+// range, but clause arguments are mathematical: `h(x + 1)` is 256. In
+// `f`, five frames down, the assumed `ensures` of `deep_g` became false
+// and the omitted bounds check segfaulted.
+fn deep_h(y: u8) -> u8 {
+    y
+}
+
+fn deep_g(x: u8) -> u8
+    requires x == 255
+    ensures deep_h(x + 1) > 255
+{
+    x
+}
+
+fn deep_c4(x: u8) -> u8 {
+    deep_g(255)
+}
+
+fn deep_c3(x: u8) -> u8 {
+    deep_c4(x)
+}
+
+fn deep_c2(x: u8) -> u8 {
+    deep_c3(x)
+}
+
+fn deep_c1(x: u8) -> u8 {
+    deep_c2(x)
+}
+
+// expect deep_f: refuted
+pub fn deep_f(x: u8, xs: &[u8]) -> u8 {
+    let k: u8 = deep_c1(x);
+    xs[100000000]
+}
+
+// `as f64` of an integer out of its type's range is rounded by the
+// interpreter; the prover's exact form now needs |v| <= 2^53.
+fn tof(y: u32) -> f64 {
+    y as f64
+}
+
+// expect tof_call: not-proved
+pub fn tof_call(x: u32) -> u32
+    requires x == 4000000000
+    ensures tof(x * x * x + 1) != tof(x * x * x)
+{
+    x
+}
+
+// expect tof_direct: not-proved
+pub fn tof_direct(x: u32) -> u32
+    requires x == 4000000000
+    ensures (x * x * x + 1) as f64 != (x * x * x) as f64
+{
+    x
+}
+
+// A negative sub-slice start is reachable only in a clause.
+// expect sub_neg: refuted
+pub fn sub_neg(xs: &[u8]) -> u8
+    requires xs.len() >= 2
+    ensures xs[(0 - 1)..2].len() == 3
+{
+    0
+}
+
+// A negative `wrapping_shl` amount (only in a clause) is reduced modulo the
+// width in both the prover and the interpreter (it was `%` there).
+// expect wshl_neg: proved
+pub fn wshl_neg(x: u8) -> u8
+    requires x == 1
+    ensures x.wrapping_shl(0 - 1) == 128
+{
+    x
+}

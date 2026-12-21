@@ -647,7 +647,8 @@ impl<'m> Interpreter<'m> {
             }
             WrappingShl | WrappingShr => {
                 let t = int_ty(0);
-                let amt = vals[1].as_int() % t.bits() as i128;
+                // `rem_euclid`: in a clause the amount can be negative.
+                let amt = vals[1].as_int().rem_euclid(t.bits() as i128);
                 let a = vals[0].as_int();
                 Value::Int(if i == WrappingShl { t.wrap(a << amt) } else { a >> amt })
             }
