@@ -59,7 +59,9 @@ fn every_engine_agrees() {
         let out = cmd.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
         if !out.status.success() {
-            failures.push(format!("{}:\n{text}", p.display()));
+            // The status says whether it failed or was killed (a signal
+            // leaves no output).
+            failures.push(format!("{} ({}):\n{text}", p.display(), out.status));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
