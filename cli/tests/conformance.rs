@@ -589,6 +589,10 @@ fn addon_shared_memory() {
         let out = Command::new("timeout").arg("60").arg(host).arg(root().join("tests/addon/race.cjs")).arg(&lib).output().unwrap();
         assert!(out.status.success(), "{host}: {}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n", "{host}");
+        // Constructors forged while the addon loads must not put the host on
+        // the path that trusts its own check.
+        let out = Command::new("timeout").arg("60").arg(host).arg(root().join("tests/addon/forged.cjs")).arg(&lib).output().unwrap();
+        assert!(out.status.success(), "{host}: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

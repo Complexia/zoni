@@ -19,10 +19,17 @@
 //! (a worker) is torn down.
 //!
 //! A Uint8Array is read in place only if its buffer is an unshared
-//! ArrayBuffer by two independent checks: the host's `napi_is_arraybuffer`
-//! (Bun answers true for shared memory, Node false) and the brand check of
-//! the built-in `ArrayBuffer.prototype.byteLength` getter, captured when the
-//! addon loads. Anything else is copied before the call, so the function
+//! ArrayBuffer. When the addon loads, it probes the host with a
+//! SharedArrayBuffer, a growable one and a shared `WebAssembly.Memory`. Each
+//! must be shown shared: the `byteLength` getter on its own prototype gives
+//! its size and throws for a plain ArrayBuffer, and the built-in
+//! `ArrayBuffer.prototype.byteLength` getter throws for it:
+//! - if the host's `napi_is_arraybuffer` rejects all three (Node), that check
+//!   alone decides;
+//! - if it accepts any (Bun), each buffer must also pass the getter, captured
+//!   at load, on every call;
+//! - if any probe cannot be built or checked, everything is copied.
+//! Anything else is copied before the call, so the function
 //! sees one snapshot even if another thread writes the memory, and code
 //! whose bounds checks were proved away (proofs that assume an immutable
 //! slice) stays in bounds. Data pointers are taken only after every argument
@@ -357,6 +364,9 @@ napi_status napi_create_function(napi_env, const char *, size_t, napi_callback, 
 napi_status napi_define_properties(napi_env, napi_value, size_t, const napi_property_descriptor *);
 napi_status napi_get_global(napi_env, napi_value *);
 napi_status napi_get_named_property(napi_env, napi_value, const char *, napi_value *);
+napi_status napi_set_named_property(napi_env, napi_value, const char *, napi_value);
+napi_status napi_create_object(napi_env, napi_value *);
+napi_status napi_create_uint32(napi_env, uint32_t, napi_value *);
 napi_status napi_get_prototype(napi_env, napi_value, napi_value *);
 napi_status napi_create_string_utf8(napi_env, const char *, size_t, napi_value *);
 napi_status napi_call_function(napi_env, napi_value, napi_value, size_t, const napi_value *, napi_value *);
@@ -440,17 +450,15 @@ static bool zn_napi_big_uint64(napi_env env, napi_value v, uint64_t *out, const 
   return true;
 }
 
-/* Per environment (the main thread and each worker): the built-in getter
- * `ArrayBuffer.prototype.byteLength`, captured when the addon loads. It
- * throws for a SharedArrayBuffer (ECMA-262's brand check), which makes it a
- * check that does not depend on the host's napi_is_arraybuffer: Bun answers
- * true for shared memory, Node false. */
-typedef struct { napi_ref ab_byte_length; } zn_napi_state;
+/* Per environment (the main thread and each worker), decided when the
+ * addon loads: how a buffer is shown to be unshared. */
+enum { ZN_COPY_ALL = 0, ZN_HOST_CHECK = 1, ZN_GETTER_CHECK = 2 };
+typedef struct { int mode; napi_ref getter; } zn_napi_state;
 
 static void zn_napi_state_free(napi_env env, void *data, void *hint) {
   zn_napi_state *st = data;
   (void)hint;
-  if (st->ab_byte_length) napi_delete_reference(env, st->ab_byte_length);
+  if (st->getter) napi_delete_reference(env, st->getter);
   free(st);
 }
 
@@ -466,60 +474,121 @@ static void zn_napi_clear(napi_env env) {
   if (napi_is_exception_pending(env, &pending) == napi_ok && pending) napi_get_and_clear_last_exception(env, &e);
 }
 
-/* The getter, if it behaves as the built-in on an unshared buffer and on a
- * shared one; NULL otherwise (no SharedArrayBuffer to test it on, or user
- * code replaced something it is found through), and then every Uint8Array is
- * copied. Takes ArrayBuffer.prototype from a fresh buffer, not from the
- * global `ArrayBuffer`. */
-static napi_value zn_napi_capture_getter(napi_env env) {
-  napi_value ab, proto, global, object, gopd, key, desc, get, r, sab_ctor, sab, eight;
+/* The built-in `ArrayBuffer.prototype.byteLength` getter, if it behaves as
+ * the built-in on an unshared buffer; NULL otherwise. Takes
+ * ArrayBuffer.prototype from a fresh buffer, not from the global
+ * `ArrayBuffer`. It throws for any shared buffer (ECMA-262's brand check). */
+static napi_value zn_napi_byte_length_getter(napi_env env, napi_value global) {
+  napi_value ab, proto, object, gopd, key, desc, get, r;
   void *d;
   double n = 0;
   if (napi_create_arraybuffer(env, 24, &d, &ab) != napi_ok || napi_get_prototype(env, ab, &proto) != napi_ok) return NULL;
-  if (napi_get_global(env, &global) != napi_ok || napi_get_named_property(env, global, "Object", &object) != napi_ok) return NULL;
+  if (napi_get_named_property(env, global, "Object", &object) != napi_ok) return NULL;
   if (napi_get_named_property(env, object, "getOwnPropertyDescriptor", &gopd) != napi_ok) return NULL;
   if (napi_create_string_utf8(env, "byteLength", NAPI_AUTO_LENGTH, &key) != napi_ok) return NULL;
   napi_value args[2] = { proto, key };
   if (napi_call_function(env, object, gopd, 2, args, &desc) != napi_ok || !zn_napi_is(env, desc, napi_object)) return NULL;
   if (napi_get_named_property(env, desc, "get", &get) != napi_ok || !zn_napi_is(env, get, napi_function)) return NULL;
   if (napi_call_function(env, ab, get, 0, NULL, &r) != napi_ok || !zn_napi_is(env, r, napi_number) || napi_get_value_double(env, r, &n) != napi_ok || n != 24) return NULL;
-  if (napi_get_named_property(env, global, "SharedArrayBuffer", &sab_ctor) != napi_ok || !zn_napi_is(env, sab_ctor, napi_function)) return NULL;
-  if (napi_create_double(env, 8, &eight) != napi_ok || napi_new_instance(env, sab_ctor, 1, &eight, &sab) != napi_ok) return NULL;
-  if (napi_call_function(env, sab, get, 0, NULL, &r) == napi_ok) return NULL;
-  zn_napi_clear(env);
+  bool plain = false;
+  if (napi_is_arraybuffer(env, ab, &plain) != napi_ok || !plain) return NULL;
   return get;
 }
 
+/* The `byteLength` getter on the prototype of `v`, or NULL. */
+static napi_value zn_napi_proto_getter(napi_env env, napi_value v) {
+  napi_value global, object, gopd, proto, key, desc, get;
+  if (napi_get_global(env, &global) != napi_ok || napi_get_named_property(env, global, "Object", &object) != napi_ok) return NULL;
+  if (napi_get_named_property(env, object, "getOwnPropertyDescriptor", &gopd) != napi_ok) return NULL;
+  if (napi_get_prototype(env, v, &proto) != napi_ok || napi_create_string_utf8(env, "byteLength", NAPI_AUTO_LENGTH, &key) != napi_ok) return NULL;
+  napi_value args[2] = { proto, key };
+  if (napi_call_function(env, object, gopd, 2, args, &desc) != napi_ok || !zn_napi_is(env, desc, napi_object)) return NULL;
+  if (napi_get_named_property(env, desc, "get", &get) != napi_ok || !zn_napi_is(env, get, napi_function)) return NULL;
+  return get;
+}
+
+/* For a probe that should be shared memory of `size` bytes: -1 if it is not
+ * shown to be shared, else whether this host's napi_is_arraybuffer accepts
+ * it (1) or rejects it (0). Shown shared means, positively, that the
+ * `byteLength` getter on its own prototype returns `size` for it and throws
+ * for a plain ArrayBuffer (the SharedArrayBuffer getter's brand check), and,
+ * negatively, that the ArrayBuffer getter `get` throws for it. A forged
+ * probe therefore needs a forged getter too (TRUST.md). */
+static int zn_napi_probe(napi_env env, napi_value get, napi_value probe, double size) {
+  napi_value r, own, plain_ab;
+  void *d;
+  double n = -1;
+  bool plain = true;
+  if (napi_call_function(env, probe, get, 0, NULL, &r) == napi_ok) return -1;
+  zn_napi_clear(env);
+  if (!(own = zn_napi_proto_getter(env, probe))) return -1;
+  if (napi_call_function(env, probe, own, 0, NULL, &r) != napi_ok || !zn_napi_is(env, r, napi_number) || napi_get_value_double(env, r, &n) != napi_ok || n != size) return -1;
+  if (napi_create_arraybuffer(env, 8, &d, &plain_ab) != napi_ok) return -1;
+  if (napi_call_function(env, plain_ab, own, 0, NULL, &r) == napi_ok) return -1;
+  zn_napi_clear(env);
+  if (napi_is_arraybuffer(env, probe, &plain) != napi_ok) return -1;
+  return plain ? 1 : 0;
+}
+
+/* Probe a SharedArrayBuffer, a growable one and a shared WebAssembly.Memory's
+ * buffer. ZN_HOST_CHECK if napi_is_arraybuffer rejects all three,
+ * ZN_GETTER_CHECK (with *get) if it accepts any, ZN_COPY_ALL on any failure. */
+static int zn_napi_host_mode(napi_env env, napi_value *get) {
+  napi_value global, sab_ctor, sab, eight, opts, max, gsab, wasm, mem_ctor, mopts, one, yes, mem, mbuf;
+  if (napi_get_global(env, &global) != napi_ok) return ZN_COPY_ALL;
+  if (!(*get = zn_napi_byte_length_getter(env, global))) return ZN_COPY_ALL;
+  if (napi_get_named_property(env, global, "SharedArrayBuffer", &sab_ctor) != napi_ok || !zn_napi_is(env, sab_ctor, napi_function)) return ZN_COPY_ALL;
+  if (napi_create_double(env, 8, &eight) != napi_ok || napi_new_instance(env, sab_ctor, 1, &eight, &sab) != napi_ok) return ZN_COPY_ALL;
+  if (napi_create_object(env, &opts) != napi_ok || napi_create_double(env, 16, &max) != napi_ok) return ZN_COPY_ALL;
+  if (napi_set_named_property(env, opts, "maxByteLength", max) != napi_ok) return ZN_COPY_ALL;
+  napi_value gargs[2] = { eight, opts };
+  if (napi_new_instance(env, sab_ctor, 2, gargs, &gsab) != napi_ok) return ZN_COPY_ALL;
+  if (napi_get_named_property(env, global, "WebAssembly", &wasm) != napi_ok || !zn_napi_is(env, wasm, napi_object)) return ZN_COPY_ALL;
+  if (napi_get_named_property(env, wasm, "Memory", &mem_ctor) != napi_ok || !zn_napi_is(env, mem_ctor, napi_function)) return ZN_COPY_ALL;
+  if (napi_create_object(env, &mopts) != napi_ok || napi_create_uint32(env, 1, &one) != napi_ok || napi_get_boolean(env, true, &yes) != napi_ok) return ZN_COPY_ALL;
+  if (napi_set_named_property(env, mopts, "initial", one) != napi_ok || napi_set_named_property(env, mopts, "maximum", one) != napi_ok || napi_set_named_property(env, mopts, "shared", yes) != napi_ok) return ZN_COPY_ALL;
+  if (napi_new_instance(env, mem_ctor, 1, &mopts, &mem) != napi_ok || napi_get_named_property(env, mem, "buffer", &mbuf) != napi_ok) return ZN_COPY_ALL;
+  int a = zn_napi_probe(env, *get, sab, 8), b = zn_napi_probe(env, *get, gsab, 8), c = zn_napi_probe(env, *get, mbuf, 65536);
+  if (a < 0 || b < 0 || c < 0) return ZN_COPY_ALL;
+  return a || b || c ? ZN_GETTER_CHECK : ZN_HOST_CHECK;
+}
+
 /* When the addon loads in an environment. Nothing here can fail the load:
- * without the getter, every Uint8Array is copied. */
+ * on any doubt, every Uint8Array is copied. */
 static void zn_napi_init(napi_env env) {
   zn_napi_state *st = calloc(1, sizeof *st);
   if (!st) return;
   /* `st` as the argument keeps (hook, arg) unique if the addon is loaded
    * twice in one environment. */
   napi_add_env_cleanup_hook(env, zn_napi_cleanup, st);
-  napi_value get = zn_napi_capture_getter(env);
+  napi_value get = NULL;
+  st->mode = zn_napi_host_mode(env, &get);
   zn_napi_clear(env);
-  if (get && napi_create_reference(env, get, 1, &st->ab_byte_length) != napi_ok) st->ab_byte_length = NULL;
+  if (st->mode == ZN_GETTER_CHECK && napi_create_reference(env, get, 1, &st->getter) != napi_ok) {
+    st->getter = NULL;
+    st->mode = ZN_COPY_ALL;
+  }
   if (napi_set_instance_data(env, st, zn_napi_state_free, NULL) != napi_ok) {
-    /* The hook still refers to `st` (only as a key): keep it. */
-    if (st->ab_byte_length) napi_delete_reference(env, st->ab_byte_length);
-    st->ab_byte_length = NULL;
+    /* The hook still refers to `st` (only as a key): keep it, copying. */
+    if (st->getter) napi_delete_reference(env, st->getter);
+    st->getter = NULL;
+    st->mode = ZN_COPY_ALL;
   }
   zn_napi_clear(env);
 }
 
-/* Whether `buf` (a typed array's buffer) is an unshared ArrayBuffer, by two
- * independent checks: the host's napi_is_arraybuffer and the built-in
- * getter's brand check. Anything else, or any doubt, is "no". The getter is
- * the built-in (checked at load), so no user JavaScript runs. */
+/* Whether `buf` (a typed array's buffer) is an unshared ArrayBuffer that may
+ * be read in place, by the mode chosen at load. Under ZN_GETTER_CHECK the
+ * getter is the one checked at load as the built-in (TRUST.md: the built-ins
+ * are assumed intact when the addon loads). */
 static bool zn_napi_unshared(napi_env env, napi_value buf) {
   bool plain = false;
   zn_napi_state *st = NULL;
   napi_value get, r;
+  if (napi_get_instance_data(env, (void **)&st) != napi_ok || !st || st->mode == ZN_COPY_ALL) return false;
   if (napi_is_arraybuffer(env, buf, &plain) != napi_ok || !plain) return false;
-  if (napi_get_instance_data(env, (void **)&st) != napi_ok || !st || !st->ab_byte_length) return false;
-  if (napi_get_reference_value(env, st->ab_byte_length, &get) != napi_ok || !get) return false;
+  if (st->mode == ZN_HOST_CHECK) return true;
+  if (!st->getter || napi_get_reference_value(env, st->getter, &get) != napi_ok || !get) return false;
   if (napi_call_function(env, buf, get, 0, NULL, &r) != napi_ok) { zn_napi_clear(env); return false; }
   return true;
 }

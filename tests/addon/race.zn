@@ -17,3 +17,12 @@ pub fn race(data: &[u8], table: &[u8]) -> u32 {
     }
     0
 }
+
+// Reads one byte, so a call costs microseconds when `data` is read in place
+// and milliseconds when a large buffer is copied first (tests/addon/forged.cjs).
+pub fn first(data: &[u8]) -> u8 {
+    if data.len() == 0 {
+        return 0;
+    }
+    data[0]
+}
