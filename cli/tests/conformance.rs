@@ -221,6 +221,33 @@ fn trap_proofs_omit_checks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Guarded entries (journal E26): which functions get one, and what the
+/// clones' `requires` lets Z3 prove.
+#[test]
+fn guarded_entries() {
+    let (ok, core) = zoni(&["core", "--lower", "tests/conformance/ts_guarded.ts"]);
+    assert!(ok, "{core}");
+    for f in ["reciprocalSign", "sumBelow", "window", "square"] {
+        assert!(core.contains(&format!("fn {f}.guarded(")), "no guarded clone of `{f}`:\n{core}");
+    }
+    // Its parameter takes fractions, so a clone would specialize nothing.
+    assert!(!core.contains("fn halveSteps.guarded("), "{core}");
+    // Recursion is reachable, so a guard would move the call depth trap.
+    let (ok, core) = zoni(&["core", "--lower", "tests/conformance/zn_guard_depth.zn"]);
+    assert!(ok && !core.contains(".guarded"), "{core}");
+    if z3().is_none() {
+        eprintln!("skipping the proofs: z3 not available (set ZONI_Z3)");
+        return;
+    }
+    let (_, text) = zoni(&["prove", "--lowered", "tests/conformance/ts_guard_contracts.ts"]);
+    for (f, want) in [("okInt", "2/2 obligations proved"), ("okInt.guarded", "1/1 obligations proved")] {
+        let block = text.split("\n\n").find(|b| b.lines().next() == Some(f)).unwrap_or_else(|| panic!("no `{f}`:\n{text}"));
+        assert!(block.contains(want), "{block}");
+    }
+    let block = text.split("\n\n").find(|b| b.lines().next() == Some("wrongInt.guarded")).unwrap_or_else(|| panic!("{text}"));
+    assert!(block.contains("REFUTED  ensures clause 1 holds"), "{block}");
+}
+
 /// Regressions from the independent review of the prover: each file states,
 /// per function, whether it must be proved, refuted (a counterexample that
 /// reproduces) or left unproved. A wrong "proved" here is a soundness bug.

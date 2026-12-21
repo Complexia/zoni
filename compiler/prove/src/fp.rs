@@ -75,6 +75,12 @@ pub fn cmp(op: &str, x: &str, y: &str) -> String {
     }
 }
 
+/// `1 / x > 0`, without the division: `x` is +0 or positive and finite
+/// (`1 / +Infinity` is +0, and NaN compares false).
+pub fn recip_positive(x: &str) -> String {
+    format!("(and (fp.isPositive {x}) (not (fp.isInfinite {x})))")
+}
+
 /// `x` is finite and integral.
 pub fn is_integral(x: &str) -> String {
     format!("(and (not (fp.isNaN {x})) (not (fp.isInfinite {x})) (fp.eq {x} (fp.roundToIntegral RTZ {x})))")
@@ -85,10 +91,29 @@ pub fn to_int(x: &str) -> String {
     format!("(to_int (fp.to_real {x}))")
 }
 
+/// The integer value of `x as T` for an integer type of `bits` bits, when
+/// `cast_ok` holds (then the conversion toward zero is exact). Stated with
+/// bit-vector conversions, which Z3 relates to bounds on `x` far more
+/// easily than `fp.to_real`.
+pub fn cast_value(x: &str, bits: u32, signed: bool) -> String {
+    if signed {
+        format!("(sbv_to_int ((_ fp.to_sbv {bits}) RTZ {x}))")
+    } else {
+        format!("(ubv_to_int ((_ fp.to_ubv {bits}) RTZ {x}))")
+    }
+}
+
 /// `x as T` for an integer type in `[lo, hi]`: defined when `x` is integral
 /// and in range (the conversion traps otherwise).
-pub fn cast_ok(x: &str, lo: &str, hi: &str) -> String {
-    format!("(and {} (<= (to_real {lo}) (fp.to_real {x})) (<= (fp.to_real {x}) (to_real {hi})))", is_integral(x))
+///
+/// Stated in floating point alone, so the solver need not relate `Float64`
+/// to the reals: for integral `x`, `lo <= x <= hi` is `lo <= x < hi + 1`.
+/// Both `lo` and `hi + 1` are zero or a power of two for every integer
+/// type, so they are exact as `f64`; this is checked here.
+pub fn cast_ok(x: &str, lo: i128, hi: i128) -> String {
+    let (flo, fhi) = (lo as f64, (hi + 1) as f64);
+    assert!(flo as i128 == lo && fhi as i128 == hi + 1, "cast bounds [{lo}, {hi}] are not exact in f64");
+    format!("(and {} (fp.geq {x} {}) (fp.lt {x} {}))", is_integral(x), lit(flo), lit(fhi))
 }
 
 /// ECMAScript ToUint32, as an integer in `[0, 2^32)`.
@@ -212,10 +237,6 @@ mod tests {
                 assert_eq!(z.int_of(&clamp_relative(&la, &len.to_string())), lo as i128, "clamp({a}, {len})");
                 n += 3;
             }
-            for (lo, hi) in [(0i128, 255i128), (i64::MIN as i128, i64::MAX as i128), (-128, 127)] {
-                let ok = a.is_finite() && a.trunc() == a && (a as i128) >= lo && (a as i128) <= hi;
-                assert_eq!(z.bool_of(&cast_ok(&la, &crate::lit(lo), &crate::lit(hi))), ok, "{a} as [{lo}, {hi}]");
-            }
             for &b in EDGES {
                 let lb = lit(b);
                 let ops: [(&str, f64); 5] = [("+", a + b), ("-", a - b), ("*", a * b), ("/", a / b), ("%", a % b)];
@@ -239,5 +260,55 @@ mod tests {
             assert!(same(got, i as f64), "{i} as f64 = {got}");
         }
         assert!(n > 8000, "{n}");
+    }
+
+    #[test]
+    fn recip_positive_matches_division() {
+        let Some(mut z) = Solver::new() else {
+            eprintln!("skipping: z3 not available (set ZONI_Z3)");
+            return;
+        };
+        let _ = z.0.check();
+        let mut vals: Vec<f64> = EDGES.to_vec();
+        vals.extend([f64::MAX, -f64::MAX, f64::MIN_POSITIVE, -f64::MIN_POSITIVE, 1e-310, -1e-310, 5.6e-309, 1.7e308]);
+        for &a in &vals {
+            assert_eq!(z.bool_of(&recip_positive(&lit(a))), 1.0 / a > 0.0, "1 / {a:e} > 0");
+            let div = format!("(fp.gt (fp.div RNE {} {}) {})", lit(1.0), lit(a), zero());
+            assert_eq!(z.bool_of(&div), 1.0 / a > 0.0, "Z3's 1 / {a:e} > 0");
+        }
+    }
+
+    /// The floating-point form of `cast_ok` against exact integer range
+    /// checks, at every type's boundaries and the doubles around them.
+    #[test]
+    fn cast_ok_matches_integer_ranges() {
+        let Some(mut z) = Solver::new() else {
+            eprintln!("skipping: z3 not available (set ZONI_Z3)");
+            return;
+        };
+        let _ = z.0.check();
+        let types = [(0i128, 255i128), (-128, 127), (0, 65535), (i32::MIN as i128, i32::MAX as i128), (0, u32::MAX as i128), (i64::MIN as i128, i64::MAX as i128), (0, u64::MAX as i128)];
+        let mut vals: Vec<f64> = EDGES.to_vec();
+        for &(lo, hi) in &types {
+            for b in [lo as f64, hi as f64, (hi + 1) as f64] {
+                for v in [b, -b] {
+                    vals.extend([v, f64::from_bits(v.to_bits().wrapping_add(1)), f64::from_bits(v.to_bits().wrapping_sub(1)), v + 0.5, v - 0.5, v + 1.0, v - 1.0]);
+                }
+            }
+        }
+        let mut n = 0;
+        for &a in &vals {
+            for &(lo, hi) in &types {
+                // Exact: an integral double is an integer that fits in i128 here.
+                let ok = a.is_finite() && a.trunc() == a && a.abs() < 1e30 && (a as i128) >= lo && (a as i128) <= hi;
+                assert_eq!(z.bool_of(&cast_ok(&lit(a), lo, hi)), ok, "{a:e} ({:#x}) as [{lo}, {hi}]", a.to_bits());
+                if ok {
+                    let bits = (hi - lo + 1).ilog2();
+                    assert_eq!(z.int_of(&cast_value(&lit(a), bits, lo < 0)), a as i128, "value of {a:e} as [{lo}, {hi}]");
+                }
+                n += 1;
+            }
+        }
+        assert!(n > 1000, "{n}");
     }
 }

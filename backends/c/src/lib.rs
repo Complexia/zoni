@@ -83,8 +83,21 @@ struct Emitter<'m> {
 }
 
 /// A C identifier for a Core function name (`a.internal` → `a__internal`).
+/// A C identifier for a function name, one to one: `_` becomes `__`, `.`
+/// (clones such as `f.guarded`) `_d` and `$` `_s`. Every `_` in the result
+/// starts one of those pairs, so no name maps to another name's
+/// `<name>_body` wrapper either.
 fn cname(n: &str) -> String {
-    n.replace('.', "__")
+    let mut out = String::with_capacity(n.len());
+    for c in n.chars() {
+        match c {
+            '_' => out.push_str("__"),
+            '.' => out.push_str("_d"),
+            '$' => out.push_str("_s"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn int_c(t: IntTy) -> &'static str {
@@ -701,3 +714,12 @@ const MAIN: &str = r#"int main(int argc, char **argv) {
   return 0;
 }
 "#;
+
+#[cfg(test)]
+mod depth_tests {
+    /// The runtime's limit is the one every engine shares.
+    #[test]
+    fn runtime_depth_limit_is_shared() {
+        assert!(super::RUNTIME.contains(&format!("#define ZN_MAX_DEPTH {}\n", zoni_core::MAX_CALL_DEPTH)));
+    }
+}

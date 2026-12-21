@@ -542,7 +542,7 @@ impl Drop for RemoveOnDrop {
 /// TypeScript -> Core -> (lowered) Core -> C -> executable.
 /// Z3's resource budget per obligation when a build decides which checks to
 /// omit.
-const BUILD_RLIMIT: u64 = 2_000_000;
+const BUILD_RLIMIT: u64 = 10_000_000;
 
 /// Functions Z3 proves free of every trap the C backend checks for, in the
 /// module the backend compiles. A function qualifies when every obligation
@@ -557,16 +557,41 @@ fn proved_trap_free(module: &zoni_core::Module) -> std::collections::BTreeSet<u3
     // it, so a loaded machine proves the same functions as an idle one.
     let opts = zoni_prove::Options { z3, timeout_ms: 30_000, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: BUILD_RLIMIT };
     let proofs = zoni_prove::prove_module(module, &opts);
+    if std::env::var_os("ZONI_DEBUG_TRAPS").is_some() {
+        for (i, p) in proofs.iter().enumerate() {
+            let bad: Vec<String> = p.obligations.iter().filter(|o| !matches!(o.status, zoni_prove::Status::Proved)).map(|o| format!("{:?}", o.kind)).collect();
+            eprintln!("traps: `{}` all_proved={} unsupported={:?} assumed={:?} failing={bad:?}", module.functions[i].name, p.all_proved(), p.unsupported, p.assumed);
+        }
+    }
+    // A proof under a `requires` covers only the calls that meet it. An
+    // exported function can be called with anything, so it qualifies only
+    // without one; an internal function only if every function that calls
+    // it qualifies (each proved the `requires` at its calls).
     for (i, p) in proofs.iter().enumerate() {
-        if p.all_proved() && module.functions[i].contract.requires.is_empty() {
+        let f = &module.functions[i];
+        if p.all_proved() && (f.contract.requires.is_empty() || !f.exported) {
             out.insert(i as u32);
         }
     }
-    // Drop functions whose proof assumed an unqualified callee's contract.
+    let mut callers: Vec<std::collections::BTreeSet<u32>> = vec![Default::default(); module.functions.len()];
+    for (i, f) in module.functions.iter().enumerate() {
+        zoni_core::ir::walk_block_exprs(&f.body, &mut |e| {
+            if let zoni_core::ir::ExprKind::Call(g, _) = &e.kind {
+                callers[*g as usize].insert(i as u32);
+            }
+        });
+    }
+    // Drop functions whose proof assumed an unqualified callee's contract,
+    // and functions with a `requires` called from an unqualified caller,
+    // until nothing changes.
     loop {
         let before = out.len();
         let names: std::collections::BTreeSet<&str> = out.iter().map(|&i| module.functions[i as usize].name.as_str()).collect();
-        out.retain(|&i| proofs[i as usize].assumed.iter().all(|g| names.contains(g.as_str())));
+        let snapshot = out.clone();
+        out.retain(|&i| {
+            let f = &module.functions[i as usize];
+            proofs[i as usize].assumed.iter().all(|g| names.contains(g.as_str())) && (f.contract.requires.is_empty() || callers[i as usize].iter().all(|c| snapshot.contains(c)))
+        });
         if out.len() == before {
             break;
         }

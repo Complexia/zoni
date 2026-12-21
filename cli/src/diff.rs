@@ -54,7 +54,6 @@ impl Engine for Interp<'_> {
                 vals.push(crate::parse_arg(t, a)?);
             }
             let mut it = Interpreter::new(self.module);
-            it.max_depth = 2_000;
             it.fuel = 50_000_000;
             out.push(match it.call_by_name(&c.function, vals) {
                 Ok(v) => display_js(&v),

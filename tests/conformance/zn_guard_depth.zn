@@ -1,0 +1,18 @@
+// Every engine traps at the same call depth. An exported function with an
+// `f64` parameter that reaches recursion gets no guarded entry, since the
+// guarded call would add a frame and move the trap (journal E26).
+
+pub fn depth(n: f64) -> f64 {
+    if n <= 0.0 {
+        return 0.0;
+    }
+    return 1.0 + depth(n - 1.0);
+}
+
+// Calls `depth` from a shallow exported entry.
+pub fn twice(n: f64) -> f64 {
+    return depth(n) + depth(n);
+}
+
+// @numbers depth 0 1 1997 1998 1999 2000 2001 5000 -0 NaN 0.5
+// @numbers twice 0 1 1997 1998 1999 2000 2001

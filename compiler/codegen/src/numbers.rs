@@ -330,7 +330,136 @@ type Observations = Vec<(FnId, usize, Option<Range>)>;
 /// iterated until the assumed facts equal the observed ones; if that does
 /// not happen within a few rounds, nothing is specialized.
 pub fn lower_numbers(m: &Module) -> (Module, Report) {
-    let m = &clone_internal_entries(m);
+    let internal = clone_internal_entries(m);
+    let (guarded, gids) = guard_exported_entries(&internal);
+    let (mut out, report, facts) = lower_fixpoint(&guarded, &gids);
+    // A guarded clone none of whose parameters could be specialized only
+    // costs the guard: lower without it.
+    if gids.iter().any(|(g, _)| facts.get(g).is_none_or(|v| v.iter().all(|x| x.is_none()))) {
+        let keep: BTreeSet<FnId> = gids.iter().filter(|(g, _)| facts.get(g).is_some_and(|v| v.iter().any(|x| x.is_some()))).map(|(_, f)| *f).collect();
+        let (guarded, gids) = guard_exported_entries_only(&internal, &keep);
+        let (mut out, report, _) = lower_fixpoint(&guarded, &gids);
+        state_guard_ranges(&mut out, &gids);
+        return (out, report);
+    }
+    state_guard_ranges(&mut out, &gids);
+    (out, report)
+}
+
+/// Give each guarded clone a `requires` for the range its guard
+/// establishes, over the clone's lowered parameter types, so a proof of the
+/// clone covers exactly the calls the guard lets through (and Z3 checks it
+/// at the one call, in the entry). Added after lowering: the `requires` is
+/// about the clone, not a restatement of the source contract, which covers
+/// every double.
+fn state_guard_ranges(m: &mut Module, gids: &[(FnId, FnId)]) {
+    for &(g, entry) in gids {
+        // The guard covers the entry's `f64` parameters only.
+        let guarded: Vec<bool> = m.functions[entry as usize].param_tys().iter().map(|t| *t == Ty::F64).collect();
+        let f = &mut m.functions[g as usize];
+        let span = f.span;
+        for k in (0..f.params.len()).filter(|&k| guarded[k]) {
+            let p = f.params[k];
+            let ty = f.locals[p as usize].ty.clone();
+            let bound = |v: i128| match ty {
+                Ty::F64 => Some(Expr::new(ExprKind::Lit(Lit::F64(v as f64)), Ty::F64, span)),
+                Ty::Int(it) => Some(Expr::lit_int(v, it, span)),
+                _ => None,
+            };
+            let (Some(lo), Some(hi)) = (bound(GUARD_RANGE.lo), bound(GUARD_RANGE.hi)) else { continue };
+            let x = || Expr::var(p, ty.clone(), span);
+            let ge = Expr::binary(BinOp::Ge, x(), lo, Ty::Bool, span);
+            let le = Expr::binary(BinOp::Le, x(), hi, Ty::Bool, span);
+            f.contract.requires.push(Expr::binary(BinOp::And, ge, le, Ty::Bool, span));
+        }
+    }
+}
+
+/// The range of integers a guarded entry passes to its integer clone.
+const GUARD_RANGE: Range = Range { lo: -PLATFORM_MAX_LEN, hi: PLATFORM_MAX_LEN };
+
+/// Exported functions with `f64` value parameters get a clone
+/// (`name.guarded`) whose parameters are specialized to exact integers, and
+/// the entry first tests its arguments at run time:
+///
+/// ```text
+/// if (each f64 argument is an integer in GUARD_RANGE and not -0) {
+///     return name.guarded(args)
+/// }
+/// ...the original body...
+/// ```
+///
+/// On those arguments the integer code computes exactly what the double code
+/// would (that is what specialization already relies on for internal
+/// calls), and every other argument takes the original path, so behavior
+/// is unchanged for every input. Returns the clones' and entries' ids.
+fn guard_exported_entries(m: &Module) -> (Module, Vec<(FnId, FnId)>) {
+    let all: BTreeSet<FnId> = (0..m.functions.len() as FnId).collect();
+    guard_exported_entries_only(m, &all)
+}
+
+fn guard_exported_entries_only(m: &Module, only: &BTreeSet<FnId>) -> (Module, Vec<(FnId, FnId)>) {
+    let mut out = m.clone();
+    let mut ids = vec![];
+    for (i, f) in m.functions.iter().enumerate() {
+        let fid = i as FnId;
+        let f64_params: Vec<usize> = f.param_tys().iter().enumerate().filter(|(_, t)| **t == Ty::F64).map(|(k, _)| k).collect();
+        // The guarded call adds a frame, which moves the call depth limit's
+        // trap, so only functions whose calls provably stay far below it.
+        let shallow = call_chain(m, fid).is_some_and(|d| d < GUARD_MAX_CHAIN);
+        if !f.exported || f64_params.is_empty() || !only.contains(&fid) || !shallow || f.modes.iter().any(|md| *md != ParamMode::Value) {
+            continue;
+        }
+        let gid = out.functions.len() as FnId;
+        let span = f.span;
+        let num = |v: f64| Expr::new(ExprKind::Lit(Lit::F64(v)), Ty::F64, span);
+        let and = |a: Expr, b: Expr| Expr::binary(BinOp::And, a, b, Ty::Bool, span);
+        let mut c = f.clone();
+        c.name = format!("{}.guarded", f.name);
+        c.exported = false;
+        out.functions.push(c);
+        let mut guard: Option<Expr> = None;
+        for &k in &f64_params {
+            let p = f.params[k];
+            let x = || Expr::var(p, Ty::F64, span);
+            let integral = Expr::binary(BinOp::Eq, x(), Expr::intrinsic(Intrinsic::F64Trunc, vec![x()], Ty::F64, span), Ty::Bool, span);
+            let lo = Expr::binary(BinOp::Ge, x(), num(GUARD_RANGE.lo as f64), Ty::Bool, span);
+            let hi = Expr::binary(BinOp::Le, x(), num(GUARD_RANGE.hi as f64), Ty::Bool, span);
+            // Not -0: zero, or 1/x positive (1/-0 is -Infinity).
+            let not_zero = Expr::binary(BinOp::Ne, x(), num(0.0), Ty::Bool, span);
+            let pos_zero = Expr::binary(BinOp::Gt, Expr::binary(BinOp::Div, num(1.0), x(), Ty::F64, span), num(0.0), Ty::Bool, span);
+            let not_neg_zero = Expr::binary(BinOp::Or, not_zero, pos_zero, Ty::Bool, span);
+            let g = and(and(and(integral, lo), hi), not_neg_zero);
+            guard = Some(match guard {
+                None => g,
+                Some(acc) => and(acc, g),
+            });
+        }
+        let args: Vec<Expr> = f.params.iter().map(|&p| Expr::var(p, f.locals[p as usize].ty.clone(), span)).collect();
+        let call = Expr::new(ExprKind::Call(gid, args), f.ret.clone(), span);
+        let then_ = if f.ret == Ty::Unit {
+            vec![Stmt { kind: StmtKind::Expr(call), span }, Stmt { kind: StmtKind::Return(None), span }]
+        } else {
+            vec![Stmt { kind: StmtKind::Return(Some(call)), span }]
+        };
+        let mut body = vec![Stmt { kind: StmtKind::If { cond: guard.unwrap(), then_, else_: vec![] }, span }];
+        body.extend(f.body.iter().cloned());
+        out.functions[i].body = body;
+        ids.push((gid, fid));
+    }
+    (out, ids)
+}
+
+/// The specialization fixpoint. Guarded clones' facts are fixed by their
+/// guard (except parameters the body reassigns with non-integers).
+fn lower_fixpoint(m: &Module, guarded: &[(FnId, FnId)]) -> (Module, Report, ParamFacts) {
+    let fixed = |rejected: &BTreeSet<(FnId, usize)>, facts: &mut ParamFacts| {
+        for &(g, _) in guarded {
+            let f = &m.functions[g as usize];
+            let v: Vec<Option<Range>> = f.param_tys().iter().enumerate().map(|(i, t)| (*t == Ty::F64 && !rejected.contains(&(g, i))).then_some(GUARD_RANGE)).collect();
+            facts.insert(g, v);
+        }
+    };
     // Start optimistic (every internal f64 parameter is an exact integer)
     // and iterate to a fixpoint where the assumed facts equal the facts
     // observed at every call site. Such a fixpoint is sound by induction on
@@ -350,19 +479,29 @@ pub fn lower_numbers(m: &Module) -> (Module, Report) {
             facts.insert(fid as FnId, v);
         }
     }
+    fixed(&BTreeSet::new(), &mut facts);
+    // Parameters rejected in any round stay rejected. Otherwise a guarded
+    // parameter rejected in one round gets its fixed facts back in the
+    // next, and the iteration flips between the two until it gives up.
+    let mut rejected_ever: BTreeSet<(FnId, usize)> = BTreeSet::new();
     for _ in 0..8 {
         let (out, report, obs, rejected) = lower_with(m, &facts);
-        let next = derive_facts(m, &obs, &rejected);
+        rejected_ever.extend(rejected);
+        let rejected = rejected_ever.clone();
+        let mut next = derive_facts(m, &obs, &rejected);
+        fixed(&rejected, &mut next);
         if std::env::var_os("ZONI_DEBUG_NUMBERS").is_some() {
             eprintln!("numbers: assumed {facts:?}\n         observed {next:?}\n         rejected {rejected:?}");
         }
         if next == facts {
-            return (out, report);
+            return (out, report, facts);
         }
         facts = next;
     }
+    // No fixpoint: nothing is specialized, so the guards are pointless; the
+    // caller drops them when it sees no facts.
     let (out, report, _, _) = lower_with(m, &HashMap::new());
-    (out, report)
+    (out, report, HashMap::new())
 }
 
 /// Give exported functions with f64 parameters that are called from inside
@@ -511,6 +650,39 @@ fn callees(m: &Module, f: FnId) -> Vec<FnId> {
         }
     });
     out
+}
+
+/// Guarded entries only for functions whose longest call chain has fewer
+/// frames than this. Every engine's call depth limit is at least 1,000
+/// (the interpreter's default), so one extra frame cannot reach it.
+const GUARD_MAX_CHAIN: usize = 256;
+
+/// The most frames a call to `f` can stack (counting `f`), or `None` when
+/// it can reach a recursive function.
+fn call_chain(m: &Module, f: FnId) -> Option<usize> {
+    fn go(m: &Module, f: FnId, memo: &mut Vec<Option<Option<usize>>>, on: &mut Vec<bool>) -> Option<usize> {
+        if on[f as usize] {
+            return None;
+        }
+        if let Some(d) = memo[f as usize] {
+            return d;
+        }
+        on[f as usize] = true;
+        let mut best = Some(1);
+        for g in callees(m, f) {
+            best = match (best, go(m, g, memo, on)) {
+                (Some(b), Some(d)) => Some(b.max(d + 1)),
+                _ => None,
+            };
+            if best.is_none() {
+                break;
+            }
+        }
+        on[f as usize] = false;
+        memo[f as usize] = Some(best);
+        best
+    }
+    go(m, f, &mut vec![None; m.functions.len()], &mut vec![false; m.functions.len()])
 }
 
 /// Can `f` reach itself through calls?

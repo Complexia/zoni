@@ -32,8 +32,8 @@ pub enum Flavor {
 #[derive(Debug)]
 pub struct Unsupported(pub String);
 
-/// The interpreter's call-depth limit.
-const MAX_DEPTH: u32 = 1000;
+/// The call-depth limit every engine shares.
+const MAX_DEPTH: u32 = zoni_core::MAX_CALL_DEPTH;
 
 const JS: &str = include_str!("../../../compiler/interpreter/src/js.rs");
 
@@ -458,7 +458,7 @@ impl<'m> Emitter<'m> {
             }
             ExprKind::Call(fid, args) => {
                 let g = &self.m.functions[*fid as usize];
-                // The callee rejects a depth of 1000 or more, so this never saturates.
+                // The callee rejects a depth of MAX_DEPTH (2,000) or more, so this never saturates.
                 let mut parts = vec!["zd.saturating_add(1)".to_string()];
                 for (i, a) in args.iter().enumerate() {
                     parts.push(if g.mode(i) == ParamMode::InOut { format!("&mut {}", self.place(a)?) } else { self.expr(a)? });

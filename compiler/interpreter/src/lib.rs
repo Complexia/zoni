@@ -173,7 +173,7 @@ impl<'m> Interpreter<'m> {
         Interpreter {
             module,
             fuel: 1_000_000_000,
-            max_depth: 1_000,
+            max_depth: zoni_core::MAX_CALL_DEPTH,
             stats: Stats::default(),
             check_contracts: false,
             depth: 0,

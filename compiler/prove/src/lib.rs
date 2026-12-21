@@ -607,6 +607,10 @@ fn not(a: &str) -> String {
     }
 }
 
+fn is_f64_lit(e: &Expr, p: impl Fn(f64) -> bool) -> bool {
+    matches!(e.kind, ExprKind::Lit(Lit::F64(v)) if p(v))
+}
+
 fn lit(v: i128) -> String {
     if v < 0 { format!("(- {})", -v) } else { v.to_string() }
 }
@@ -1111,8 +1115,8 @@ impl<'m> Cx<'m> {
                     }
                     (Ty::F64, Ty::Int(t)) => {
                         let v = self.define(fp::SORT, &x.f64(), "cast");
-                        self.ob(fr, ObKind::Cast, sp, reach, fp::cast_ok(&v, &lit(t.min_value()), &lit(t.max_value())));
-                        let r = self.define("Int", &fp::to_int(&v), "cast");
+                        self.ob(fr, ObKind::Cast, sp, reach, fp::cast_ok(&v, t.min_value(), t.max_value()));
+                        let r = self.define("Int", &fp::cast_value(&v, t.bits(), t.signed()), "cast");
                         SVal::Int(r)
                     }
                     (Ty::F64, Ty::F64) => x,
@@ -1156,6 +1160,18 @@ impl<'m> Cx<'m> {
             let after = std::mem::take(&mut fr.env);
             fr.env = if op == BinOp::And { merge_env(&x, &after, &before) } else { merge_env(&x, &before, &after) };
             return SVal::Bool(if op == BinOp::And { and(&x, &y) } else { or(&x, &y) });
+        }
+        // `1 / x > 0` (the guarded entries' test that `x` is not -0): true
+        // exactly when `x` is positive and finite, or +0. Stated without
+        // the division, which Z3 handles slowly. (A positive finite `x`
+        // gives at least 1 / f64::MAX, about 5.6e-309, so never 0.)
+        if op == BinOp::Gt && is_f64_lit(b, |v| v == 0.0) {
+            if let ExprKind::Binary(BinOp::Div, one, x) = &a.kind {
+                if is_f64_lit(one, |v| v == 1.0) && x.ty == Ty::F64 {
+                    let x = self.expr_m(fr, x, reach, math).f64();
+                    return SVal::Bool(fp::recip_positive(&x));
+                }
+            }
         }
         let xv = self.expr_m(fr, a, reach, math);
         let yv = self.expr_m(fr, b, reach, math);
