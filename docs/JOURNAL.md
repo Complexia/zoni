@@ -982,3 +982,83 @@ Each is a case in `tests/soundness/contract_call_callees.zn`. The reviewer also 
 - indexing, `unwrap` and comparisons.
 
 Also changed: an interpreter measure whose evaluation traps is skipped rather than reported, matching the prover (well-definedness is not an obligation). `FnProof::all_proved` now includes termination obligations. Trap proofs use `proved_except_termination`, because a trap proof does not depend on termination.
+
+## 2026-12-21 · E30: A strict JSON validator as a demo workload
+
+**Hypothesis.** A realistic, publishable workload, a strict RFC 8259 JSON validator over bytes written as ordinary TypeScript in the native subset, can be shown correct against `JSON.parse` on every engine, proved free of traps by Z3, and compiled to code that competes with a hand-written Rust validator. Where the subset or its analyses get in the way, the workload should say precisely where.
+
+**Built.**
+- `examples/json/json.ts`: `validateJson(data): boolean` and `jsonDepth(data): number` (deepest nesting, or -1). Written independently. One token loop (`scan`) with a `state` for what may come next, strings, numbers and literals scanned inline, and the container stack as a bit stack in eight 32-bit locals (`top`, `s1`…`s7`), one bit per level.
+- `examples/json/corpus.mjs`: a deterministic corpus generator with the oracle, `JSON.parse` behind `new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })`, which accepts exactly RFC 8259 texts in well-formed UTF-8. `examples/json/corpus.tsv` is its fixed corpus (9,562 cases, 883 valid texts), and `examples/json/difftest.py` runs either corpus through every engine.
+- `json_validator_corpus` in `cli/tests/conformance.rs` (Core and lowered Core in-process, then the C build and Node when installed, against the expected answers), and `examples/json` in `every_engine_agrees`.
+- `bench/json`: deterministic inputs (`inputs.py`), a hand-written Rust validator (`reference.rs`), serde_json in two configurations (`serde/`, built offline from the local registry), JSON.parse harnesses for Node and Bun, and `run.py`. `bench/README.md` indexes the three benchmarks.
+
+**Decisions.**
+- *Depth limit 256.* The subset has no arrays and no element assignment, so an explicit stack must live in a fixed set of locals. Recursion would be limited by the 2,000-frame call depth anyway, and any recursion rules out the trap-freedom claim (E27). RFC 8259 section 9 allows a limit. serde_json's default is 128. Node has none, so the oracle rejects texts deeper than 256 itself, with a depth it counts independently.
+- *Byte order mark rejected*, as `JSON.parse` does once `ignoreBOM: true` keeps it (section 8.1 allows ignoring it). *Lone surrogate escapes accepted* (`"\ud800"`): the RFC's grammar allows them, and so does `JSON.parse`. *Duplicate keys accepted.* *Raw UTF-8 validated strictly* per RFC 3629's table.
+- *No value count.* A `jsonValues` counter (incremented per value) stayed a double after lowering, and Z3 could not prove `values++` exact in the full loop even with `invariant values <= i && i <= n`. A reduced loop with the same invariant does prove, so the cause was not isolated. The counter was dropped rather than kept unproved.
+
+**Correctness.**
+
+```sh
+python3 examples/json/difftest.py fixed   # 9,562 cases
+python3 examples/json/difftest.py full    # 368,260 cases
+```
+
+| Corpus | Cases | Valid | All agree | Each matches the oracle |
+| --- | ---: | ---: | --- | --- |
+| fixed | 9,562 | 883 | Node (the TypeScript), Core, lowered Core, C, Rattle dialect via `rustc`, Rattle `-O3`, proved Rattle (`zoni diff --native --rust --rattle --rattle-proved`) | C, Bun, Core and lowered Core (`cargo test`), Node, `bench/json/reference.rs` |
+| full | 368,260 | 40,981 | Node, Core, lowered Core, C, `rustc` | C, Bun, `reference.rs` (on its 354,287 `validateJson` cases) |
+
+The full corpus has every input of one and two bytes, every lead/second-byte pair of a four-byte UTF-8 sequence, every byte after a backslash and in each `\u` position, 1,386 number shapes in three contexts, nesting at every depth to 299 and at 400, 512, 1,000, 5,000 and 100,000 with five container mixes and wrong closers around the 32-level word boundaries, 6,000 generated documents, every prefix of 400 of them, and 240,000 byte mutations. No case disagreed. The full run took 1 min 41 s at load average 8–9.
+
+**Proofs** (Z3 5.5.0).
+
+| Command | `scan` | Every function |
+| --- | --- | --- |
+| `zoni prove examples/json/json.ts` (Core) | 104/104 | all proved |
+| `zoni prove --lowered examples/json/json.ts` | 617/617: 35 bounds, 47 `+` and 39 `-` overflow, 113 conversions, 371 loop invariant (inferred and stated), 12 well-definedness | all proved |
+
+- After lowering, every position, the depth and the stack words are `i64`, and all 35 byte reads are plain indexing that lowering showed in bounds. Z3 proves every trap obligation, so `zoni build` compiles all six functions without their checks: 119 checks become `__builtin_unreachable()`. `--no-trap-proofs` keeps them.
+- `zoni build --strict --evidence` passes on the C backend. Per function the evidence says: trap freedom proved, effects none, allocations 0, `jsonDepth`'s `ensures` (an integer in `[-1, 256]`) proved on Core, memory safety "checked at run time, except where proved" with the checks omitted under the Z3 proof, the compiled-code contract "not proved" (the C backend is trusted), and **termination not established** (loops). The contract says little about correctness, which rests on the differential tests.
+- `--backend rattle --proved`: Rattle proves the executable free of undefined behavior in 28 s. It could not prove `jsonDepth`'s restated `ensures` about the compiled code, so the strict build fails, naming the weakened contract, and a non-strict build leaves the clause out and says so.
+- The source proof needed stated loop invariants (`i >= 0 && i <= n` in all six loops, and `depth <= deepest <= 256`) and guards written `i >= n - 5` rather than `i + 5 >= n`: Core allows slices of 2^53 − 1 bytes, where `i + 5` is not exact. The lowered proof uses lowering's 2^47 platform bound and did not need either.
+
+**Benchmark** (`bench/json/README.md`). On a shared machine at load 6–15, the validator with checks proved away ran at 0.63–1.23× a hand-written Rust validator's throughput in one run, and 0.51–0.96× in another, depending on the input. Keeping every check cost up to 2.5× on the real devtools file (361 vs 891 MB/s). The same TypeScript under Node's or Bun's JIT ran at about 0.4–1.0× the native build. These figures are indicative until rerun on an idle machine.
+
+**Gaps found.** Each is recorded in docs/COMPATIBILITY.md ("Gaps found by workloads"). The first version used `skipWs`, `scanString`, `scanNumber` and `scanKey` helpers returning the next position, a mode parameter `scan(data, what)` and a `utf8Length(data, i)` helper with a `requires`. It translated and was correct, but:
+
+1. **Parameter facts never converge when a result feeds its own argument.** In
+
+   ```typescript
+   function skip(data: Uint8Array, start: number): number {
+     "use native"
+     let i = start
+     while (i < data.length && data[i]! === 32) i++
+     return i
+   }
+   export function words(data: Uint8Array): number {
+     "use native"
+     let i = skip(data, 0)
+     let n = 0
+     while (i < data.length) { n++; i = skip(data, i + 1) }
+     return n
+   }
+   ```
+
+   `skip`'s `start` stays `f64`. `lower_fixpoint` starts from ±(2^47 − 1) and requires the observed facts to equal the assumed ones. Each round the observed lower bound rises by one (`ZONI_DEBUG_NUMBERS=1`), so no round matches, and after 8 rounds nothing in the module is specialized. The helper-based validator ran at 49–121 MB/s against 234–659 MB/s for the final one (single quick runs, load 13–20). Accepting a post-fixpoint (observed within assumed, which the same induction on call depth justifies) made positions `i64` and doubled its speed in a trial, but its reads still were not proved in bounds (the lower bound stayed −2^47), and the change was not kept: it alters number lowering, which needs an adversarial review (STATE.md).
+2. **A `requires` on a specialized function is dropped.** `utf8Length(data, i)` with `"requires i >= 0 && i < data.length"` loses the clause after lowering (restate.rs gives parameters no restatement), and `zoni prove --lowered` reports REFUTED with `i = -1`, an input the `requires` excludes. The function keeps its checks. Reduced: `at(data, i)` called from a `for` loop.
+3. **A specialized parameter's range is an invariant but not a `requires`.** `count(data, what)` called with 0 and 1 gets `invariant 0 <= what <= 1` in its lowered loop, which `zoni prove --lowered` refutes on entry with `what = 2` (UNKNOWN in the full validator). Both 2 and 3 report a refutation for a call no caller can make. Specialized parameters' facts should become `requires` that callers prove, as guarded copies' do (E26).
+4. **ZT0302**: an element read cannot be passed to a `number` parameter, even right after `i < data.length` (`isDigit(data[i]!)`). **ZT0301**: `c !== undefined` narrows a `const`, not a parameter. The validator's byte classes take `number | undefined` and copy the parameter into a `const`.
+5. **No arrays**, so no explicit stack (above).
+
+**Defects found.**
+- *Fixed:* the C executable's batch protocol read lines with `fgets` into a 1 MiB buffer and split longer lines into several cases. The 100,000-deep case (a 2.4 MB line) produced 7 extra answers; `zoni diff` caught it by the result count. It now uses `getline`. Regression test: `native_batch_lines_of_any_length`, which fails before the fix.
+- *Open:* the Rust and Rattle backends' executables do not read `@file` or `-` byte arguments. Any argument without `hex:` becomes its own UTF-8 bytes, so `validateJson @x.json` silently validates the seven bytes `@x.json`, where the C executable and `zoni run` read the file. The benchmark passes its inputs as `hex:` on stdin for every Zoni executable. A fix touches the code Rattle proves, so it is left for its own change.
+- *Not Zoni's:* serde_json 1.0.157's `from_slice::<IgnoredAny>` accepted 13,898 corpus inputs with invalid UTF-8 inside strings (it skips the bytes of an ignored string without checking them). With `str::from_utf8` first, it matches the oracle except for the 70 cases nested deeper than 256, which it accepts with its depth limit disabled.
+
+**Open.**
+- The three lowering and proof gaps above, in that order of payoff. Each has a reduced reproduction here.
+- Termination: the validator's loops all advance `i` or return, but TypeScript has no `decreases` syntax yet (E29), so termination is not established.
+- `jsonDepth`'s contract is weak. A stronger, still checkable one (`2 * result <= data.length`) needs an invariant relating `deepest`, `depth` and `i` across every inner loop.
+- Rattle could not prove the restated `ensures`.
