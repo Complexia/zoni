@@ -1,0 +1,8 @@
+{
+  "name": "example",
+  "version": "1.2.3",
+  "private": true,
+  "scripts": { "test": "node --test", "build": "zoni build" },
+  "dependencies": {},
+  "keywords": ["json", "validator", "naïve", "日本語", "\ud83d\ude00"]
+}

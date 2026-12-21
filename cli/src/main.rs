@@ -7,6 +7,7 @@ mod analyze;
 mod challenge;
 mod diff;
 mod mutate;
+mod project;
 mod strict;
 use zoni_core::{SourceFile, Ty};
 use zoni_interp::{Interpreter, Value};
@@ -88,30 +89,48 @@ enum Cmd {
         /// The source to compare with (defaults to the one recorded).
         file: Option<PathBuf>,
     },
-    /// Compile the native functions to a standalone executable.
+    /// Compile the native functions to a standalone executable or a
+    /// Node-API addon.
     ///
     /// The executable runs one call (`./out readLength hex:ffffffff`) or a
     /// batch of `function<TAB>args` lines from stdin. It contains no
     /// JavaScript engine.
+    ///
+    /// Without FILE, builds every `[[build]]` of the nearest `zoni.toml` in
+    /// the current directory or a parent (docs/PROJECT.md), or the one
+    /// `--name` selects. Its keys: `source`, `output` (both required, relative
+    /// to the file), `name`, `target`, `backend`, `strict`, `proved`,
+    /// `evidence`, `trap_proofs`, `cc`, `opt`. Any other key is an error.
+    /// Flags given here override the file's settings, but a flag that would
+    /// drop `strict` or `proved` fails unless `--allow-weaker` is given too.
+    ///
+    /// Generated sources and objects are written to a private temporary
+    /// directory, never next to the output, unless `--emit-c` asks for them.
     Build {
-        file: PathBuf,
+        /// The `.ts` or `.zn` file. Omit it to build from `zoni.toml`.
+        file: Option<PathBuf>,
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// Skip proof-justified number lowering.
         #[arg(long)]
         no_lower: bool,
-        /// Write the generated C next to the executable.
+        /// Also write the generated source next to the output, with the
+        /// extension `.c` (C backend), `.rs` (`rust`) or `.rt` (`rattle`).
+        /// An existing file of that name is replaced only if zoni generated
+        /// it; otherwise the build fails before writing anything.
         #[arg(long)]
         emit_c: bool,
-        /// C compiler to use.
-        #[arg(long, default_value = "clang")]
-        cc: String,
-        #[arg(long, default_value = "-O2")]
-        opt: String,
-        /// `c` (Clang), `rust` (the Rattle backend's output built with rustc)
-        /// or `rattle` (write the Rattle source; build it with `rattle build`).
-        #[arg(long, default_value = "c")]
-        backend: String,
+        /// C compiler to use [default: clang].
+        #[arg(long)]
+        cc: Option<String>,
+        /// [default: -O2]
+        #[arg(long)]
+        opt: Option<String>,
+        /// `c` (Clang, the default), `rust` (the Rattle backend's output
+        /// built with rustc) or `rattle` (built with Rattle at -O3; set
+        /// ZONI_RATTLE).
+        #[arg(long)]
+        backend: Option<String>,
         /// With `--backend rattle`: a proved, optimized build through
         /// Rattle's Bazel rules (needs ZONI_RATTLE and `bazel`, or
         /// ZONI_BAZEL). Rattle then proves the executable memory safe.
@@ -130,19 +149,32 @@ enum Cmd {
         /// weakened obligations all fail.
         #[arg(long)]
         strict: bool,
+        /// Build without the `strict = true` of zoni.toml (needs
+        /// `--allow-weaker`).
+        #[arg(long, conflicts_with = "strict")]
+        no_strict: bool,
         /// Write the build's evidence (JSON): per function, partial
         /// correctness, termination, trap freedom, memory safety and the
         /// contract about the compiled code, each with what established it,
         /// plus the source and executable hashes and the trusted base.
         #[arg(long)]
         evidence: Option<PathBuf>,
-        /// `exe` (an executable) or `node` (with `--backend c`: a Node-API
-        /// addon that Node and Bun load with `require`, written to `-o`
-        /// exactly as given, by default FILE with the extension `.node`;
-        /// plus TypeScript declarations next to it with the extension
-        /// `.d.ts`, which never replace a `.d.ts` that zoni did not write).
-        #[arg(long, default_value = "exe")]
-        target: String,
+        /// `exe` (an executable, the default) or `node` (with `--backend c`:
+        /// a Node-API addon that Node and Bun load with `require`, written
+        /// to `-o` exactly as given, by default FILE with the extension
+        /// `.node`; plus TypeScript declarations next to it with the
+        /// extension `.d.ts`, which never replace a `.d.ts` that zoni did not
+        /// write).
+        #[arg(long)]
+        target: Option<String>,
+        /// With zoni.toml: build only the `[[build]]` with this name.
+        #[arg(long)]
+        name: Option<String>,
+        /// With zoni.toml: let flags drop a guarantee the file requests
+        /// (`--no-strict`, or a `--backend` other than `rattle` for
+        /// `proved = true`). Each one dropped is reported.
+        #[arg(long)]
+        allow_weaker: bool,
     },
     /// Prove contracts and trap freedom with Z3 (`$ZONI_Z3` or `z3` on PATH).
     ///
@@ -334,78 +366,36 @@ fn real_main() -> ExitCode {
             }
             if violated || diags.iter().any(|d| d.is_error()) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
-        Cmd::Build { file, output, no_lower, emit_c, cc, opt, backend, proved, no_trap_proofs, strict, evidence, target } => {
-            let Some(src) = load(&file) else { return ExitCode::from(2) };
-            let node = match (target.as_str(), backend.as_str()) {
-                ("exe", _) => false,
-                ("node", "c") => true,
-                ("node", _) => {
-                    eprintln!("error: `--target node` needs `--backend c`");
-                    return ExitCode::from(2);
-                }
-                (other, _) => {
-                    eprintln!("error: unknown target `{other}` (exe, node)");
-                    return ExitCode::from(2);
-                }
-            };
-            let output = output.unwrap_or_else(|| if node { file.with_extension("node") } else { file.with_extension("") });
-            let trap_proofs = !no_trap_proofs && !no_lower;
-            let mut info = strict::Built::default();
-            let built = match backend.as_str() {
-                "c" if node => build_addon(&src, !no_lower, &output, emit_c, &cc, &opt, trap_proofs).map(|t| info.trap_free = Some(t)),
-                "c" => build_native(&src, !no_lower, &output, emit_c, &cc, &opt, trap_proofs).map(|t| info.trap_free = Some(t)),
-                "rust" => build_rust(&src, !no_lower, &output, emit_c),
-                "rattle" if proved => build_rattle_proved(&src, !no_lower, &output, false).map(|o| info.rattle = Some(o)),
-                "rattle" => emit_rattle(&src, !no_lower, &output.with_extension("rt"), &output),
-                other => Err(format!("error: unknown backend `{other}` (c, rust, rattle)")),
-            };
-            if let Err(e) = built {
-                eprintln!("{e}");
-                return ExitCode::FAILURE;
-            }
-            if strict || evidence.is_some() {
-                let out = frontend(&src);
-                let v = verify_module(&src, &out.module, prove_options_build());
-                let settings = strict::Settings { backend: &backend, proved, lowered: !no_lower, trap_proofs: trap_proofs && backend == "c", output: &output, strict, cc: &cc, target: &target };
-                let (mut doc, failures) = strict::assemble(&src, &file, &out.module, &v, &info, &settings);
-                // A failed strict build leaves nothing behind that could be
-                // mistaken for its output: not the executable or addon, not
-                // the C, not the addon's declarations (which this build wrote).
-                let failed = strict && !failures.is_empty();
-                if failed {
-                    let _ = std::fs::remove_file(&output);
-                    let _ = std::fs::remove_file(output.with_extension("c"));
-                    if node {
-                        let _ = std::fs::remove_file(output.with_extension("d.ts"));
-                    }
-                    doc["output"]["removed"] = serde_json::json!(true);
-                }
-                if let Some(p) = &evidence {
-                    if let Err(e) = std::fs::write(p, serde_json::to_string_pretty(&doc).unwrap() + "\n") {
-                        eprintln!("error: cannot write {}: {e}", p.display());
-                        if strict {
-                            let _ = std::fs::remove_file(&output);
-                            if node {
-                                let _ = std::fs::remove_file(output.with_extension("d.ts"));
-                            }
+        Cmd::Build { file, output, no_lower, emit_c, cc, opt, backend, proved, no_trap_proofs, strict, no_strict, evidence, target, name, allow_weaker } => {
+            let flags = project::Flags { output, target, backend, cc, opt, strict, no_strict, proved, no_trap_proofs, evidence, allow_weaker };
+            match file {
+                Some(file) => {
+                    for (on, flag) in [(name.is_some(), "--name"), (no_strict, "--no-strict"), (allow_weaker, "--allow-weaker")] {
+                        if on {
+                            eprintln!("error: {flag} applies to builds from zoni.toml, so it cannot be given with FILE");
+                            return ExitCode::from(2);
                         }
-                        return ExitCode::from(2);
                     }
-                    eprintln!("wrote the build's evidence to {}", p.display());
+                    let target = flags.target.unwrap_or_else(|| "exe".into());
+                    let output = flags.output.unwrap_or_else(|| if target == "node" { file.with_extension("node") } else { file.with_extension("") });
+                    let job = BuildJob {
+                        file,
+                        output,
+                        lower: !no_lower,
+                        emit_c,
+                        cc: flags.cc.unwrap_or_else(|| "clang".into()),
+                        opt: flags.opt.unwrap_or_else(|| "-O2".into()),
+                        backend: flags.backend.unwrap_or_else(|| "c".into()),
+                        proved,
+                        trap_proofs: !no_trap_proofs,
+                        strict,
+                        evidence: flags.evidence,
+                        target,
+                    };
+                    build_one(&job)
                 }
-                if failed {
-                    eprintln!("error: strict build failed: {} requested guarantee(s) not established", failures.len());
-                    for f in &failures {
-                        eprintln!("  {f}");
-                    }
-                    return ExitCode::FAILURE;
-                }
-                if strict {
-                    eprintln!("strict: every requested guarantee is established");
-                }
+                None => build_project(name.as_deref(), &flags, !no_lower, emit_c),
             }
-            eprintln!("built {}", output.display());
-            ExitCode::SUCCESS
         }
         Cmd::Diff { file, cases, seed, no_node, native, rust, rattle, rattle_proved, addon, addon_bun } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
@@ -660,6 +650,268 @@ fn real_main() -> ExitCode {
     }
 }
 
+/// One build's settings, from the command line or from zoni.toml.
+struct BuildJob {
+    file: PathBuf,
+    output: PathBuf,
+    lower: bool,
+    emit_c: bool,
+    cc: String,
+    opt: String,
+    backend: String,
+    proved: bool,
+    trap_proofs: bool,
+    strict: bool,
+    evidence: Option<PathBuf>,
+    target: String,
+}
+
+/// `zoni build` without FILE: every `[[build]]` of the nearest zoni.toml,
+/// or the one `--name` selects, in order, stopping at the first failure.
+fn build_project(name: Option<&str>, flags: &project::Flags, lower: bool, emit_c: bool) -> ExitCode {
+    let Some(path) = project::find(std::path::Path::new(".")) else {
+        eprintln!("error: no FILE given, and no {} in this directory or a parent", project::FILE_NAME);
+        return ExitCode::from(2);
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {e}", path.display());
+            return ExitCode::from(2);
+        }
+    };
+    let entries = match project::parse(&text, &path) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let selected: Vec<&project::Entry> = match name {
+        Some(n) => match entries.iter().find(|e| e.name() == n) {
+            Some(e) => vec![e],
+            None => {
+                let names: Vec<String> = entries.iter().map(|e| e.name()).collect();
+                eprintln!("error: {} has no build named `{n}` (it has {})", path.display(), names.join(", "));
+                return ExitCode::from(2);
+            }
+        },
+        None => entries.iter().collect(),
+    };
+    if selected.len() > 1 {
+        for (given, flag) in [(flags.output.is_some(), "-o"), (flags.evidence.is_some(), "--evidence")] {
+            if given {
+                eprintln!("error: {flag} names one file, but {} has {} builds; select one with --name", path.display(), selected.len());
+                return ExitCode::from(2);
+            }
+        }
+    }
+    // Every build is resolved first, so a flag that would weaken any of
+    // them fails before anything is built.
+    let mut jobs = vec![];
+    for e in &selected {
+        let r = match project::resolve(e, flags) {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(2);
+            }
+        };
+        for w in &r.weakened {
+            eprintln!("warning: building `{}` without the {w} that {} asks for (--allow-weaker)", e.name(), path.display());
+        }
+        jobs.push((e.name(), r));
+    }
+    for (name, r) in jobs {
+        for p in std::iter::once(&r.output).chain(r.evidence.as_ref()) {
+            if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    eprintln!("error: cannot create {}: {e}", parent.display());
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        eprintln!("building `{name}` ({} → {})", r.source.display(), r.output.display());
+        let job = BuildJob {
+            file: r.source,
+            output: r.output,
+            lower,
+            emit_c,
+            cc: r.cc,
+            opt: r.opt,
+            backend: r.backend,
+            proved: r.proved,
+            trap_proofs: r.trap_proofs,
+            strict: r.strict,
+            evidence: r.evidence,
+            target: r.target,
+        };
+        let code = build_one(&job);
+        if code != ExitCode::SUCCESS {
+            return code;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn build_one(job: &BuildJob) -> ExitCode {
+    let BuildJob { file, output, lower, emit_c, cc, opt, backend, proved, trap_proofs, strict, evidence, target } = job;
+    let (lower, emit_c, proved, strict) = (*lower, *emit_c, *proved, *strict);
+    let (cc, opt, backend, target) = (cc.as_str(), opt.as_str(), backend.as_str(), target.as_str());
+    let Some(src) = load(file) else { return ExitCode::from(2) };
+    let node = match (target, backend) {
+        ("exe", _) => false,
+        ("node", "c") => true,
+        ("node", _) => {
+            eprintln!("error: `--target node` needs `--backend c`");
+            return ExitCode::from(2);
+        }
+        (other, _) => {
+            eprintln!("error: unknown target `{other}` (exe, node)");
+            return ExitCode::from(2);
+        }
+    };
+    // Never write over the source, and never write the evidence over the
+    // source or the output.
+    for (p, what) in std::iter::once((output, "the output")).chain(evidence.as_ref().map(|e| (e, "the evidence"))) {
+        if same_file(p, file) {
+            eprintln!("error: {what} ({}) is the source file", p.display());
+            return ExitCode::from(2);
+        }
+    }
+    if evidence.as_ref().is_some_and(|e| same_file(e, output) || e == output) {
+        eprintln!("error: the evidence and the output are the same file");
+        return ExitCode::from(2);
+    }
+    let trap_proofs = *trap_proofs && lower;
+    let mut info = strict::Built::default();
+    let built = match backend {
+        "c" if node => build_addon(&src, lower, output, emit_c, cc, opt, trap_proofs).map(|t| info.trap_free = Some(t)),
+        "c" => build_native(&src, lower, output, emit_c, cc, opt, trap_proofs).map(|t| info.trap_free = Some(t)),
+        "rust" => build_rust(&src, lower, output, emit_c),
+        "rattle" if proved => build_rattle_proved(&src, lower, output, false).map(|o| info.rattle = Some(o)),
+        "rattle" => emit_rattle(&src, lower, output, emit_c),
+        other => Err(format!("error: unknown backend `{other}` (c, rust, rattle)")),
+    };
+    if let Err(e) = built {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    // The source written next to the output with `--emit-c`, if any.
+    let emitted = match backend {
+        "c" => "c",
+        "rust" => "rs",
+        _ if proved => "",
+        _ => "rt",
+    };
+    let emitted = (emit_c && !emitted.is_empty()).then(|| output.with_extension(emitted));
+    if strict || evidence.is_some() {
+        let out = frontend(&src);
+        let v = verify_module(&src, &out.module, prove_options_build());
+        let settings = strict::Settings { backend, proved, lowered: lower, trap_proofs: trap_proofs && backend == "c", output, strict, cc, target };
+        let (mut doc, failures) = strict::assemble(&src, file, &out.module, &v, &info, &settings);
+        // A failed strict build leaves nothing behind that could be
+        // mistaken for its output: not the executable or addon, not the
+        // generated source if `--emit-c` wrote it, not the addon's
+        // declarations (which this build wrote). Only files this build
+        // wrote are removed.
+        let failed = strict && !failures.is_empty();
+        let remove_outputs = || {
+            let _ = std::fs::remove_file(output);
+            if let Some(p) = &emitted {
+                let _ = std::fs::remove_file(p);
+            }
+            if node {
+                let _ = std::fs::remove_file(output.with_extension("d.ts"));
+            }
+        };
+        if failed {
+            remove_outputs();
+            doc["output"]["removed"] = serde_json::json!(true);
+        }
+        if let Some(p) = &evidence {
+            if let Err(e) = std::fs::write(p, serde_json::to_string_pretty(&doc).unwrap() + "\n") {
+                eprintln!("error: cannot write {}: {e}", p.display());
+                if strict {
+                    remove_outputs();
+                }
+                return ExitCode::from(2);
+            }
+            eprintln!("wrote the build's evidence to {}", p.display());
+        }
+        if failed {
+            eprintln!("error: strict build failed: {} requested guarantee(s) not established", failures.len());
+            for f in &failures {
+                eprintln!("  {f}");
+            }
+            return ExitCode::FAILURE;
+        }
+        if strict {
+            eprintln!("strict: every requested guarantee is established");
+        }
+    }
+    eprintln!("built {}", output.display());
+    ExitCode::SUCCESS
+}
+
+/// Whether two paths name the same existing file.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The first line of every C file zoni generates.
+const C_HEADER: &str = "/* Generated by zoni from ";
+/// The first line of every Rust or Rattle file zoni generates.
+const RS_HEADER: &str = "// Generated by zoni from ";
+
+/// `path` may be written: it does not exist, or it starts with `header`,
+/// so zoni wrote it. Anything else may be the user's own file.
+fn check_replaceable(path: &std::path::Path, header: &str) -> Result<(), String> {
+    use std::io::Read;
+    let mut head = vec![0u8; header.len()];
+    match std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut head).map(|_| head)) {
+        Ok(h) if h == header.as_bytes() => Ok(()),
+        Ok(_) => Err(format!("error: {} exists and was not generated by zoni; not overwriting it (choose another output with -o)", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        // Shorter than the header: not one of ours.
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(format!("error: {} exists and was not generated by zoni; not overwriting it (choose another output with -o)", path.display())),
+        Err(e) => Err(format!("error: cannot read {}: {e}", path.display())),
+    }
+}
+
+/// A fresh private directory (mode 0700) for one build's intermediate
+/// files, removed when dropped. Generated sources, objects and link
+/// outputs go there rather than next to the output, where they could
+/// replace a user's file of the same name.
+fn scratch_dir() -> Result<RemoveOnDrop, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    let mut last = None;
+    for _ in 0..64 {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = base.join(format!("zoni-build-{}-{n}-{nanos:x}", std::process::id()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&p) {
+            Ok(()) => return Ok(RemoveOnDrop(p)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(format!("error: cannot create a build directory in {}: {e}", base.display())),
+        }
+    }
+    Err(format!("error: cannot create a build directory in {}: {}", base.display(), last.map_or_else(String::new, |e| e.to_string())))
+}
+
+/// The file name of an intermediate in the scratch directory. It is the
+/// same for every build: the C compiler records the source's file name in
+/// the executable's symbol table and rustc records it in panic locations,
+/// so a name taken from the output would make the bytes depend on it.
+fn intermediate_name(ext: &str) -> PathBuf {
+    PathBuf::from("zoni_native").with_extension(ext)
+}
+
 /// Deletes a directory when dropped.
 struct RemoveOnDrop(PathBuf);
 
@@ -750,7 +1002,12 @@ fn build_native(src: &SourceFile, lower: bool, output: &std::path::Path, emit_c:
         eprintln!("`{}`: Z3 proved the lowered code free of traps; its run-time checks are omitted", module.functions[i as usize].name);
     }
     let c = zoni_backend_c::emit_with(&module, &trap_free).map_err(|e| format!("error: {}", e.0))?;
-    let c_path = output.with_extension("c");
+    let keep = emit_c.then(|| output.with_extension("c"));
+    if let Some(k) = &keep {
+        check_replaceable(k, C_HEADER)?;
+    }
+    let scratch = scratch_dir()?;
+    let c_path = scratch.0.join(intermediate_name("c"));
     std::fs::write(&c_path, &c).map_err(|e| format!("cannot write {}: {e}", c_path.display()))?;
     let status = std::process::Command::new(cc)
         .args([opt, "-std=gnu11", "-fwrapv", "-w", "-o"])
@@ -759,8 +1016,8 @@ fn build_native(src: &SourceFile, lower: bool, output: &std::path::Path, emit_c:
         .arg("-lm")
         .status()
         .map_err(|e| format!("cannot run {cc}: {e}"))?;
-    if !emit_c {
-        let _ = std::fs::remove_file(&c_path);
+    if let Some(k) = &keep {
+        std::fs::write(k, &c).map_err(|e| format!("cannot write {}: {e}", k.display()))?;
     }
     if !status.success() {
         return Err(format!("{cc} failed with {status}"));
@@ -792,7 +1049,14 @@ fn build_addon(src: &SourceFile, lower: bool, output: &std::path::Path, emit_c: 
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("cannot read {}: {e}", dts.display())),
         _ => {}
     }
-    let c_path = output.with_extension("c");
+    // The C goes to a private directory: `foo.c` next to `foo.node` may be
+    // the user's own too.
+    let keep = emit_c.then(|| output.with_extension("c"));
+    if let Some(k) = &keep {
+        check_replaceable(k, C_HEADER)?;
+    }
+    let scratch = scratch_dir()?;
+    let c_path = scratch.0.join(intermediate_name("c"));
     std::fs::write(&c_path, &a.c).map_err(|e| format!("cannot write {}: {e}", c_path.display()))?;
     std::fs::write(&dts, &a.dts).map_err(|e| format!("cannot write {}: {e}", dts.display()))?;
     let mut cmd = std::process::Command::new(cc);
@@ -802,8 +1066,8 @@ fn build_addon(src: &SourceFile, lower: bool, output: &std::path::Path, emit_c: 
         cmd.args(["-undefined", "dynamic_lookup"]);
     }
     let status = cmd.status().map_err(|e| format!("cannot run {cc}: {e}"))?;
-    if !emit_c {
-        let _ = std::fs::remove_file(&c_path);
+    if let Some(k) = &keep {
+        std::fs::write(k, &a.c).map_err(|e| format!("cannot write {}: {e}", k.display()))?;
     }
     if !status.success() {
         return Err(format!("{cc} failed with {status}"));
@@ -830,16 +1094,25 @@ fn lowered_module(src: &SourceFile, lower: bool) -> Result<zoni_core::Module, St
 fn build_rust(src: &SourceFile, lower: bool, output: &std::path::Path, keep: bool) -> Result<(), String> {
     let module = lowered_module(src, lower)?;
     let rs = zoni_backend_rattle::emit(&module, zoni_backend_rattle::Flavor::Rustc).map_err(|e| format!("error: {}", e.0))?;
-    let rs_path = output.with_extension("rs");
-    std::fs::write(&rs_path, &rs).map_err(|e| format!("cannot write {}: {e}", rs_path.display()))?;
+    let kept = keep.then(|| output.with_extension("rs"));
+    if let Some(k) = &kept {
+        check_replaceable(k, RS_HEADER)?;
+    }
+    let scratch = scratch_dir()?;
+    let name = intermediate_name("rs");
+    std::fs::write(scratch.0.join(&name), &rs).map_err(|e| format!("cannot write {}: {e}", scratch.0.join(&name).display()))?;
+    // rustc runs in the scratch directory on a relative name, so the paths
+    // it records (panic locations) do not depend on where that was.
+    let abs_output = std::path::absolute(output).map_err(|e| format!("{}: {e}", output.display()))?;
     let out = std::process::Command::new("rustc")
         .args(["--edition", "2021", "-O", "-C", "panic=abort", "--crate-name", "zoni_native", "-o"])
-        .arg(output)
-        .arg(&rs_path)
+        .arg(&abs_output)
+        .arg(&name)
+        .current_dir(&scratch.0)
         .output()
         .map_err(|e| format!("cannot run rustc: {e}"))?;
-    if !keep {
-        let _ = std::fs::remove_file(&rs_path);
+    if let Some(k) = &kept {
+        std::fs::write(k, &rs).map_err(|e| format!("cannot write {}: {e}", k.display()))?;
     }
     if !out.status.success() {
         return Err(format!("rustc failed:\n{}", String::from_utf8_lossy(&out.stderr)));
@@ -847,12 +1120,18 @@ fn build_rust(src: &SourceFile, lower: bool, output: &std::path::Path, keep: boo
     Ok(())
 }
 
-fn emit_rattle(src: &SourceFile, lower: bool, path: &std::path::Path, output: &std::path::Path) -> Result<(), String> {
+/// Core -> Rattle source -> Rattle at O3 (unproved). With `keep`, the
+/// source is also written next to the output with the extension `.rt`.
+fn emit_rattle(src: &SourceFile, lower: bool, output: &std::path::Path, keep: bool) -> Result<(), String> {
     let module = lowered_module(src, lower)?;
     let rt = zoni_backend_rattle::emit(&module, zoni_backend_rattle::Flavor::Rattle).map_err(|e| format!("error: {}", e.0))?;
-    std::fs::write(path, &rt).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    eprintln!("wrote {}", path.display());
-    rattle_compile(path, output)
+    let kept = keep.then(|| output.with_extension("rt"));
+    if let Some(k) = &kept {
+        check_replaceable(k, RS_HEADER)?;
+        std::fs::write(k, &rt).map_err(|e| format!("cannot write {}: {e}", k.display()))?;
+        eprintln!("wrote {}", k.display());
+    }
+    rattle_compile(&rt, output)
 }
 
 /// The standard library crates, each with the crates it depends on.
@@ -868,8 +1147,17 @@ const RATTLE_LIBS: [(&str, &[&str]); 7] = [
 
 /// Run one Rattle step.
 fn rattle_step(compiler: &std::path::Path, step: &str, crate_name: &str, out: &std::path::Path, extra: &[std::ffi::OsString]) -> Result<(), String> {
+    rattle_step_in(None, compiler, step, crate_name, out, extra)
+}
+
+/// `rattle_step`, run in `cwd` if given.
+fn rattle_step_in(cwd: Option<&std::path::Path>, compiler: &std::path::Path, step: &str, crate_name: &str, out: &std::path::Path, extra: &[std::ffi::OsString]) -> Result<(), String> {
     let names: Vec<&str> = RATTLE_LIBS.iter().map(|l| l.0).collect();
-    let o = std::process::Command::new(compiler)
+    let mut cmd = std::process::Command::new(compiler);
+    if let Some(d) = cwd {
+        cmd.current_dir(d);
+    }
+    let o = cmd
         .arg(step)
         .args(["--library-crates", &names.join(","), "--crate-name", crate_name, "--output"])
         .arg(out)
@@ -931,32 +1219,34 @@ fn rattle_library(root: &std::path::Path, compiler: &std::path::Path) -> Result<
     Ok(lib)
 }
 
-/// Compile a `.rt` file with Rattle at O3, with no proofs: Rattle's
+/// Compile Rattle source with Rattle at O3, with no proofs: Rattle's
 /// `bodies`, `object -O3` and `link --unproved` steps, against a cached
-/// standard library. ZONI_RATTLE names a bootstrapped Rattle checkout.
-fn rattle_compile(rt: &std::path::Path, output: &std::path::Path) -> Result<(), String> {
+/// standard library. ZONI_RATTLE names a bootstrapped Rattle checkout. The
+/// source and every intermediate stay in a private directory, where the
+/// steps run on relative names.
+fn rattle_compile(rt: &str, output: &std::path::Path) -> Result<(), String> {
     let (root, compiler) = rattle_compiler()?;
     let lib = rattle_library(&root, &compiler)?;
     let names: Vec<&str> = RATTLE_LIBS.iter().map(|l| l.0).collect();
-    let bodies = output.with_extension("bodies");
-    let object = output.with_extension("object");
-    let linked = output.with_extension("link");
+    let scratch = scratch_dir()?;
+    let dir = scratch.0.as_path();
+    let rt_name = intermediate_name("rt");
+    std::fs::write(dir.join(&rt_name), rt).map_err(|e| format!("cannot write {}: {e}", dir.join(&rt_name).display()))?;
+    let (bodies, object, linked) = (std::path::Path::new("zoni_native.bodies"), std::path::Path::new("zoni_native.object"), std::path::Path::new("zoni_native.link"));
     let mut extra = rattle_interfaces(&lib, &names);
-    extra.push(rt.into());
-    let r = (|| {
-        rattle_step(&compiler, "bodies", "zoni_native", &bodies, &extra)?;
-        let mut o: Vec<std::ffi::OsString> = vec!["-O3".into(), bodies.clone().into()];
-        o.extend(names.iter().map(|d| lib.join(format!("{d}.bodies")).into()));
-        rattle_step(&compiler, "object", "zoni_native", &object, &o)?;
-        let mut l: Vec<std::ffi::OsString> = vec!["--unproved".into()];
-        l.extend(names.iter().map(|d| lib.join(format!("{d}.object")).into()));
-        l.push(object.clone().into());
-        rattle_step(&compiler, "link", "zoni_native", &linked, &l)
-    })();
-    let _ = std::fs::remove_file(&bodies);
-    let _ = std::fs::remove_file(&object);
-    r?;
-    std::fs::rename(&linked, output).map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+    extra.push(rt_name.into());
+    let step = |step: &str, out: &std::path::Path, extra: &[std::ffi::OsString]| rattle_step_in(Some(dir), &compiler, step, "zoni_native", out, extra);
+    step("bodies", bodies, &extra)?;
+    let mut o: Vec<std::ffi::OsString> = vec!["-O3".into(), bodies.into()];
+    o.extend(names.iter().map(|d| lib.join(format!("{d}.bodies")).into()));
+    step("object", object, &o)?;
+    let mut l: Vec<std::ffi::OsString> = vec!["--unproved".into()];
+    l.extend(names.iter().map(|d| lib.join(format!("{d}.object")).into()));
+    l.push(object.into());
+    step("link", linked, &l)?;
+    // Copied, not renamed: the scratch directory may be on another file system.
+    let _ = std::fs::remove_file(output);
+    std::fs::copy(dir.join(linked), output).map_err(|e| format!("cannot write {}: {e}", output.display()))?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
 }
@@ -1205,15 +1495,9 @@ fn remove_other_files(dir: &std::path::Path, keep: &[std::path::PathBuf]) {
     }
 }
 
-/// Build with Rattle through a temporary `.rt` file (for `zoni diff`).
+/// Build with Rattle (for `zoni diff`).
 fn build_rattle(src: &SourceFile, output: &std::path::Path) -> Result<(), String> {
-    let module = lowered_module(src, true)?;
-    let rt = zoni_backend_rattle::emit(&module, zoni_backend_rattle::Flavor::Rattle).map_err(|e| format!("error: {}", e.0))?;
-    let path = output.with_extension("rt");
-    std::fs::write(&path, &rt).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    let r = rattle_compile(&path, output);
-    let _ = std::fs::remove_file(&path);
-    r
+    emit_rattle(src, true, output, false)
 }
 
 /// What `zoni verify` establishes about a module (also the basis of a

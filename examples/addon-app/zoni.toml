@@ -1,0 +1,21 @@
+# The project file for this example: `zoni build` here builds both outputs.
+# Schema: docs/PROJECT.md. Paths are relative to this file.
+
+# The Node-API addon that the app loads (validator.ts). `strict` makes the
+# build fail, and leave no addon behind, unless every guarantee json.ts
+# states is established (trap freedom, `panics never`, budgets, contracts).
+[[build]]
+name = "addon"
+source = "../json/json.ts"
+target = "node"
+output = "build/json.node"
+strict = true
+evidence = "build/json.evidence.json"
+
+# The same functions as a standalone executable, for shell scripts:
+#   build/json validateJson @file.json
+[[build]]
+name = "cli"
+source = "../json/json.ts"
+output = "build/json"
+strict = true

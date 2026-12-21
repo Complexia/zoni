@@ -1,0 +1,6 @@
+{
+  "name": "zoni-addon-app",
+  "private": true,
+  "type": "module",
+  "description": "A TypeScript app that validates JSON with a Zoni-compiled Node-API addon, falling back to the same TypeScript"
+}

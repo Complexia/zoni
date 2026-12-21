@@ -1,0 +1,5 @@
+[
+  {"id": 1001, "customer": {"name": "Ada", "email": "ada@example.com"}, "items": [{"sku": "A-1", "qty": 2, "price": 9.99}], "paid": true, "note": null},
+  {"id": 1002, "customer": {"name": "Grace \"Amazing\" H.", "email": "grace@example.com"}, "items": [], "paid": false, "note": "tab:\there, newline:\n"},
+  {"id": 1003, "customer": {"name": "Zoë", "email": "zoe@example.com"}, "items": [{"sku": "B-7", "qty": 1, "price": -0.5e-3}, {"sku": "C-2", "qty": 10, "price": 1E+2}], "paid": true, "note": "€"}
+]
