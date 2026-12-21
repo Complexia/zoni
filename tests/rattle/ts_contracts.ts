@@ -51,3 +51,21 @@ export function useScaled(n: number): number {
   "use native"
   return scaled(3) + n
 }
+
+// A `requires` over a specialized parameter is restated over the range the
+// callers pass (journal E31), so the contract reaches Rattle, which proves
+// it for the module's own calls (the lowered `requires` include that range).
+// Before, the `requires` had no restatement and the contract was left out.
+function byteClass(data: Uint8Array, i: number): number {
+  "use native"
+  "requires i >= 0 && i < data.length"
+  "ensures result === 1 || result === 2"
+  return data[i]! < 128 ? 1 : 2
+}
+
+export function byteClasses(data: Uint8Array): number {
+  "use native"
+  let s = 0
+  for (let i = 0; i < data.length; i++) s += byteClass(data, i)
+  return s
+}

@@ -241,6 +241,10 @@ enum Cmd {
         /// Check `requires`, `ensures` and loop invariants while running.
         #[arg(long)]
         contracts: bool,
+        /// Run the code after number lowering. With `--contracts`, this also
+        /// checks the `requires` and loop invariants lowering stated.
+        #[arg(long)]
+        lowered: bool,
         function: String,
         args: Vec<String>,
     },
@@ -365,6 +369,12 @@ fn real_main() -> ExitCode {
             }
             if strict || evidence.is_some() {
                 let out = frontend(&src);
+                // A Rattle-proved contract of a specialized function assumes
+                // the parameter ranges lowering stated; Z3 must show every
+                // call meets them before the contract counts (journal E31).
+                if info.rattle.as_ref().is_some_and(|o| o.iter().any(|o| o.specialized > 0 && o.stated > 0)) {
+                    info.ranges = Some(ranges_established(&zoni_codegen::numbers::lower_numbers(&out.module).0));
+                }
                 let v = verify_module(&src, &out.module, prove_options_build());
                 let settings = strict::Settings { backend: &backend, proved, lowered: !no_lower, trap_proofs: trap_proofs && backend == "c", output: &output, strict, cc: &cc, target: &target };
                 let (mut doc, failures) = strict::assemble(&src, &file, &out.module, &v, &info, &settings);
@@ -617,12 +627,15 @@ fn real_main() -> ExitCode {
             }
             if reports.iter().any(|r| r.survived() > 0) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
-        Cmd::Run { file, contracts, function, args } => {
+        Cmd::Run { file, contracts, lowered, function, args } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
-            let out = frontend(&src);
+            let mut out = frontend(&src);
             report(&src, &out.diagnostics, false);
             if out.has_errors() {
                 return ExitCode::FAILURE;
+            }
+            if lowered {
+                out.module = zoni_codegen::numbers::lower_numbers(&out.module).0;
             }
             let Some((_, f)) = out.module.function(&function) else {
                 eprintln!("error: no native function named `{function}`");
@@ -725,6 +738,61 @@ fn proved_trap_free(module: &zoni_core::Module) -> std::collections::BTreeSet<u3
         if out.len() == before {
             break;
         }
+    }
+    out
+}
+
+/// For each function of the lowered module with parameter ranges stated by
+/// number lowering (`Contract::specialized`): whether Z3 proves that every
+/// call in the module meets its `requires`, or why not.
+///
+/// A caller's proof of the callee's `requires` holds for every run of that
+/// caller in which the caller's own proof assumptions hold: its `requires`,
+/// its loop invariants and the callee contracts it assumed. So a caller
+/// counts only when its contract obligations are all proved (invariants and
+/// callee preconditions included) and every contract it assumed is
+/// established (`strict::contracts_established`), and, if it has a
+/// `requires` and is not exported, when every caller of it counts too
+/// (greatest fixpoint). An exported function's `requires` is part of its
+/// own stated contract. A function nobody calls meets its ranges vacuously.
+fn ranges_established(m: &zoni_core::Module) -> std::collections::BTreeMap<String, Result<(), String>> {
+    let mut out = std::collections::BTreeMap::new();
+    let specialized: Vec<usize> = (0..m.functions.len()).filter(|&i| m.functions[i].contract.specialized > 0).collect();
+    if specialized.is_empty() {
+        return out;
+    }
+    let Some(z3) = zoni_prove::z3::find() else {
+        for i in specialized {
+            out.insert(m.functions[i].name.clone(), Err("Z3 is not available".to_string()));
+        }
+        return out;
+    };
+    let opts = zoni_prove::Options { z3, timeout_ms: 30_000, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: BUILD_RLIMIT, early_exit: None };
+    let proofs = zoni_prove::prove_module(m, &opts);
+    let est = strict::contracts_established(m, &proofs);
+    let mut callers: Vec<std::collections::BTreeSet<usize>> = vec![Default::default(); m.functions.len()];
+    for (i, f) in m.functions.iter().enumerate() {
+        zoni_core::ir::walk_block_exprs(&f.body, &mut |e| {
+            if let zoni_core::ir::ExprKind::Call(g, _) = &e.kind {
+                callers[*g as usize].insert(i);
+            }
+        });
+    }
+    let mut good: std::collections::BTreeSet<usize> = (0..m.functions.len()).filter(|&i| est[&m.functions[i].name]).collect();
+    loop {
+        let snapshot = good.clone();
+        good.retain(|&i| {
+            let f = &m.functions[i];
+            f.exported || f.contract.requires.is_empty() || callers[i].iter().all(|c| snapshot.contains(c))
+        });
+        if good.len() == snapshot.len() {
+            break;
+        }
+    }
+    for i in specialized {
+        let bad: Vec<&str> = callers[i].iter().filter(|c| !good.contains(c)).map(|&c| m.functions[c].name.as_str()).collect();
+        let r = if bad.is_empty() { Ok(()) } else { Err(format!("Z3 does not establish them at the calls in `{}`", bad.join("`, `"))) };
+        out.insert(m.functions[i].name.clone(), r);
     }
     out
 }
@@ -977,6 +1045,10 @@ pub(crate) struct RattleOutcome {
     pub unrestated: usize,
     /// Why nothing was stated, if so.
     pub why_none: Option<String>,
+    /// The clauses assume this many parameter ranges that number lowering
+    /// specialized the function to (`Contract::specialized`): they are about
+    /// the module's own calls only.
+    pub specialized: usize,
     /// Rattle proved every stated clause (else they were left out).
     pub proved: bool,
     pub rejected: bool,
@@ -1140,6 +1212,7 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
                 untranslated: t.untranslated,
                 unrestated: t.unrestated,
                 why_none: t.why_none.clone(),
+                specialized: f.contract.specialized,
                 proved: !t.clauses.is_empty() && !skip.contains(&f.name),
                 rejected: rejected.contains(&f.name),
                 unexplained: unexplained.contains(&f.name),
@@ -1169,6 +1242,9 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
                 rest += &format!("; its {} clause(s) are left out, since a `requires` has no exact integer restatement after number lowering", t.unrestated);
             } else if t.unrestated > 0 {
                 rest += &format!("; {} clause(s) have no exact integer restatement after number lowering", t.unrestated);
+            }
+            if f.contract.specialized > 0 {
+                rest += "; only for the module's own calls: number lowering specialized its parameters to the integer ranges its callers pass, and the clauses assume them (not checked here; see `--evidence`)";
             }
             if skip.contains(&f.name) {
                 let why = if unexplained.contains(&f.name) {
