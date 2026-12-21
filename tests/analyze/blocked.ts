@@ -9,20 +9,22 @@ export function greet(name: string): number {
   return name.length
 }
 
-// A missing return type annotation, and nothing else.
+// No return type annotation, and the return type it would need,
+// `boolean | undefined`, is outside the subset. Nothing else.
 export function inferred(x: number) {
-  return x + 1
+  if (x > 0) return true
 }
 
-// Two blockers of its own: an optional parameter and a template string.
-export function label(x: number, unit?: number): number {
+// Two blockers of its own: an optional `boolean` parameter and a template
+// string.
+export function label(x: number, unit?: boolean): number {
   const s = `${x}`
   return x
 }
 
 // No blocker of its own: it calls `inferred`, which is not eligible.
 export function viaCallee(x: number): number {
-  return inferred(x) * 2
+  return inferred(x) ? 1 : 2
 }
 
 // A closure.
@@ -64,7 +66,15 @@ let notACandidate = (x: number): number => x
 // Typed by its variable's annotation, not its own.
 export const typed: (x: number) => number = (x) => x + 1
 
-// A default parameter (its type comes from the default).
-export function withDefault(x: number, k = 2): number {
-  return x * k
+// A default parameter whose type, from the default, is `boolean`.
+export function withDefault(x: number, on = true): number {
+  return on ? x : 0
+}
+
+const STEP = 3
+
+// A function declaration can run before `STEP` is initialized: this module
+// imports another one, which could import it back and call it first.
+export function earlyConst(x: number): number {
+  return x + STEP
 }

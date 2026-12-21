@@ -26,7 +26,7 @@ use oxc_span::{GetSpan, SourceType};
 use zoni_core::ir::{FnId, Module};
 use zoni_core::{Diagnostic, SourceFile, Span};
 
-use crate::{FnBody, FnLike, Lowered, Lowerer, codes, lower_functions, sp};
+use crate::{FnBody, FnLike, Lowered, Lowerer, codes, lower_functions, module_constants, module_value_names, sp};
 
 /// A function-like declaration that `zoni analyze` treats as native.
 #[derive(Clone, Debug)]
@@ -125,6 +125,8 @@ struct Collector<'a, 's> {
     names: ModuleNames,
     used: HashSet<String>,
     constructors: usize,
+    /// The index of the top-level statement being collected.
+    order: usize,
 }
 
 impl<'a> Collector<'a, '_> {
@@ -147,7 +149,11 @@ impl<'a> Collector<'a, '_> {
         let mut type_params = outer.clone();
         type_params.extend(type_param_names(f.type_parameters));
         let info = Candidate { name: name.clone(), display, kind, exported: f.exported, span: sp(f.span), has_contract: has_contract(&f) };
-        self.cands.push(Cand { f: FnLike { name, ..f }, info, type_params, contextual });
+        // Only a function declaration is hoisted. A function expression or
+        // arrow exists once its `const` is initialized, and a method once
+        // its class is.
+        let hoisted = kind == "function";
+        self.cands.push(Cand { f: FnLike { name, order: self.order, hoisted, ..f }, info, type_params, contextual });
     }
 
     fn function(&mut self, f: &'a ast::Function<'a>, name: String, kind: &'static str, exported: bool, contextual: bool) {
@@ -172,6 +178,8 @@ impl<'a> Collector<'a, '_> {
             is_async: a.r#async,
             is_generator: false,
             exported,
+            order: 0,
+            hoisted: false,
         };
         self.push_typed(f, name, "arrow function", &HashSet::new(), contextual);
     }
@@ -300,8 +308,9 @@ impl<'a> Collector<'a, '_> {
 }
 
 fn collect<'a, 's>(program: &'a ast::Program<'a>, file: &'s SourceFile) -> Collector<'a, 's> {
-    let mut c = Collector { file, cands: vec![], names: ModuleNames::default(), used: HashSet::new(), constructors: 0 };
-    for s in &program.body {
+    let mut c = Collector { file, cands: vec![], names: ModuleNames::default(), used: HashSet::new(), constructors: 0, order: 0 };
+    for (order, s) in program.body.iter().enumerate() {
+        c.order = order;
         c.statement(s);
     }
     c
@@ -318,6 +327,8 @@ pub fn analyze_file(file: &SourceFile) -> FileAnalysis {
     }
     let c = collect(&ret.program, file);
     let mut lw = Lowerer::new(file, vec![]);
+    lw.consts = module_constants(&ret.program);
+    lw.module_names = module_value_names(&ret.program);
     lw.collect = true;
     lw.type_decls = c.names.types.clone();
     let mut ranges = vec![];
@@ -330,14 +341,20 @@ pub fn analyze_file(file: &SourceFile) -> FileAnalysis {
         }
         ranges.push(vec![start..lw.diags.len()]);
     }
+    let fns: Vec<&FnLike> = c.cands.iter().map(|cand| &cand.f).collect();
+    let inferred = lw.infer_returns(&fns, |lw, i| {
+        lw.type_params = c.cands[i].type_params.clone();
+        lw.contextual = c.cands[i].contextual;
+    });
     let mut hidden = vec![];
     for (i, cand) in c.cands.iter().enumerate() {
         lw.type_params = cand.type_params.clone();
         let start = lw.diags.len();
         let before = lw.hidden;
         let _ = lw.function(&cand.f);
+        ranges[i].push(inferred[i].0.clone());
         ranges[i].push(start..lw.diags.len());
-        hidden.push(lw.hidden - before);
+        hidden.push(lw.hidden - before + inferred[i].1);
     }
     let mut functions = vec![];
     for ((cand, rs), hidden_uses) in c.cands.iter().zip(ranges).zip(hidden) {
@@ -369,6 +386,8 @@ pub fn lower_selected(file: &SourceFile, selected: &BTreeSet<String>) -> Lowered
     }
     let c = collect(&ret.program, file);
     let mut lw = Lowerer::new(file, vec![]);
+    lw.consts = module_constants(&ret.program);
+    lw.module_names = module_value_names(&ret.program);
     let mut native = vec![];
     let mut skipped = vec![];
     for cand in c.cands {

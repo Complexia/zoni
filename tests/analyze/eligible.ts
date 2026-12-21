@@ -31,3 +31,28 @@ export class Bits {
 export default function (x: number): boolean {
   return x > 0
 }
+
+// No return type annotation: inferred from the body (`number`).
+export function plusOne(x: number) {
+  return x + 1
+}
+
+// An arrow's expression body, inferred as `number`.
+export const half = (x: number) => x / 2
+
+// `bytes[0]` can be `undefined`, so this returns `number | undefined`.
+export const firstByte = (bytes: Uint8Array<ArrayBuffer>) => bytes[0]
+
+// A module-level constant, declared before the arrow that reads it.
+const LIMIT = 100
+
+export const capped = (x: number): number => Math.min(x, LIMIT)
+
+// A default parameter (a `number`, from the default) and an optional one.
+export function scaled(x: number, k = 2): number {
+  return x * k
+}
+
+export function orHalf(x?: number): number {
+  return x ?? 0.5
+}

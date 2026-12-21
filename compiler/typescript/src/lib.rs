@@ -87,8 +87,14 @@ impl TsTy {
 #[derive(Clone)]
 struct Sig {
     id: FnId,
+    /// The parameters' types as callers pass them: `number | undefined`
+    /// for an optional or default parameter.
     params: Vec<TsTy>,
     ret: TsTy,
+    /// How many arguments a call must pass: the parameters up to the last
+    /// one that is neither optional nor has a default. Each missing one is
+    /// `undefined`.
+    required: usize,
 }
 
 /// The parts of a signature that could be read, for a function whose
@@ -123,6 +129,11 @@ struct FnLike<'a> {
     is_async: bool,
     is_generator: bool,
     exported: bool,
+    /// The index of the top-level statement that declares it.
+    order: usize,
+    /// A function declaration, which can be called before its statement
+    /// runs. Other candidates exist only once their statement has run.
+    hoisted: bool,
 }
 
 impl<'a> FnLike<'a> {
@@ -137,6 +148,8 @@ impl<'a> FnLike<'a> {
             is_async: f.r#async,
             is_generator: f.generator,
             exported,
+            order: 0,
+            hoisted: true,
         }
     }
     fn directives(&self) -> &'a [ast::Directive<'a>] {
@@ -163,18 +176,20 @@ pub fn lower(file: &SourceFile) -> Lowered {
 
     // Collect top-level functions.
     let mut fns: Vec<FnLike> = vec![];
-    for stmt in &ret.program.body {
+    for (order, stmt) in ret.program.body.iter().enumerate() {
         match stmt {
-            Statement::FunctionDeclaration(f) => fns.push(FnLike::function(f, fn_name(f), false)),
+            Statement::FunctionDeclaration(f) => fns.push(FnLike { order, ..FnLike::function(f, fn_name(f), false) }),
             Statement::ExportDeclaration(e) => {
                 if let ast::Declaration::FunctionDeclaration(f) = &e.declaration {
-                    fns.push(FnLike::function(f, fn_name(f), true));
+                    fns.push(FnLike { order, ..FnLike::function(f, fn_name(f), true) });
                 }
             }
             _ => {}
         }
     }
     let mut lw = Lowerer::new(file, diags);
+    lw.consts = module_constants(&ret.program);
+    lw.module_names = module_value_names(&ret.program);
     let mut skipped = vec![];
     let mut native = vec![];
     for f in fns {
@@ -195,10 +210,14 @@ fn lower_functions(mut lw: Lowerer, mut module: Module, native: &[FnLike], skipp
     for (i, f) in native.iter().enumerate() {
         let name = f.name.clone();
         if let Some(sig) = lw.signature(f, i as FnId) {
-            if lw.sigs.insert(name.clone(), sig).is_some() {
+            if lw.sigs.insert(name.clone(), sig).is_some() || lw.pending.contains_key(&name) {
                 lw.diags.push(Diagnostic::error(codes::DUPLICATE, sp(f.span), format!("`{name}` is declared twice")));
             }
         }
+    }
+    if !lw.diags.iter().any(|d| d.is_error()) {
+        let refs: Vec<&FnLike> = native.iter().collect();
+        lw.infer_returns(&refs, |_, _| {});
     }
     if lw.diags.iter().any(|d| d.is_error()) {
         return Lowered { module, diagnostics: lw.diags, skipped };
@@ -256,6 +275,190 @@ struct Lowerer<'s> {
     /// where the binding was declared). In analysis, a function with such
     /// uses may have blockers that were not seen.
     hidden: usize,
+    /// Functions without a return type annotation whose return type is not
+    /// inferred yet: the signature if the rest of it was accepted.
+    pending: HashMap<String, Option<Sig>>,
+    /// While inferring a return type: the body calls a function in
+    /// `pending`, so the inference has to wait for it.
+    blocked_on_pending: bool,
+    /// The file's top-level `const` bindings of number and boolean literals.
+    consts: HashMap<String, ModuleConst>,
+    /// Every name the file declares or imports at the top level. Such a
+    /// name hides a global of the same name (`Math`, `Number`, `NaN`).
+    module_names: HashSet<String>,
+}
+
+/// A top-level `const` bound to a number or boolean literal, which a native
+/// function reads as that literal.
+#[derive(Clone, Copy)]
+struct ModuleConst {
+    value: ConstValue,
+    /// The index of its top-level statement.
+    order: usize,
+    /// No code can run in the module before its declaration: the module
+    /// imports nothing that is evaluated (so no import cycle can call into
+    /// it first), and every earlier top-level statement only declares
+    /// things. A function declaration, which is hoisted, may read it only
+    /// then; otherwise a call during the module's evaluation could read it
+    /// before it is initialized, which throws in JavaScript.
+    initialized_first: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ConstValue {
+    Number(f64),
+    Boolean(bool),
+}
+
+/// The top-level `const` bindings of `program` that native functions can
+/// read: `const X = <number or boolean literal>`, possibly exported, with
+/// no type annotation or the matching `number`/`boolean`.
+fn module_constants(program: &ast::Program) -> HashMap<String, ModuleConst> {
+    let evaluates_imports = program.body.iter().any(|s| match s {
+        Statement::ImportDeclaration(i) => i.import_kind != ast::ImportOrExportKind::Type,
+        Statement::ExportFromDeclaration(e) => e.export_kind != ast::ImportOrExportKind::Type,
+        Statement::ExportAllDeclaration(e) => e.export_kind != ast::ImportOrExportKind::Type,
+        Statement::TSImportEqualsDeclaration(_) => true,
+        _ => false,
+    });
+    let mut out = HashMap::new();
+    let mut quiet = !evaluates_imports;
+    for (order, s) in program.body.iter().enumerate() {
+        let decl = match s {
+            Statement::VariableDeclaration(d) => Some(&**d),
+            Statement::ExportDeclaration(e) => match &e.declaration {
+                ast::Declaration::VariableDeclaration(d) => Some(&**d),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(d) = decl.filter(|d| d.kind == ast::VariableDeclarationKind::Const && !d.declare) {
+            for v in &d.declarations {
+                let ast::BindingPattern::BindingIdentifier(id) = &v.id else { continue };
+                let Some(value) = v.init.as_ref().and_then(literal_value) else { continue };
+                let annotated = v.type_annotation.as_ref().map(|a| &a.type_annotation);
+                let fits = match (annotated, value) {
+                    (None, _) => true,
+                    (Some(ast::TSType::TSNumberKeyword(_)), ConstValue::Number(_)) => true,
+                    (Some(ast::TSType::TSBooleanKeyword(_)), ConstValue::Boolean(_)) => true,
+                    _ => false,
+                };
+                // TypeScript rejects declarations of these names.
+                let name = id.name.as_str();
+                if fits && !matches!(name, "undefined" | "NaN" | "Infinity") {
+                    out.insert(name.to_string(), ModuleConst { value, order, initialized_first: quiet });
+                }
+            }
+        }
+        quiet &= declares_only(s);
+    }
+    out
+}
+
+/// The value names `program` binds at the top level: declarations,
+/// including exported ones, and imports. Ambient (`declare`) declarations
+/// bind nothing at run time.
+fn module_value_names(program: &ast::Program) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut add = |id: &ast::BindingIdentifier| {
+        out.insert(id.name.as_str().to_string());
+    };
+    for s in &program.body {
+        let decl = match s {
+            Statement::ImportDeclaration(i) => {
+                for spec in i.specifiers.iter().flatten() {
+                    add(spec.local());
+                }
+                None
+            }
+            Statement::ExportDeclaration(e) => Some(&e.declaration),
+            Statement::ExportDefaultDeclaration(e) => {
+                match &e.declaration {
+                    ast::ExportDefaultDeclarationKind::FunctionDeclaration(f) => f.id.iter().for_each(&mut add),
+                    ast::ExportDefaultDeclarationKind::ClassDeclaration(c) => c.id.iter().for_each(&mut add),
+                    _ => {}
+                }
+                None
+            }
+            other => other.as_declaration(),
+        };
+        use ast::Declaration as D;
+        match decl {
+            Some(D::VariableDeclaration(v)) if !v.declare => v.declarations.iter().for_each(|d| d.id.get_binding_identifiers().iter().for_each(|id| add(id))),
+            Some(D::FunctionDeclaration(f)) if !f.declare => f.id.iter().for_each(&mut add),
+            Some(D::ClassDeclaration(c)) if !c.declare => c.id.iter().for_each(&mut add),
+            Some(D::TSEnumDeclaration(e)) if !e.declare => add(&e.id),
+            Some(D::TSNamespaceDeclaration(n)) if !n.declare => add(&n.id),
+            Some(D::TSImportEqualsDeclaration(i)) => add(&i.id),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A number or boolean literal, possibly negated, parenthesized or under a
+/// type assertion.
+fn literal_value(e: &Expression) -> Option<ConstValue> {
+    match e.without_parentheses() {
+        Expression::NumericLiteral(n) => Some(ConstValue::Number(n.value)),
+        Expression::BooleanLiteral(b) => Some(ConstValue::Boolean(b.value)),
+        Expression::UnaryExpression(u) => match (u.operator, literal_value(&u.argument)?) {
+            (ast::UnaryOperator::UnaryNegation, ConstValue::Number(v)) => Some(ConstValue::Number(-v)),
+            (ast::UnaryOperator::UnaryPlus, ConstValue::Number(v)) => Some(ConstValue::Number(v)),
+            _ => None,
+        },
+        Expression::TSAsExpression(a) => literal_value(&a.expression),
+        Expression::TSSatisfiesExpression(a) => literal_value(&a.expression),
+        _ => None,
+    }
+}
+
+/// A top-level statement whose evaluation runs no code: it only declares
+/// functions and types, imports, or binds literals and function values.
+fn declares_only(s: &Statement) -> bool {
+    fn inert(e: &Expression) -> bool {
+        match e.without_parentheses() {
+            Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::StringLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::ArrowFunctionExpression(_)
+            | Expression::FunctionExpression(_) => true,
+            Expression::UnaryExpression(u) => {
+                matches!(u.operator, ast::UnaryOperator::UnaryNegation | ast::UnaryOperator::UnaryPlus)
+                    && matches!(u.argument.without_parentheses(), Expression::NumericLiteral(_))
+            }
+            Expression::TSAsExpression(a) => inert(&a.expression),
+            Expression::TSSatisfiesExpression(a) => inert(&a.expression),
+            _ => false,
+        }
+    }
+    fn declaration(d: &ast::Declaration) -> bool {
+        use ast::Declaration as D;
+        match d {
+            D::FunctionDeclaration(_) | D::TSTypeAliasDeclaration(_) | D::TSInterfaceDeclaration(_) => true,
+            D::VariableDeclaration(v) => v.declare || v.declarations.iter().all(|x| x.init.as_ref().is_none_or(inert)),
+            D::TSEnumDeclaration(e) => e.declare,
+            D::TSNamespaceDeclaration(n) => n.declare,
+            D::TSExternalModuleDeclaration(m) => m.declare,
+            D::TSGlobalDeclaration(g) => g.declare,
+            _ => false,
+        }
+    }
+    match s {
+        Statement::EmptyStatement(_)
+        | Statement::ImportDeclaration(_)
+        | Statement::ExportNamedDeclaration(_)
+        | Statement::ExportFromDeclaration(_)
+        | Statement::ExportAllDeclaration(_) => true,
+        Statement::ExportDeclaration(e) => declaration(&e.declaration),
+        Statement::ExportDefaultDeclaration(e) => match &e.declaration {
+            ast::ExportDefaultDeclarationKind::FunctionDeclaration(_) | ast::ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => true,
+            ast::ExportDefaultDeclarationKind::ClassDeclaration(_) => false,
+            other => other.as_expression().is_some_and(inert),
+        },
+        other => other.as_declaration().is_some_and(declaration),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -298,6 +501,13 @@ struct FnCx {
     /// Analysis: the return type could not be read, so `return` values are
     /// checked for blockers but not converted.
     ret_unknown: bool,
+    /// While inferring the return type: the type of each `return`'s value
+    /// (`undefined` for `return;`), or `None` where the value was rejected.
+    returns: Option<Vec<Option<TsTy>>>,
+    /// The function's top-level statement, and whether it is hoisted
+    /// (`FnLike::order`, `FnLike::hoisted`).
+    order: usize,
+    hoisted: bool,
 }
 
 /// A `number | undefined` binding narrowed to `number` by a test such as
@@ -309,6 +519,105 @@ enum Narrow {
 }
 
 type TExpr = (Expr, TsTy);
+
+/// The outcome of inferring a function's return type.
+enum Inferred {
+    Type(TsTy),
+    /// Analysis: some returned values were rejected, so the type is not
+    /// known, but the values that were seen have one.
+    Unknown,
+    /// It calls a function whose return type is not inferred yet.
+    Waiting,
+    /// Its values have no common type in the subset (the distinct types).
+    Outside(Vec<TsTy>),
+    /// The body has errors, which were reported.
+    Failed,
+}
+
+/// The return type of a function that returns values of the types `all`
+/// (`undefined` for `return;` and for reaching the end), if the subset has
+/// one: `void`, `boolean`, `number` or `number | undefined`. This is the
+/// annotation the function is then lowered with, so every value is checked
+/// against it as usual.
+fn join_returns(all: &[TsTy]) -> Option<TsTy> {
+    use TsTy::*;
+    if all.iter().all(|t| matches!(t, Undefined | Void)) {
+        Some(Void)
+    } else if all.iter().all(|t| *t == Boolean) {
+        Some(Boolean)
+    } else if all.iter().all(|t| *t == Number) {
+        Some(Number)
+    } else if all.iter().all(|t| matches!(t, Number | NumberOrUndefined | ByteOrUndefined | Undefined)) {
+        Some(NumberOrUndefined)
+    } else {
+        None
+    }
+}
+
+fn has_defaults(f: &FnLike) -> bool {
+    f.params.items.iter().any(|p| p.initializer.is_some())
+}
+
+fn has_clauses(f: &FnLike) -> bool {
+    f.directives().iter().any(|d| {
+        let t = d.directive.as_str().trim_start();
+        t.starts_with("requires ") || t.starts_with("ensures ")
+    })
+}
+
+/// A fresh context for the body of `f`, with its parameters bound
+/// (analysis: a rejected parameter is poisoned, so its uses are not
+/// reported again). `ret` is `None` when the return type is unknown.
+fn new_cx(f: &FnLike, param_tys: &[Option<TsTy>], ret: Option<TsTy>) -> (FnCx, Vec<VarId>) {
+    let mut cx = FnCx {
+        name: f.name.clone(),
+        locals: vec![],
+        scopes: vec![Scope::default()],
+        ret: ret.unwrap_or(TsTy::Void),
+        pre: vec![],
+        conditional_depth: 0,
+        loop_depth: 0,
+        result_ty: None,
+        narrowed: vec![],
+        narrowed_after: vec![],
+        invariants_seen: HashSet::new(),
+        ret_unknown: ret.is_none(),
+        returns: None,
+        order: f.order,
+        hoisted: f.hoisted,
+    };
+    let mut params = vec![];
+    // With a default parameter, the parameters are bound one at a time by
+    // `bind_params`, after each default is evaluated, and until then they
+    // are in their temporal dead zone.
+    let defaults = f.params.items.iter().any(|p| p.initializer.is_some());
+    for (p, t) in f.params.items.iter().zip(param_tys) {
+        match (&p.pattern, t) {
+            (ast::BindingPattern::BindingIdentifier(id), Some(t)) if defaults => {
+                let v = cx.locals.len() as VarId;
+                let name = if p.initializer.is_some() { format!("{}$arg", id.name.as_str()) } else { id.name.as_str().to_string() };
+                cx.locals.push(Local { name, ty: t.core(), mutable: p.initializer.is_none(), span: sp(id.span) });
+                cx.scopes[0].pending.insert(id.name.as_str().to_string());
+                params.push(v);
+            }
+            (ast::BindingPattern::BindingIdentifier(id), Some(t)) => {
+                let v = new_local(&mut cx, id.name.as_str(), *t, true, sp(id.span));
+                params.push(v);
+            }
+            (pat, _) => {
+                for id in pat.get_binding_identifiers() {
+                    cx.scopes[0].poisoned.insert(id.name.as_str().to_string());
+                }
+            }
+        }
+    }
+    if let Some(rest) = &f.params.rest {
+        for id in rest.rest.argument.get_binding_identifiers() {
+            cx.scopes[0].poisoned.insert(id.name.as_str().to_string());
+        }
+    }
+    (cx, params)
+}
 
 impl<'s> Lowerer<'s> {
     fn new(file: &'s SourceFile, diags: Vec<Diagnostic>) -> Self {
@@ -325,6 +634,10 @@ impl<'s> Lowerer<'s> {
             type_decls: HashMap::new(),
             contextual: false,
             hidden: 0,
+            pending: HashMap::new(),
+            blocked_on_pending: false,
+            consts: HashMap::new(),
+            module_names: HashSet::new(),
         }
     }
 
@@ -358,7 +671,9 @@ impl<'s> Lowerer<'s> {
             T::TSParenthesizedType(p) => self.parse_type(&p.type_annotation, allow_void),
             T::TSTypeReference(r) => {
                 if let ast::TSTypeName::IdentifierReference(id) = &r.type_name {
-                    if id.name.as_str() == "Uint8Array" && r.type_arguments.is_none() {
+                    // The type argument names the kind of buffer behind the
+                    // view, which changes nothing about reading it.
+                    if id.name.as_str() == "Uint8Array" && r.type_arguments.as_ref().is_none_or(|a| buffer_type_argument(&a.params)) {
                         return Some(TsTy::Bytes);
                     }
                 }
@@ -426,13 +741,16 @@ impl<'s> Lowerer<'s> {
             fail!();
         }
         let mut params = vec![];
-        for p in &f.params.items {
+        let mut required = 0;
+        for (i, p) in f.params.items.iter().enumerate() {
             let mut this_ok = true;
-            if p.initializer.is_some() || p.optional {
-                self.unsupported(p.span, "an optional or default parameter");
-                self.key(if p.initializer.is_some() { "a default parameter" } else { "an optional parameter" }, "");
-                fail!();
-                this_ok = false;
+            // `x?: number` and `x = d` (`x: number = d`) take `undefined`
+            // when the argument is missing. A default replaces `undefined`,
+            // including an `undefined` passed explicitly.
+            let has_default = p.initializer.is_some();
+            let optional = p.optional || has_default;
+            if !optional {
+                required = i + 1;
             }
             if !matches!(p.pattern, ast::BindingPattern::BindingIdentifier(_)) {
                 self.unsupported(p.span, "a destructuring parameter");
@@ -440,19 +758,29 @@ impl<'s> Lowerer<'s> {
                 this_ok = false;
             }
             let Some(ann) = &p.type_annotation else {
-                // Analysis: a default parameter takes its type from the
-                // default, which "a default parameter" already reports.
-                if !(self.collect && p.initializer.is_some()) {
-                    self.err(codes::MISSING_TYPE, p.span, format!("parameter of `{name}` needs a type annotation"));
-                    if self.contextual {
-                        self.key("a function typed by its variable (`const f: T = (x) => …`)", "");
-                    }
+                // A default parameter takes its type from the default, which
+                // is checked with the body.
+                if has_default {
+                    params.push(this_ok.then_some(TsTy::NumberOrUndefined));
+                    continue;
+                }
+                self.err(codes::MISSING_TYPE, p.span, format!("parameter of `{name}` needs a type annotation"));
+                if self.contextual {
+                    self.key("a function typed by its variable (`const f: T = (x) => …`)", "");
                 }
                 fail!();
                 params.push(None);
                 continue;
             };
             match self.parse_type(&ann.type_annotation, false) {
+                Some(TsTy::Number | TsTy::NumberOrUndefined) if optional => params.push(this_ok.then_some(TsTy::NumberOrUndefined)),
+                Some(t) if optional => {
+                    let what = if has_default { "a default parameter" } else { "an optional parameter" };
+                    self.unsupported(p.span, &format!("{what} of type `{}`", t.describe()));
+                    self.key(format!("{what} that is not a `number`"), t.describe());
+                    fail!();
+                    params.push(None);
+                }
                 Some(t) => params.push(this_ok.then_some(t)),
                 None => {
                     fail!();
@@ -468,20 +796,247 @@ impl<'s> Lowerer<'s> {
                     None
                 }
             },
-            None => {
-                self.err(codes::MISSING_TYPE, f.span, format!("`{name}` needs a return type annotation"));
-                if self.contextual {
-                    self.key("a function typed by its variable (`const f: T = (x) => …`)", "");
-                }
-                fail!();
-                None
-            }
+            // Inferred from the body once every annotated signature is
+            // known (`infer_returns`). An async function or generator
+            // returns an object, which nothing in the subset describes.
+            None => None,
         };
+        let infer = f.return_type.is_none() && !f.is_async && !f.is_generator;
         if !ok {
             self.partial.insert(f.name.clone(), PartialSig { params, ret });
+            if infer {
+                self.pending.insert(f.name.clone(), None);
+            }
             return None;
         }
-        Some(Sig { id, params: params.into_iter().map(|p| p.unwrap()).collect(), ret: ret.unwrap() })
+        let params = params.into_iter().map(|p| p.unwrap()).collect();
+        match ret {
+            Some(ret) => Some(Sig { id, params, ret, required }),
+            None => {
+                if self.sigs.contains_key(&f.name) || self.pending.contains_key(&f.name) {
+                    self.err(codes::DUPLICATE, f.span, format!("`{name}` is declared twice"));
+                }
+                self.pending.insert(f.name.clone(), Some(Sig { id, params, ret: TsTy::Void, required }));
+                None
+            }
+        }
+    }
+
+    /// Infer the return types of the functions in `fns` that have no
+    /// return type annotation (those in `pending`), then treat each as if it
+    /// had been annotated with the inferred type. A function whose return
+    /// type depends on another one's waits for it, so the order does not
+    /// matter. Recursion through unannotated functions is rejected, as in
+    /// TypeScript. `setup` prepares the lowerer for the `i`th function
+    /// (analysis: its type parameters). Returns, per function, the
+    /// diagnostics this added and the number of `return` values that could
+    /// not be checked (analysis: the return type is then unknown).
+    fn infer_returns(&mut self, fns: &[&FnLike], mut setup: impl FnMut(&mut Self, usize)) -> Vec<(std::ops::Range<usize>, usize)> {
+        let mut out = vec![(0..0, 0); fns.len()];
+        let mut todo: Vec<usize> = (0..fns.len()).filter(|&i| self.pending.contains_key(&fns[i].name)).collect();
+        loop {
+            let mut waiting = vec![];
+            let before = todo.len();
+            for i in todo {
+                setup(self, i);
+                let f = fns[i];
+                let start = self.diags.len();
+                let mut unknown = 0;
+                match self.infer_return(f) {
+                    Inferred::Waiting => {
+                        waiting.push(i);
+                        continue;
+                    }
+                    Inferred::Type(t) => self.resolve_return(&f.name, Some(t)),
+                    Inferred::Unknown => {
+                        unknown = 1;
+                        self.resolve_return(&f.name, None);
+                    }
+                    Inferred::Failed => self.resolve_return(&f.name, None),
+                    Inferred::Outside(seen) => {
+                        let list: Vec<&str> = seen.iter().map(|t| t.describe()).collect();
+                        let mut d = Diagnostic::error(
+                            codes::MISSING_TYPE,
+                            sp(f.span),
+                            format!("`{}` needs a return type annotation: it returns {}, and no type in the native subset covers them", f.name, list.join(" and ")),
+                        );
+                        if seen.contains(&TsTy::Undefined) {
+                            d = d.with_note("`return;` and reaching the end of the function return `undefined`");
+                        }
+                        self.diags.push(d);
+                        self.key("a return type that cannot be inferred within the subset", list.join(" | "));
+                        self.resolve_return(&f.name, None);
+                    }
+                }
+                out[i] = (start..self.diags.len(), unknown);
+            }
+            todo = waiting;
+            if todo.is_empty() || todo.len() == before {
+                break;
+            }
+        }
+        // What is left waits on itself, through calls.
+        for i in todo {
+            setup(self, i);
+            let f = fns[i];
+            let start = self.diags.len();
+            self.diags.push(
+                Diagnostic::error(
+                    codes::MISSING_TYPE,
+                    sp(f.span),
+                    format!("`{}` needs a return type annotation: its return type depends on itself through calls", f.name),
+                )
+                .with_note("TypeScript cannot infer it either"),
+            );
+            self.key("a recursive function without a return type annotation", "");
+            self.resolve_return(&f.name, None);
+            out[i] = (start..self.diags.len(), 0);
+        }
+        out
+    }
+
+    /// Record the return type inferred for `name`, or that there is none:
+    /// the function then is rejected (analysis: its body is still checked).
+    fn resolve_return(&mut self, name: &str, ret: Option<TsTy>) {
+        let Some(sig) = self.pending.remove(name) else { return };
+        match (sig, ret) {
+            (Some(mut sig), Some(t)) => {
+                sig.ret = t;
+                self.sigs.insert(name.to_string(), sig);
+            }
+            (Some(sig), None) => {
+                if self.collect {
+                    let params = sig.params.into_iter().map(Some).collect();
+                    self.partial.insert(name.to_string(), PartialSig { params, ret: None });
+                }
+            }
+            (None, t) => {
+                if let Some(p) = self.partial.get_mut(name) {
+                    p.ret = t;
+                }
+            }
+        }
+    }
+
+    /// Lower the body of `f` once, without a return type, to see the type
+    /// of each value it returns and whether it can reach its end. Nothing
+    /// it produces is kept, except its errors outside analysis.
+    fn infer_return(&mut self, f: &FnLike) -> Inferred {
+        let param_tys: Vec<Option<TsTy>> = match self.pending.get(&f.name) {
+            Some(Some(sig)) => sig.params.iter().map(|t| Some(*t)).collect(),
+            _ => match self.partial.get(&f.name) {
+                Some(p) => p.params.clone(),
+                None => return Inferred::Failed,
+            },
+        };
+        let Some(body) = f.body else { return Inferred::Failed };
+        let (mut cx, params) = new_cx(f, &param_tys, None);
+        cx.ret_unknown = false;
+        cx.returns = Some(vec![]);
+        let (diags, calls, hidden) = (self.diags.len(), self.calls.len(), self.hidden);
+        self.blocked_on_pending = false;
+        let prologue = self.bind_params(&mut cx, f, &param_tys, &params);
+        let stmts = match body {
+            FnBody::Block(b) => self.block(&mut cx, &b.statements),
+            FnBody::Expr(e) => self.ret_stmt(&mut cx, Some(e), e.span()),
+        };
+        let stmts = prologue.and(stmts);
+        cx.pre.clear();
+        let errors = self.diags[diags..].iter().any(|d| d.is_error());
+        let waiting = std::mem::take(&mut self.blocked_on_pending);
+        self.calls.truncate(calls);
+        self.hidden = hidden;
+        if waiting || self.collect || !errors {
+            self.diags.truncate(diags);
+            self.keys.retain(|i, _| *i < diags);
+        }
+        if waiting {
+            return Inferred::Waiting;
+        }
+        if errors && !self.collect {
+            // The body's own errors reject the function.
+            return Inferred::Failed;
+        }
+        let seen = cx.returns.take().unwrap_or_default();
+        let complete = !errors && stmts.is_some() && seen.iter().all(Option::is_some);
+        let mut all: Vec<TsTy> = seen.into_iter().flatten().collect();
+        if let Some(s) = &stmts {
+            if !zoni_core::check::block_diverges(s) {
+                all.push(TsTy::Undefined);
+            }
+        }
+        match join_returns(&all) {
+            Some(t) if complete => Inferred::Type(t),
+            Some(_) if self.collect => Inferred::Unknown,
+            Some(_) => {
+                self.err(codes::MISSING_TYPE, f.span, format!("`{}` needs a return type annotation", f.name));
+                Inferred::Failed
+            }
+            None => {
+                let mut distinct: Vec<TsTy> = vec![];
+                for t in all {
+                    let t = if t == TsTy::ByteOrUndefined { TsTy::NumberOrUndefined } else { t };
+                    if !distinct.contains(&t) {
+                        distinct.push(t);
+                    }
+                }
+                Inferred::Outside(distinct)
+            }
+        }
+    }
+
+    /// Bind the parameters of a function with a default parameter, left to
+    /// right. A default is evaluated only when its argument is `undefined`,
+    /// with the earlier parameters in scope; it cannot see the later ones
+    /// (their temporal dead zone). `param_tys` are the parameters' types
+    /// (`None`: rejected, in analysis) and `params` the Core parameters
+    /// that `new_cx` made for the accepted ones.
+    fn bind_params(&mut self, cx: &mut FnCx, f: &FnLike, param_tys: &[Option<TsTy>], params: &[VarId]) -> Option<Block> {
+        if !has_defaults(f) {
+            return Some(vec![]);
+        }
+        let mut out = vec![];
+        let mut ok = true;
+        let mut vars = params.iter().copied();
+        for (p, t) in f.params.items.iter().zip(param_tys) {
+            let (ast::BindingPattern::BindingIdentifier(id), Some(t)) = (&p.pattern, t) else { continue };
+            let Some(var) = vars.next() else { break };
+            let name = id.name.as_str();
+            let span = sp(id.span);
+            let Some(init) = &p.initializer else {
+                cx.scopes[0].pending.remove(name);
+                cx.scopes[0].names.insert(name.to_string(), Binding { var, ty: *t, mutable: true });
+                continue;
+            };
+            // `x = d` is `x = arg === undefined ? d : arg`. Its own name is
+            // still in its temporal dead zone while `d` runs.
+            cx.conditional_depth += 1;
+            let d = self.expr(cx, init);
+            cx.conditional_depth -= 1;
+            out.append(&mut cx.pre);
+            cx.scopes[0].pending.remove(name);
+            let d = match d {
+                Some((e, TsTy::Number)) => Some(e),
+                Some((_, other)) => {
+                    self.unsupported(init.span(), &format!("a default value of type {}", other.describe()));
+                    self.key("a default parameter that is not a `number`", other.describe());
+                    None
+                }
+                None => None,
+            };
+            let Some(d) = d else {
+                ok = false;
+                cx.scopes[0].poisoned.insert(name.to_string());
+                continue;
+            };
+            let arg = Expr::var(var, Ty::option(Ty::F64), span);
+            let is_some = Expr::intrinsic(Intrinsic::IsSome, vec![arg.clone()], Ty::Bool, span);
+            let unwrap = Expr::intrinsic(Intrinsic::Unwrap, vec![arg], Ty::F64, span);
+            let value = Expr::new(ExprKind::Cond(Box::new(is_some), Box::new(unwrap), Box::new(d)), Ty::F64, span);
+            let x = new_local(cx, name, TsTy::Number, true, span);
+            out.push(Stmt { kind: StmtKind::Let { var: x, init: value }, span });
+        }
+        ok.then_some(out)
     }
 
     fn function(&mut self, f: &FnLike) -> Option<Function> {
@@ -494,45 +1049,21 @@ impl<'s> Lowerer<'s> {
             }
             None => return None,
         };
-        let mut cx = FnCx {
-            name: name.clone(),
-            locals: vec![],
-            scopes: vec![Scope::default()],
-            ret: ret.unwrap_or(TsTy::Void),
-            pre: vec![],
-            conditional_depth: 0,
-            loop_depth: 0,
-            result_ty: None,
-            narrowed: vec![],
-            narrowed_after: vec![],
-            invariants_seen: HashSet::new(),
-            ret_unknown: ret.is_none(),
-        };
-        let mut params = vec![];
-        for (p, t) in f.params.items.iter().zip(&param_tys) {
-            match (&p.pattern, t) {
-                (ast::BindingPattern::BindingIdentifier(id), Some(t)) => {
-                    let v = new_local(&mut cx, id.name.as_str(), *t, true, sp(id.span));
-                    params.push(v);
-                }
-                // Analysis only: a rejected parameter. Its uses are not
-                // reported again.
-                (pat, _) => {
-                    for id in pat.get_binding_identifiers() {
-                        cx.scopes[0].poisoned.insert(id.name.as_str().to_string());
-                    }
-                }
-            }
-        }
-        if let Some(rest) = &f.params.rest {
-            for id in rest.rest.argument.get_binding_identifiers() {
-                cx.scopes[0].poisoned.insert(id.name.as_str().to_string());
-            }
-        }
+        let (mut cx, params) = new_cx(f, &param_tys, ret);
         let body = f.body?;
         let sig_ret = cx.ret;
-        let contract = self.contract(&mut cx, f.directives(), &params, sig_ret);
+        let contract = if has_defaults(f) && has_clauses(f) {
+            // Clauses speak of the arguments on entry, before defaults apply.
+            self.unsupported(f.span, "a `requires` or `ensures` clause on a function with a default parameter");
+            None
+        } else {
+            self.contract(&mut cx, f.directives(), &params, sig_ret)
+        };
         if contract.is_none() && !self.collect {
+            return None;
+        }
+        let prologue = self.bind_params(&mut cx, f, &param_tys, &params);
+        if prologue.is_none() && !self.collect {
             return None;
         }
         let (stmts, end) = match body {
@@ -548,7 +1079,7 @@ impl<'s> Lowerer<'s> {
             }
         };
         let contract = contract?;
-        let mut stmts = stmts?;
+        let mut stmts = prologue?.into_iter().chain(stmts?).collect::<Vec<_>>();
         if cx.ret_unknown {
             return None;
         }
@@ -772,7 +1303,7 @@ impl<'s> Lowerer<'s> {
             _ => return None,
         };
         // The global `undefined`, unless a local shadows it.
-        let shadowed = cx.scopes.iter().any(|s| s.names.contains_key("undefined") || s.pending.contains("undefined"));
+        let shadowed = cx.scopes.iter().any(|s| s.names.contains_key("undefined") || s.pending.contains("undefined")) || self.module_names.contains("undefined");
         let is_undef = |x: &Expression| !shadowed && matches!(x.without_parentheses(), Expression::Identifier(id) if id.name == "undefined");
         let other = if is_undef(&b.right) {
             &b.left
@@ -908,8 +1439,20 @@ impl<'s> Lowerer<'s> {
         let span = sp(span_o);
         let value = match argument {
             None => None,
-            Some(e) => Some(self.expr(cx, e)?),
+            Some(e) => match self.expr(cx, e) {
+                Some(v) => Some(v),
+                None => {
+                    if let Some(r) = &mut cx.returns {
+                        r.push(None);
+                    }
+                    return None;
+                }
+            },
         };
+        if let Some(r) = &mut cx.returns {
+            r.push(Some(value.as_ref().map_or(TsTy::Undefined, |v| v.1)));
+            return Some(vec![Stmt { kind: StmtKind::Return(None), span }]);
+        }
         if cx.ret_unknown {
             return Some(vec![]);
         }
@@ -1260,7 +1803,7 @@ impl<'s> Lowerer<'s> {
                 return Some(*b);
             }
         }
-        if self.sigs.contains_key(name) || self.non_native.contains(name) || self.partial.contains_key(name) {
+        if self.sigs.contains_key(name) || self.non_native.contains(name) || self.partial.contains_key(name) || self.pending.contains_key(name) {
             self.unsupported(span, "using a function as a value")?;
         }
         self.diags.push(
@@ -1286,16 +1829,25 @@ impl<'s> Lowerer<'s> {
             Expression::Identifier(id) => {
                 let name = id.name.as_str();
                 let shadowed = cx.scopes.iter().any(|s| s.names.contains_key(name) || s.pending.contains(name));
+                // A top-level declaration of `undefined`, `NaN` or
+                // `Infinity` hides the global one.
+                let global = !shadowed && !self.module_names.contains(name);
                 if !shadowed {
                     if let (Some(t), "result") = (cx.result_ty, name) {
                         let r = Expr::new(ExprKind::Result, t.core(), span);
                         return Some(if cx.narrowed.contains(&Narrow::Result) { narrowed(r, t, span) } else { (r, t) });
                     }
                     match name {
+                        _ if !global => {}
                         "undefined" => return Some((Expr::new(ExprKind::Lit(Lit::Unit), Ty::Unit, span), TsTy::Undefined)),
                         "NaN" => return Some((Expr::lit_f64(f64::NAN, span), TsTy::Number)),
                         "Infinity" => return Some((Expr::lit_f64(f64::INFINITY, span), TsTy::Number)),
                         _ => {}
+                    }
+                    if !cx.scopes.iter().any(|s| s.poisoned.contains(name)) {
+                        if let Some(k) = self.consts.get(name).copied() {
+                            return self.module_const(cx, name, k, id.span);
+                        }
                     }
                 }
                 let b = self.lookup(cx, name, id.span)?;
@@ -1366,7 +1918,7 @@ impl<'s> Lowerer<'s> {
             Expression::StaticMemberExpression(m) => {
                 let prop = m.property.name.as_str();
                 if let Expression::Identifier(obj) = &m.object {
-                    let shadowed = cx.scopes.iter().any(|s| s.names.contains_key(obj.name.as_str()));
+                    let shadowed = cx.scopes.iter().any(|s| s.names.contains_key(obj.name.as_str())) || self.module_names.contains(obj.name.as_str());
                     if !shadowed {
                         if let Some(v) = global_constant(obj.name.as_str(), prop) {
                             return Some((Expr::lit_f64(v, span), TsTy::Number));
@@ -1458,6 +2010,36 @@ impl<'s> Lowerer<'s> {
                 None
             }
         }
+    }
+
+    /// A read of the module-level constant `name`, as its literal. It must
+    /// be initialized whenever this function can run: declared in an
+    /// earlier statement than a candidate that is not hoisted, or, for a
+    /// function declaration, before any code in the module can run.
+    fn module_const(&mut self, cx: &FnCx, name: &str, k: ModuleConst, span_o: oxc_span::Span) -> Option<TExpr> {
+        let span = sp(span_o);
+        let initialized = if cx.hoisted { k.initialized_first } else { k.order < cx.order };
+        if !initialized {
+            self.diags.push(
+                Diagnostic::error(
+                    codes::UNKNOWN_NAME,
+                    span,
+                    format!("`{name}` is a module-level constant, but `{}` could run before it is initialized", cx.name),
+                )
+                .with_note(if cx.hoisted {
+                    "a function declaration can be called before the rest of the module runs: by earlier top-level code, or by a module this one imports (through an import cycle)"
+                } else {
+                    "it is declared after this function"
+                })
+                .with_help("declare the constant before any top-level code that runs, or move the import of other modules' values out of this file"),
+            );
+            self.key("a module-level constant that may be read before it is initialized", name);
+            return None;
+        }
+        Some(match k.value {
+            ConstValue::Number(v) => (Expr::lit_f64(v, span), TsTy::Number),
+            ConstValue::Boolean(b) => (Expr::lit_bool(b, span), TsTy::Boolean),
+        })
     }
 
     fn logical(&mut self, cx: &mut FnCx, l: &ast::LogicalExpression) -> Option<TExpr> {
@@ -1677,6 +2259,11 @@ impl<'s> Lowerer<'s> {
                     self.hidden += 1;
                     return None;
                 }
+                if self.pending.contains_key(name) && !self.sigs.contains_key(name) {
+                    // Its return type is not inferred yet.
+                    self.blocked_on_pending = true;
+                    return None;
+                }
                 let Some(sig) = self.sigs.get(name).cloned() else {
                     if self.collect && self.partial.contains_key(name) {
                         // Analysis: a call to a rejected candidate. It blocks
@@ -1695,19 +2282,29 @@ impl<'s> Lowerer<'s> {
                     return None;
                 };
                 self.calls.push((cx.name.clone(), name.to_string()));
-                if sig.params.len() != args.len() {
-                    self.err(codes::ARITY, c.span, format!("`{name}` takes {} arguments but {} were given", sig.params.len(), args.len()))?;
+                if args.len() < sig.required || args.len() > sig.params.len() {
+                    let n = if sig.required == sig.params.len() {
+                        format!("{}", sig.required)
+                    } else {
+                        format!("{} to {}", sig.required, sig.params.len())
+                    };
+                    self.err(codes::ARITY, c.span, format!("`{name}` takes {n} arguments but {} were given", args.len()))?;
                 }
                 let mut vals = vec![];
+                let given = args.len();
                 for ((_, a), p) in args.into_iter().zip(&sig.params) {
                     vals.push(self.coerce(cx, a, *p, span)?);
+                }
+                // A missing argument is `undefined`.
+                for p in &sig.params[given..] {
+                    vals.push(Expr::new(ExprKind::None, p.core(), span));
                 }
                 Some((Expr::new(ExprKind::Call(sig.id, vals), sig.ret.core(), span), sig.ret))
             }
             Expression::StaticMemberExpression(m) => {
                 let method = m.property.name.as_str();
                 if let Expression::Identifier(obj) = &m.object {
-                    if obj.name.as_str() == "Math" && !cx.scopes.iter().any(|s| s.names.contains_key("Math")) {
+                    if obj.name.as_str() == "Math" && !cx.scopes.iter().any(|s| s.names.contains_key("Math")) && !self.module_names.contains("Math") {
                         return self.math(cx, method, args, c.span);
                     }
                 }
@@ -1864,6 +2461,17 @@ impl<'s> Lowerer<'s> {
                 None
             }
         }
+    }
+}
+
+/// `<ArrayBuffer>`, `<ArrayBufferLike>` or `<SharedArrayBuffer>`, as in
+/// `Uint8Array<ArrayBuffer>`.
+fn buffer_type_argument(args: &[ast::TSType]) -> bool {
+    match args {
+        [ast::TSType::TSTypeReference(r)] if r.type_arguments.is_none() => {
+            matches!(&r.type_name, ast::TSTypeName::IdentifierReference(id) if matches!(id.name.as_str(), "ArrayBuffer" | "ArrayBufferLike" | "SharedArrayBuffer"))
+        }
+        _ => false,
     }
 }
 

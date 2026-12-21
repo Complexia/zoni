@@ -450,8 +450,9 @@ fn stmt_diverges(s: &Stmt) -> bool {
     match &s.kind {
         StmtKind::Return(_) => true,
         StmtKind::If { then_, else_, .. } => block_diverges(then_) && block_diverges(else_),
-        StmtKind::While { cond, body, .. } => {
-            matches!(cond.kind, ExprKind::Lit(Lit::Bool(true))) && !contains_break(body, 0)
+        // A `break` in the loop's step leaves this loop too (`do … while`).
+        StmtKind::While { cond, body, step, .. } => {
+            matches!(cond.kind, ExprKind::Lit(Lit::Bool(true))) && !contains_break(body, 0) && !contains_break(step, 0)
         }
         _ => false,
     }
