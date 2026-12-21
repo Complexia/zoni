@@ -119,6 +119,16 @@ pub fn node_engine(file: &Path) -> Process {
     }
 }
 
+/// A Node-API addon loaded by `host` (`node` or `bun`).
+pub fn addon_engine(host: &str, lib: &Path, dts: &Path) -> Process {
+    let runner = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/addon-runner.mjs");
+    Process {
+        label: format!("addon-{host}"),
+        program: PathBuf::from(host),
+        args: vec![runner.display().to_string(), lib.display().to_string(), dts.display().to_string()],
+    }
+}
+
 /// Deterministic xorshift generator, so failures reproduce.
 pub struct Rng(u64);
 
