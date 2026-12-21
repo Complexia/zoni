@@ -6,7 +6,7 @@ Last updated 2026-12-21. Resumable project state and backlog: [STATE.md](STATE.m
 | --- | --- |
 | Core IR, checker, printer | v0 working: integers, f64, bools, structs, options, slices, in-out parameters, field assignment, loop invariants, contracts |
 | Reference interpreter | v0 working: traps, allocation counting, JS-style display, contract checking (`--contracts`) |
-| TypeScript frontend | v0 subset (see [TYPESCRIPT_SUBSET.md](TYPESCRIPT_SUBSET.md)), with inferred return types, module-level literal constants, `Uint8Array<…>` type arguments and optional or default `number` parameters. JavaScript early errors (duplicate parameters and declarations, reserved binding names) are rejected (`ZT0001`) |
+| TypeScript frontend | v0 subset (see [TYPESCRIPT_SUBSET.md](TYPESCRIPT_SUBSET.md)), with inferred return types, module-level literal constants, `Uint8Array<…>` type arguments and optional or default `number` parameters. JavaScript early errors (duplicate parameters and declarations, reserved binding names) are rejected (`ZT0001`) where the file's module kind, ES module or CommonJS as Node decides it, makes them errors |
 | `.zn` frontend | v0 working (see [ZN.md](ZN.md)): structs, enums, `Result<(), E>`, borrows, moves, contracts, `mutate(..)` effects |
 | Number lowering | Working: intervals plus difference constraints, guards, loops with threshold widening, retyping of locals and returns, integer `Math.min`/`max`, exact integer forms of `n / d OP c` (`ratio.rs`). Inferred loop facts become invariants that Z3 checks (`zoni prove --lowered`) |
 | Differential testing | `zoni diff` across Node, Core, lowered Core and native |

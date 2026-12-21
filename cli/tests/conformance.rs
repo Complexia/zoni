@@ -73,14 +73,86 @@ fn rejections_have_stable_codes() {
         if p.extension().is_none_or(|x| x != "ts" && x != "zn") {
             continue;
         }
+        check_rejected(&p);
+    }
+}
+
+/// `zoni check` rejects `p` with each code of its `// expect:` lines, and
+/// with none of its `// expect-not:` lines.
+fn check_rejected(p: &Path) {
+    let text = std::fs::read_to_string(p).unwrap();
+    let lines = |prefix: &str| -> Vec<String> { text.lines().filter_map(|l| l.trim().strip_prefix(prefix)).map(|c| c.trim().to_string()).collect() };
+    let want = lines("// expect: ");
+    assert!(!want.is_empty(), "{} has no `// expect:` lines", p.display());
+    let out = Command::new(env!("CARGO_BIN_EXE_zoni")).arg("check").arg("--json").arg(p).output().unwrap();
+    assert!(!out.status.success(), "{} was accepted", p.display());
+    let got = String::from_utf8_lossy(&out.stdout);
+    for w in want {
+        assert!(got.contains(&format!("\"code\":\"{w}\"")), "{}: expected {w}, got:\n{got}", p.display());
+    }
+    for w in lines("// expect-not: ") {
+        assert!(!got.contains(&format!("\"code\":\"{w}\"")), "{}: did not expect {w}, got:\n{got}", p.display());
+    }
+}
+
+fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            files_under(&p, out);
+        } else if p.extension().is_some_and(|x| x == "ts" || x == "cts" || x == "mts") {
+            out.push(p);
+        }
+    }
+}
+
+/// How Node loads a file (ES module or CommonJS, by extension, package.json
+/// `"type"` or syntax) decides its early errors (tests/commonjs/README.md).
+/// A file with `// run: f args..` lines is accepted, and `zoni run` prints
+/// what Node prints for each call; a file with `// expect:` lines is
+/// rejected, and Node refuses to load it.
+#[test]
+fn module_kinds_follow_node() {
+    let bin = env!("CARGO_BIN_EXE_zoni");
+    let node = have("node");
+    let mut files = vec![];
+    files_under(&root().join("tests/commonjs"), &mut files);
+    files.sort();
+    assert!(files.len() >= 10, "{files:?}");
+    for p in files {
         let text = std::fs::read_to_string(&p).unwrap();
-        let want: Vec<&str> = text.lines().filter_map(|l| l.trim().strip_prefix("// expect: ")).collect();
-        assert!(!want.is_empty(), "{} has no `// expect:` lines", p.display());
-        let out = Command::new(env!("CARGO_BIN_EXE_zoni")).arg("check").arg("--json").arg(&p).output().unwrap();
-        assert!(!out.status.success(), "{} was accepted", p.display());
-        let got = String::from_utf8_lossy(&out.stdout);
-        for w in want {
-            assert!(got.contains(&format!("\"code\":\"{w}\"")), "{}: expected {w}, got:\n{got}", p.display());
+        let runs: Vec<Vec<&str>> = text.lines().filter_map(|l| l.strip_prefix("// run: ")).map(|r| r.split_whitespace().collect()).collect();
+        if runs.is_empty() {
+            check_rejected(&p);
+            if node {
+                let out = Command::new("node").arg(&p).output().unwrap();
+                assert!(!out.status.success(), "Node loads {}, which Zoni rejects", p.display());
+            }
+            continue;
+        }
+        let out = Command::new(bin).arg("check").arg(&p).output().unwrap();
+        assert!(out.status.success(), "{}:\n{}", p.display(), String::from_utf8_lossy(&out.stdout));
+        for run in runs {
+            let out = Command::new(bin).arg("run").arg(&p).args(&run).output().unwrap();
+            let zoni = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            assert!(out.status.success(), "{} {run:?}: {}", p.display(), String::from_utf8_lossy(&out.stderr));
+            if !node {
+                continue;
+            }
+            let mut child = Command::new("node")
+                .arg(root().join("tools/node-runner.mjs"))
+                .arg(&p)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use std::io::Write;
+                writeln!(child.stdin.take().unwrap(), "{}", run.join("\t")).unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "Node fails on {} {run:?}", p.display());
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), zoni, "{} {run:?}", p.display());
         }
     }
 }

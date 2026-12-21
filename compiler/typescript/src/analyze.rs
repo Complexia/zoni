@@ -21,12 +21,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{self, Expression, Statement};
-use oxc_parser::Parser;
-use oxc_span::{GetSpan, SourceType};
+use oxc_span::GetSpan;
 use zoni_core::ir::{FnId, Module};
 use zoni_core::{Diagnostic, SourceFile, Span};
 
-use crate::{FnBody, FnLike, Lowered, Lowerer, codes, lower_functions, module_constants, module_early_errors, module_value_names, sp};
+use crate::{FnBody, FnLike, Lowered, Lowerer, codes, lower_functions, module_constants, module_early_errors, module_value_names, parse_file, sp};
 
 /// A function-like declaration that `zoni analyze` treats as native.
 #[derive(Clone, Debug)]
@@ -78,11 +77,6 @@ pub struct FileAnalysis {
     pub syntax_error: Option<Diagnostic>,
     /// Class constructors, which are not analyzed.
     pub constructors: usize,
-}
-
-/// The parser settings for a file: TSX for `.tsx`, TypeScript otherwise.
-fn source_type(name: &str) -> SourceType {
-    if name.ends_with(".tsx") { SourceType::tsx() } else { SourceType::ts() }
 }
 
 /// Top-level names of a file that a native function cannot use, by kind.
@@ -180,6 +174,8 @@ impl<'a> Collector<'a, '_> {
             exported,
             order: 0,
             hoisted: false,
+            method: false,
+            arrow: true,
         };
         self.push_typed(f, name, "arrow function", &HashSet::new(), contextual);
     }
@@ -224,7 +220,7 @@ impl<'a> Collector<'a, '_> {
                 ast::MethodDefinitionKind::Method if m.r#static => ("static method", format!("{cname}.{key}")),
                 ast::MethodDefinitionKind::Method => ("method", format!("{cname}.{key}")),
             };
-            let f = FnLike::function(&m.value, String::new(), exported);
+            let f = FnLike { method: true, ..FnLike::function(&m.value, String::new(), exported) };
             self.push(f, display, kind, &outer);
         }
     }
@@ -319,20 +315,21 @@ fn collect<'a, 's>(program: &'a ast::Program<'a>, file: &'s SourceFile) -> Colle
 /// Check every candidate in `file` as if it had `"use native"`.
 pub fn analyze_file(file: &SourceFile) -> FileAnalysis {
     let allocator = Allocator::default();
-    let ret = Parser::new(&allocator, &file.text, source_type(&file.name)).parse();
+    let (ret, loading) = parse_file(&allocator, file);
     if let Some(d) = ret.diagnostics.first() {
         let span = d.labels.first().map(|l| Span::new(l.offset() as u32, (l.offset() + l.len()) as u32)).unwrap_or_default();
         let diag = Diagnostic::error(codes::PARSE, span, format!("TypeScript syntax error: {}", d.message));
         return FileAnalysis { syntax_error: Some(diag), ..Default::default() };
     }
     // An early error rejects the whole module, as a syntax error does.
-    if let Some(diag) = module_early_errors(&ret.program).into_iter().next() {
+    if let Some(diag) = module_early_errors(&ret, loading).into_iter().next() {
         return FileAnalysis { syntax_error: Some(diag), ..Default::default() };
     }
     let c = collect(&ret.program, file);
     let mut lw = Lowerer::new(file, vec![]);
     lw.consts = module_constants(&ret.program);
     lw.module_names = module_value_names(&ret.program);
+    lw.set_loading(&ret.program, loading);
     lw.collect = true;
     lw.type_decls = c.names.types.clone();
     let mut ranges = vec![];
@@ -382,7 +379,7 @@ pub fn analyze_file(file: &SourceFile) -> FileAnalysis {
 /// translation, on the functions `zoni analyze` found eligible.
 pub fn lower_selected(file: &SourceFile, selected: &BTreeSet<String>) -> Lowered {
     let allocator = Allocator::default();
-    let ret = Parser::new(&allocator, &file.text, source_type(&file.name)).parse();
+    let (ret, loading) = parse_file(&allocator, file);
     let module = Module { name: file.name.clone(), ..Default::default() };
     if !ret.diagnostics.is_empty() {
         let d = Diagnostic::error(codes::PARSE, Span::default(), "TypeScript syntax error");
@@ -392,6 +389,7 @@ pub fn lower_selected(file: &SourceFile, selected: &BTreeSet<String>) -> Lowered
     let mut lw = Lowerer::new(file, vec![]);
     lw.consts = module_constants(&ret.program);
     lw.module_names = module_value_names(&ret.program);
+    lw.set_loading(&ret.program, loading);
     let mut native = vec![];
     let mut skipped = vec![];
     for cand in c.cands {
