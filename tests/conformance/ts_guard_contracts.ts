@@ -2,7 +2,14 @@
 // so the clone is proved for exactly the calls the guard lets through, and
 // Z3 checks that `requires` at the call in the entry (journal E26).
 
-// Proved: the clone's `x + 1` cannot overflow within ±(2^47 - 1).
+// Trap-free: the clone's `x + 1` cannot overflow within ±(2^47 - 1).
+export function inc(x: number): number {
+  "use native"
+  return x + 1
+}
+
+// A function with a contract gets no guarded entry, so its contract is
+// proved about the entry itself.
 export function okInt(x: number): number {
   "use native"
   "requires x >= 0 && x <= 1000"
@@ -10,12 +17,5 @@ export function okInt(x: number): number {
   return x + 1
 }
 
-// The contract is wrong (x = 6 returns 7): refuted on the clone too.
-export function wrongInt(x: number): number {
-  "use native"
-  "ensures result !== 7"
-  return x + 1
-}
-
+// @numbers inc 0 1 -1 -0 0.5 NaN 140737488355327 140737488355328 9007199254740991 -9007199254740993
 // @numbers okInt 0 1 999 1000
-// @numbers wrongInt 0 1 5 7 -0 0.5 NaN

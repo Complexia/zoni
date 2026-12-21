@@ -17,10 +17,10 @@ TypeScript and `.zn` compiled to native code that competes with Rust and C++, wi
 
 | # | Workstream | State |
 | --- | --- | --- |
-| WS1 | Verification integrity: spec challenges, strict builds, evidence | `zoni verify --challenge` (mutants plus Z3) in progress on branch `challenge`. `--strict` and structured evidence are next |
+| WS1 | Verification integrity: spec challenges, strict builds, evidence | `zoni challenge` (mutants plus Z3, E24) merged; example contracts strengthened (`readLength` 8/8). `--strict` and structured evidence are next |
 | WS2 | Translation verification gaps | Rattle proves the compiled code, and number-lowering restatements are exact (E19). The open gaps are listed in TRUST.md |
 | WS3 | TypeScript compatibility | `zoni analyze` scoreboard over 9 pinned projects (E22, `docs/COMPATIBILITY.md`): 36 of 3,138 functions native. Top blockers in progress on branch `compat` |
-| WS4 | Performance | Difference bounds, integer `Math.min`/`max`, exact ratio comparisons, and checks omitted where Z3 proves them unreachable (E23). `bench/http` and `bench/sniff` |
+| WS4 | Performance | Difference bounds, integer `Math.min`/`max`, exact ratio comparisons, checks omitted where Z3 proves them unreachable (E23), guarded integer entries for exported functions (E26). `bench/http` and `bench/sniff` |
 | WS5 | Adoption | `zoni check/core/diff/verify/prove/build/run` exist. Node/Bun bindings and `zoni.toml` are not started |
 | WS6 | `.zn` language | Structs, slices, options, loops and contracts. Generics, traits and ownership are not started |
 | WS7 | Portability | x86-64 Linux only. C, rustc-dialect and Rattle backends |
@@ -38,13 +38,13 @@ A binary-content heuristic from a private application is used as a read-only wor
 
 ## Backlog (priority order)
 
-1. Merge the `challenge` branch (spec challenges) and the `compat` branch (TS blockers) after review.
+1. Merge the `compat` branch (TS blockers, E25) after the re-review of its fixes.
 2. `zoni build --verified --strict`: fail on any omitted, unsupported, unproved, vacuous or weakened obligation. Emit structured evidence (JSON) for every build.
 3. Separate partial correctness, termination, memory safety and functional correctness in reports and evidence.
 4. TS compatibility: work the top blockers from the `zoni analyze` scoreboard (strings, arrays, objects, closures, classes).
 5. Node/Bun native bindings, plus an end-to-end demo importing a compiled function into a TypeScript app.
 6. A broad benchmark suite with distributions, verified and unverified results kept separate, and assembly comparisons.
-7. Interprocedural ranges for exported functions through guarded specialization (a fast integer path behind a runtime guard, with the general path as fallback).
+7. Prover: callers of a function with a contract lose the facts inlining gave them (the `fieldMatches` contract, E24, left four exactness obligations in `valueStart` unknown). Combine contracts with inlining for small callees. Cache build-time trap proofs by evidence fingerprint (each unprovable function spends the whole 10M budget, E26).
 8. `.zn`: generics, traits, pattern matching, ownership.
 9. Bigger real workloads and demo projects: a JSON parser, a Git packfile reader, a B-tree.
 10. Rerun `bench/sniff` and `bench/http` on an idle machine (the E23 numbers were taken under load).

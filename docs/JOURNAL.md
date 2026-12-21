@@ -705,3 +705,53 @@ Over all 55 challenged functions: 2,361 mutants; killed 693 → 1,100; survived 
 **Regression tests.** `challenge_finds_weak_specifications` in `cli/tests/conformance.rs` runs the challenge twice on the weak `readLength` fixture. It checks that the constant-zero survivor is reported with a differing input, that a byte-order survivor is found, and that the two runs agree. On `examples/packet/packet.ts` it checks that every mutant is killed, none is possibly equivalent, and the main families are represented.
 
 **Lesson.** The challenge found weak contracts in most examples, including those that had already been through five adversarial reviews. The reviews asked whether a proof could be wrong. This asks whether a correct proof says anything. A survivor with a concrete input reads like a counterexample and is as easy to act on. "Possibly equivalent" is often a weak input generator, not an equivalent mutant: sampling bytes from the file's `// @case` lines turned many of the HTTP parser's from equivalent to killed or concrete.
+
+## 2026-12-21 · E26: Guarded entries for exported functions
+
+**Problem.** Number lowering specializes a function's `number` parameters only when every call inside the module passes an integer (E9, E23). An exported function can be called with anything, so its parameters stayed `f64`, together with every local derived from them. In `bench/sniff`, the loop counter `i < iterations` stayed a double, and so did everything compared with it.
+
+**Built.** Each exported function with `f64` value parameters gets an integer copy, `name.guarded`. The entry first tests each `f64` argument:
+- it equals its own truncation;
+- it lies within ±(2^47 − 1);
+- it is not −0 (`x != 0 || 1 / x > 0`).
+
+If every argument passes, the entry returns the copy's result. Otherwise the original body runs, unchanged.
+
+The copy's parameters get fixed specialization facts (an integer in ±(2^47 − 1)). Lowering then treats it like an internal function whose callers all pass integers. A parameter the copy's body reassigns with a non-integer is rejected and stays `f64`. If no parameter of a copy ends up specialized, or the copy's lowered code is identical to the original's, the guard is dropped and the module is lowered again without it, since it would only cost a test.
+
+Functions with a contract (`requires` or `ensures`) get no guard. A prover of the compiled code (Rattle) would have to follow the guard's floating-point test to the copy's `requires`, which it cannot. The entry's Rattle-proved contract (`doWhileProved` in `tests/soundness/ts_review2.ts`) would then be lost, and only the copy's would be proved.
+
+On the inputs the guard lets through, the integer copy computes exactly what the double code would. That is the same argument internal specialization already relies on. Every other input runs the original code. Nothing about which values reach which code depends on a heuristic.
+
+**Proofs.** Each copy carries the range its guard establishes as a `requires`, added after lowering and stated over the copy's lowered types. It is a fact about the copy, not a restatement of the source contract, which covers every double. Z3 checks it at the copy's only call, in the entry. A proof of the copy therefore covers exactly the calls the guard lets through. `zoni build`'s check omission now accepts a non-exported function with a `requires` when every function that calls it qualifies too. Each such caller proved the `requires` at its calls, and the executable dispatches only exported functions. Exported functions still qualify only without a `requires`.
+
+Three prover encodings changed so Z3 can follow the guard. Each is exact, and each has a unit test against the interpreter or against plain integer comparisons:
+- `x as T` from `f64` is defined when `x` is integral and `lo <= x < hi + 1`. This is stated in floating point alone; `lo` and `hi + 1` are zero or powers of two, so they are exact. Before, it went through `fp.to_real`, and Z3 gave up on the guard's conversion even with a 120 s timeout.
+- The converted value is `sbv_to_int (fp.to_sbv RTZ x)` (or the unsigned form), not `to_int (fp.to_real x)`. A bound on the result that timed out after 60 s now takes 0.1 s.
+- `1 / x > 0` is `x` positive and not infinite, without the division. Proving `highShare` went from 23 s to 1.4 s.
+
+Builds now give Z3 a resource budget of 10,000,000 per obligation, up from 2,000,000. The `requires` check at the entry's call needs between 2 and 5 million. Builds are slower: `bench/http` takes about 11 s instead of 3 s, because each function that cannot be proved spends its whole budget on its first failing obligation.
+
+**Results.** `zoni core --lower bench/sniff/bench.ts` shows `bench.guarded` with `i64` counters. In `examples/binary/sniff.ts`, `highShare` and `highShare.guarded` are both proved trap-free, and their checks are omitted.
+
+**Independent adversarial review (the eighth).** No wrong result, no −0/NaN/±Infinity or rounding error, and no unsound trap-freedom claim. About 3,500 adversarial cases agreed across Node, Core, lowered Core, C, `rustc` and Rattle. It confirmed the guard matches the copies' facts exactly and that `cast_ok`'s new form is equivalent. It found four problems, all fixed:
+
+| Finding | Fix |
+| --- | --- |
+| The guarded call adds a frame. An exported recursive function (its self-calls go to its `.internal` copy) got a guard, so the call depth trap moved by one frame: Core returned 1999 where lowered Core and C trapped | Only functions whose longest call chain is provably shallow (no reachable recursion, under 256 frames) get a guard (`tests/conformance/zn_guard_depth.zn`) |
+| A parameter rejected in one round got its fixed facts back in the next, so the fixpoint flipped until it gave up. Then no function in the module was guarded. `ts_guarded.ts` was therefore testing no guard at all | Rejections accumulate across rounds. The new `guarded_entries` test checks which functions get a copy |
+| C names: `f.guarded` became `zf_f__guarded`, the same as a user function `f__guarded`. clang rejected it rather than miscompiling | Function names map to C one to one (`_` → `__`, `.` → `_d`, `$` → `_s`), which also keeps `<name>_body` wrappers distinct (`tests/conformance/ts_guard_names.ts`) |
+| `zoni prove --lowered` could not prove an entry's call into its copy (`okInt`: 0/0 before, UNKNOWN after) | The copies' `requires` and the three encodings above. A function with a contract, like `okInt`, now gets no guard at all; `inc` in `tests/conformance/ts_guard_contracts.ts` checks that an entry and its copy are both proved trap-free |
+
+**Also found: the engines disagreed on the call depth limit, which predates this work.** The C runtime and `zoni diff`'s interpreter trapped at 2,000 frames. The Rust and Rattle backends trapped at 1,000, and so did `zoni run`'s interpreter. A recursion 1,000 to 1,999 deep therefore returned in C and trapped in Rust. Every engine now uses `zoni_core::MAX_CALL_DEPTH` (2,000), and a unit test ties the C runtime's `#define` to it.
+
+**Also found when merging E24: inferred invariants a second prover could not use.** The challenge work (E24) added invariants and contracts to `bench/http/headers.zn`. Together with E23's inferred invariants, Rattle could no longer prove `next_line`, `value_start` or `content_length_of`, so their contracts were left out of the proved build. There were two causes:
+- A difference fact between two `usize` locals was stated as `(from as i64) <= (i as i64)`. Rattle cannot show that conversion defined, because a `usize` can exceed 2^63.
+- A bound `at <= 2^47 - 2` came from lowering's own platform assumption (slices shorter than 2^47), which Rattle does not share.
+
+Now a fact between two values of one type is stated in that type. Invariant arithmetic is mathematical, so it cannot overflow. Bounds within a factor of two of the platform limit are left out, and leaving a fact out is always sound. All seven `headers.zn` contracts are proved by Rattle again, including `bench`'s, which was not proved before.
+
+**Open.**
+- Guards are per exported function. Arguments that fail the guard (fractions, huge values, −0) take the double path with no specialization at all.
+- Functions that fail their trap proof spend the whole build budget. Caching proofs by the evidence fingerprint (E7) would make repeated builds cheap.
+- Node's own stack limit is not 2,000 frames, so deep recursion still differs from Node (a documented resource limit, SPEC.md).

@@ -333,10 +333,15 @@ pub fn lower_numbers(m: &Module) -> (Module, Report) {
     let internal = clone_internal_entries(m);
     let (guarded, gids) = guard_exported_entries(&internal);
     let (mut out, report, facts) = lower_fixpoint(&guarded, &gids);
-    // A guarded clone none of whose parameters could be specialized only
-    // costs the guard: lower without it.
-    if gids.iter().any(|(g, _)| facts.get(g).is_none_or(|v| v.iter().all(|x| x.is_none()))) {
-        let keep: BTreeSet<FnId> = gids.iter().filter(|(g, _)| facts.get(g).is_some_and(|v| v.iter().any(|x| x.is_some()))).map(|(_, f)| *f).collect();
+    // A guarded clone none of whose parameters could be specialized, or
+    // whose lowered code is the entry's own, only costs the guard: lower
+    // without it.
+    let useful = |g: FnId, entry: FnId| {
+        facts.get(&g).is_some_and(|v| v.iter().any(|x| x.is_some()))
+            && format!("{:?}", out.functions[g as usize].body) != format!("{:?}", &out.functions[entry as usize].body[1..])
+    };
+    if gids.iter().any(|&(g, e)| !useful(g, e)) {
+        let keep: BTreeSet<FnId> = gids.iter().filter(|&&(g, e)| useful(g, e)).map(|(_, f)| *f).collect();
         let (guarded, gids) = guard_exported_entries_only(&internal, &keep);
         let (mut out, report, _) = lower_fixpoint(&guarded, &gids);
         state_guard_ranges(&mut out, &gids);
@@ -407,7 +412,12 @@ fn guard_exported_entries_only(m: &Module, only: &BTreeSet<FnId>) -> (Module, Ve
         // The guarded call adds a frame, which moves the call depth limit's
         // trap, so only functions whose calls provably stay far below it.
         let shallow = call_chain(m, fid).is_some_and(|d| d < GUARD_MAX_CHAIN);
-        if !f.exported || f64_params.is_empty() || !only.contains(&fid) || !shallow || f.modes.iter().any(|md| *md != ParamMode::Value) {
+        // Not for functions with a contract: a prover of the compiled code
+        // (Rattle) would have to follow the guard's floating-point test to
+        // the copy's `requires`, and the entry's proved contract would be
+        // lost.
+        let contracted = !f.contract.requires.is_empty() || !f.contract.ensures.is_empty();
+        if !f.exported || f64_params.is_empty() || !only.contains(&fid) || !shallow || contracted || f.modes.iter().any(|md| *md != ParamMode::Value) {
             continue;
         }
         let gid = out.functions.len() as FnId;

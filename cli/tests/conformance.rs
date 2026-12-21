@@ -239,13 +239,15 @@ fn guarded_entries() {
         eprintln!("skipping the proofs: z3 not available (set ZONI_Z3)");
         return;
     }
-    let (_, text) = zoni(&["prove", "--lowered", "tests/conformance/ts_guard_contracts.ts"]);
-    for (f, want) in [("okInt", "2/2 obligations proved"), ("okInt.guarded", "1/1 obligations proved")] {
-        let block = text.split("\n\n").find(|b| b.lines().next() == Some(f)).unwrap_or_else(|| panic!("no `{f}`:\n{text}"));
-        assert!(block.contains(want), "{block}");
+    let (ok, core) = zoni(&["core", "--lower", "tests/conformance/ts_guard_contracts.ts"]);
+    assert!(ok && core.contains("fn inc.guarded(") && !core.contains("okInt.guarded"), "{core}");
+    let (ok, text) = zoni(&["prove", "--lowered", "tests/conformance/ts_guard_contracts.ts"]);
+    assert!(ok, "{text}");
+    let (ok, text) = zoni(&["build", "tests/conformance/ts_guard_contracts.ts", "-o", &std::env::temp_dir().join(format!("zoni-guard-{}", std::process::id())).to_string_lossy()]);
+    assert!(ok, "{text}");
+    for f in ["inc", "inc.guarded"] {
+        assert!(text.contains(&format!("`{f}`: Z3 proved the lowered code free of traps")), "{text}");
     }
-    let block = text.split("\n\n").find(|b| b.lines().next() == Some("wrongInt.guarded")).unwrap_or_else(|| panic!("{text}"));
-    assert!(block.contains("REFUTED  ensures clause 1 holds"), "{block}");
 }
 
 /// Regressions from the independent review of the prover: each file states,

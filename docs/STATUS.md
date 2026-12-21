@@ -8,7 +8,7 @@ Last updated 2026-12-21. Resumable project state and backlog: [STATE.md](STATE.m
 | Reference interpreter | v0 working: traps, allocation counting, JS-style display, contract checking (`--contracts`) |
 | TypeScript frontend | v0 subset (see [TYPESCRIPT_SUBSET.md](TYPESCRIPT_SUBSET.md)) |
 | `.zn` frontend | v0 working (see [ZN.md](ZN.md)): structs, enums, `Result<(), E>`, borrows, moves, contracts, `mutate(..)` effects |
-| Number lowering | Working: intervals plus difference constraints, guards, loops with threshold widening, retyping of locals and returns, integer `Math.min`/`max`, exact integer forms of `n / d OP c` (`ratio.rs`). Inferred loop facts become invariants that Z3 checks (`zoni prove --lowered`) |
+| Number lowering | Working: intervals plus difference constraints, guarded integer entries for exported functions (E26), guards, loops with threshold widening, retyping of locals and returns, integer `Math.min`/`max`, exact integer forms of `n / d OP c` (`ratio.rs`). Inferred loop facts become invariants that Z3 checks (`zoni prove --lowered`) |
 | Differential testing | `zoni diff` across Node, Core, lowered Core and native |
 | C backend → native executable | Working, unverified. Functions Z3 proves trap-free after lowering are compiled without the checks the proof covers (`--no-trap-proofs` keeps them) |
 | Effects, allocation budgets | Working: `zoni verify`, call-path diagnostics, evidence report |
