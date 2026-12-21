@@ -12,8 +12,7 @@ oxc_ast.workspace = true
 oxc_allocator.workspace = true
 oxc_span.workspace = true
 oxc_ast_visit.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+oxc_syntax.workspace = true
 
 [dev-dependencies]
 zoni-interp.workspace = true
