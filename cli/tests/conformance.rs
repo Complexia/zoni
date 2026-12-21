@@ -44,6 +44,13 @@ fn every_engine_agrees() {
         }
         if clang {
             cmd.arg("--native");
+            // The Node-API addon, loaded by each host that is installed.
+            if node {
+                cmd.arg("--addon");
+            }
+            if have("bun") {
+                cmd.arg("--addon-bun");
+            }
         }
         if rustc {
             cmd.arg("--rust");
@@ -386,6 +393,59 @@ fn strict_builds() {
         assert!(ok, "the same contracts pass a strict C build, proved on Core: {text}");
     } else {
         eprintln!("skipping the Rattle part: needs ZONI_RATTLE and ZONI_BAZEL");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Node-API boundary (journal E28): argument checks, conversions, traps
+/// as exceptions and per-thread state behave as `tests/addon/boundary.expected`
+/// records, identically under Node and Bun; and the addon's own Node-API
+/// declarations agree with the real header where one is installed.
+#[test]
+fn addon_boundary() {
+    if !have("clang") || !have("node") {
+        eprintln!("skipping: needs clang and node");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zoni-addon-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("zn_boundary.node");
+    let (ok, text) = zoni(&["build", "--target", "node", "--emit-c", "tests/addon/zn_boundary.zn", "-o", lib.to_str().unwrap()]);
+    assert!(ok && lib.exists(), "{text}");
+    let dts = std::fs::read_to_string(dir.join("zn_boundary.d.ts")).unwrap();
+    for want in [
+        "export declare function add32(a: number, b: number): number;",
+        "export declare function mul64(a: bigint, b: bigint): bigint;",
+        "export declare function find(data: Uint8Array, b: number): bigint | undefined;",
+        "export declare function copy(data: Uint8Array): Uint8Array;",
+    ] {
+        assert!(dts.contains(want), "missing {want:?} in\n{dts}");
+    }
+    let expected = std::fs::read_to_string(root().join("tests/addon/boundary.expected")).unwrap();
+    let mut hosts = vec!["node"];
+    if have("bun") {
+        hosts.push("bun");
+    } else {
+        eprintln!("skipping the Bun part: bun not installed");
+    }
+    for host in hosts {
+        let out = Command::new(host).arg(root().join("tests/addon/boundary.cjs")).arg(&lib).output().unwrap();
+        assert!(out.status.success(), "{host}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{host}");
+    }
+    // The declarations the addon uses instead of node_api.h.
+    let node = Command::new("node").args(["-p", "process.execPath"]).output().unwrap();
+    let include = Path::new(String::from_utf8_lossy(&node.stdout).trim()).join("../../include/node");
+    if include.join("node_api.h").exists() {
+        let out = Command::new("clang")
+            .args(["-std=gnu11", "-fsyntax-only", "-Werror", "-Wno-unused", "-DZN_USE_NODE_API_H", "-DZN_CHECK_DECLS", "-I"])
+            .arg(&include)
+            .arg(dir.join("zn_boundary.c"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    } else {
+        eprintln!("skipping the header check: no node_api.h next to node");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -16,13 +16,19 @@
 #define ZN_MAX_DEPTH 2000
 #endif
 
+/* Per-thread state. A Node-API addon defines ZN_TLS as _Thread_local, so
+ * worker threads that load the same addon never share it. */
+#ifndef ZN_TLS
+#define ZN_TLS
+#endif
+
 typedef struct { const uint8_t *ptr; size_t len; } zn_slice_u8;
 typedef struct { uint8_t *ptr; size_t len; } zn_vec_u8;
 
-static jmp_buf zn_trap_env;
-static const char *zn_trap_kind;
-static unsigned zn_depth;
-static unsigned long long zn_allocations;
+static ZN_TLS jmp_buf zn_trap_env;
+static ZN_TLS const char *zn_trap_kind;
+static ZN_TLS unsigned zn_depth;
+static ZN_TLS unsigned long long zn_allocations;
 
 __attribute__((noreturn, cold)) static void zn_trap(const char *kind) {
   zn_trap_kind = kind;
@@ -36,11 +42,12 @@ __attribute__((noreturn, cold)) static void zn_trap(const char *kind) {
 #define ZN_UNWRAP "unwrap of None"
 #define ZN_CAST "value does not fit the target type"
 #define ZN_STACK "call depth limit exceeded"
+#define ZN_OOM "out of memory"
 
 /* ---- arena ---------------------------------------------------------------- */
 
-static uint8_t *zn_arena;
-static size_t zn_arena_used, zn_arena_cap;
+static ZN_TLS uint8_t *zn_arena;
+static ZN_TLS size_t zn_arena_used, zn_arena_cap;
 
 static void *zn_alloc(size_t n) {
   zn_allocations++;
@@ -50,7 +57,12 @@ static void *zn_alloc(size_t n) {
     while (cap < zn_arena_used + n) cap *= 2;
     /* Earlier blocks stay valid: views into them may still be live. */
     uint8_t *fresh = malloc(cap);
+#ifdef ZN_ADDON
+    /* Inside a host process: report it to the caller instead of exiting. */
+    if (!fresh) zn_trap(ZN_OOM);
+#else
     if (!fresh) { fputs("zoni: out of memory\n", stderr); exit(70); }
+#endif
     zn_arena = fresh; zn_arena_cap = cap; zn_arena_used = 0;
   }
   void *p = zn_arena + zn_arena_used;

@@ -844,3 +844,32 @@ The contract proofs in a build use a fixed Z3 resource budget (50,000,000 per ob
 - Termination beyond loop-free code needs `decreases` clauses.
 - `zoni verify --save` and build evidence use two schemas. `zoni evidence` should also check build evidence against the executable's hash.
 - The TypeScript → Core translation is tested, not proved, and the evidence lists it as trusted.
+
+## 2026-12-21 · E28: Node and Bun native addons
+
+**Problem.** Zoni compiled TypeScript to a native executable, but an application written in TypeScript calls functions; it does not spawn a process per call. To be adopted, the compiled code had to be callable from the same program that would otherwise run the TypeScript.
+
+**Built.** `zoni build --target node FILE` writes `FILE.node`, a Node-API addon, and `FILE.d.ts`, its declarations (`backends/c/src/addon.rs`). Node and Bun both implement Node-API, so the same shared library loads in either with `require`. The addon contains the C backend's code, including the checks removed by trap proofs, plus generated glue per exported function:
+- **Arguments are checked, not converted.** A `number` parameter accepts only a number, `boolean` only a boolean, and `Uint8Array` only a Uint8Array (a Buffer is one; a Uint8ClampedArray or DataView is not). A `.zn` integer of at most 32 bits must be an integral number in range. A 64-bit integer must be a BigInt in range. Otherwise the call throws a TypeError or RangeError before running. Extra arguments are ignored and missing ones are `undefined`, as in a JavaScript call.
+- **Results.** The declared JavaScript type comes from the module *before* number lowering. A `number` result that lowering turned into an integer proved equal to it is converted back to a double. A 64-bit `.zn` integer becomes a BigInt, an `Option` becomes `undefined` or the value, and a `Vec<u8>` becomes a fresh Uint8Array copy.
+- **Traps throw.** The thrown value has `code: "ZONI_TRAP"`. The call-depth trap is a RangeError, JavaScript's own class for stack exhaustion; every other trap is an Error.
+- **State is per thread.** The trap target, call depth and arena are `_Thread_local` in addons (`ZN_TLS`), so worker threads can share the library. Running out of memory traps instead of exiting the host.
+- **Shared memory is copied.** A Uint8Array over a SharedArrayBuffer is copied before the call, so the function reads one consistent snapshot. That is one legal behavior of the racy JavaScript. Any other Uint8Array is read in place. Its memory cannot change, be detached or be resized during the call, because no JavaScript runs during it.
+- **No Node headers needed.** The glue declares the Node-API functions it uses itself (version 8). A test compiles it with `-DZN_USE_NODE_API_H -DZN_CHECK_DECLS` against the real `node_api.h`, which requires every declaration to agree with the header's and asserts the enum values. A deliberately wrong declaration fails that compile.
+
+`zoni diff --addon` and `--addon-bun` add the addon, loaded by Node and Bun, as differential engines (`tools/addon-runner.mjs`). A Zoni trap prints as `trap: <kind>`, so `.zn` traps compare with the interpreter.
+
+**Results.**
+- Every conformance program, example and Rattle test file, 33 files in all, agrees across the interpreter, lowered Core, the native executable, the Node addon and the Bun addon, plus Node itself for the TypeScript files. That is 0 mismatches in 11,972 cases.
+- `tests/addon/boundary.cjs` checks the boundary of `tests/addon/zn_boundary.zn`: ranges, BigInts, -0, NaN, detached and shared buffers, views at an offset, extra and missing arguments, traps, and four worker threads. Node and Bun print byte-identical results, recorded in `boundary.expected`.
+- Cost of crossing the boundary: about 76 ns per call in Node and 140 ns in Bun, for a 10-byte buffer (`bench/sniff/README.md`).
+- **Not a speed-up yet for this workload.** Called once per buffer from a JavaScript loop, `looksBinary` runs at about the speed of the JIT-compiled TypeScript (Node 4.9 s for the addon vs 3.8 s for the JIT, over 200,000 calls). Run as a whole native loop, it takes 1.9 s. With a single repeated byte, the two native ways take the same time, so the boundary is not the difference. The benchmark scans one 10 KB buffer over and over, which lets a tight native loop train the branch predictor. That artifact also flatters the earlier native rows. A corpus too large to learn is on the backlog.
+
+**Trust.** TRUST.md has a row for the addon. The glue is tested, not proved, and so is the host's Node-API implementation. An argument whose `length` or `subarray` is overridden by a subclass behaves differently in Node than in Zoni, which reads the built-in values.
+
+**Regression tests.** `addon_boundary` checks the declarations, the boundary script under Node and Bun, and the header. `every_engine_agrees` now passes `--addon` and `--addon-bun` when the hosts are installed.
+
+**Open.**
+- Struct parameters and results, and other typed arrays, have no JavaScript form yet. Those functions are left out with a warning.
+- `usize` crosses as a BigInt, which is exact but awkward for indices.
+- Packaging: a prebuilt-binary layout and a loader that picks the right `.node` file per platform.
