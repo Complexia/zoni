@@ -100,23 +100,47 @@ impl Entry {
     }
 }
 
+unsafe extern "C" {
+    fn geteuid() -> u32;
+}
+
 /// The nearest `zoni.toml` in `dir` or one of its parents, as a path that is
 /// relative to `dir` when `dir` is `.` (so messages stay short).
-pub fn find(dir: &Path) -> Option<PathBuf> {
-    let abs = std::path::absolute(dir).ok()?;
+///
+/// The search stops after the first directory that holds `.git` (the
+/// repository's root) or is `$HOME`, so a `zoni.toml` in a shared parent
+/// directory is never used: its `cc` would run as the user. A candidate
+/// that the current user does not own (or a symlink to one) is an error,
+/// not a project.
+pub fn find(dir: &Path) -> Result<Option<PathBuf>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(abs) = std::path::absolute(dir) else { return Ok(None) };
+    let home = std::env::var_os("HOME").map(PathBuf::from).and_then(|h| std::fs::canonicalize(h).ok());
+    // SAFETY: geteuid has no preconditions.
+    let me = unsafe { geteuid() };
     for (k, anc) in abs.ancestors().enumerate() {
-        if anc.join(FILE_NAME).is_file() {
-            if dir == Path::new(".") {
-                let mut rel = PathBuf::new();
-                for _ in 0..k {
-                    rel.push("..");
+        let candidate = anc.join(FILE_NAME);
+        if let Ok(link) = std::fs::symlink_metadata(&candidate) {
+            let target = std::fs::metadata(&candidate);
+            if target.as_ref().is_ok_and(|m| m.is_file()) {
+                if link.uid() != me || target.as_ref().is_ok_and(|m| m.uid() != me) {
+                    return Err(format!("error: {} is not owned by the current user; not using it", candidate.display()));
                 }
-                return Some(rel.join(FILE_NAME));
+                if dir == Path::new(".") {
+                    let mut rel = PathBuf::new();
+                    for _ in 0..k {
+                        rel.push("..");
+                    }
+                    return Ok(Some(rel.join(FILE_NAME)));
+                }
+                return Ok(Some(candidate));
             }
-            return Some(anc.join(FILE_NAME));
+        }
+        if anc.join(".git").exists() || home.as_deref().is_some_and(|h| std::fs::canonicalize(anc).is_ok_and(|a| a == h)) {
+            break;
         }
     }
-    None
+    Ok(None)
 }
 
 /// Parse and check a project file's text. `dir` is the directory paths are
@@ -128,7 +152,6 @@ pub fn parse(text: &str, file: &Path) -> Result<Vec<Entry>, String> {
     }
     let dir = file.parent().unwrap_or(Path::new(""));
     let mut names = std::collections::BTreeSet::new();
-    let mut outputs = std::collections::BTreeSet::new();
     let mut out = vec![];
     for mut e in p.build {
         let name = e.name();
@@ -156,10 +179,28 @@ pub fn parse(text: &str, file: &Path) -> Result<Vec<Entry>, String> {
         e.output = join(dir, &e.output);
         e.evidence = e.evidence.map(|p| join(dir, &p));
         e.name = Some(name);
-        if !outputs.insert(e.output.clone()) {
-            return Err(format!("{what}: another build writes {} too", e.output.display()));
-        }
         out.push(e);
+    }
+    // What each build writes, compared as files (spellings, links): no two
+    // the same, and none a source.
+    let mut writes: Vec<(String, PathBuf)> = vec![];
+    for e in &out {
+        let n = e.name();
+        writes.push((format!("build `{n}`'s output"), e.output.clone()));
+        if let Some(ev) = &e.evidence {
+            writes.push((format!("build `{n}`'s evidence"), ev.clone()));
+        }
+        if e.target == Target::Node {
+            writes.push((format!("build `{n}`'s declarations"), e.output.with_extension("d.ts")));
+        }
+    }
+    if let Some((a, b)) = crate::paths::first_clash(&writes) {
+        return Err(format!("error: {}: {} ({}) and {} ({}) are the same file", file.display(), a.0, a.1.display(), b.0, b.1.display()));
+    }
+    for e in &out {
+        if let Some(w) = writes.iter().find(|w| crate::paths::same_file(&w.1, &e.source)) {
+            return Err(format!("error: {}: {} ({}) is build `{}`'s source", file.display(), w.0, w.1.display(), e.name()));
+        }
     }
     Ok(out)
 }
@@ -269,7 +310,11 @@ mod tests {
             ("[[build]]\noutput = \"a\"\n", "missing field `source`"),
             ("", "no [[build]] table"),
             ("[[build]]\nsource = \"a.ts\"\noutput = \"a\"\n[[build]]\nsource = \"b.ts\"\noutput = \"a\"\n", "used twice"),
-            ("[[build]]\nname = \"x\"\nsource = \"a.ts\"\noutput = \"a\"\n[[build]]\nsource = \"b.ts\"\noutput = \"a\"\n", "writes proj/a too"),
+            ("[[build]]\nname = \"x\"\nsource = \"a.ts\"\noutput = \"a\"\n[[build]]\nsource = \"b.ts\"\noutput = \"a\"\n", "are the same file"),
+            ("[[build]]\nname = \"x\"\nsource = \"a.ts\"\noutput = \"b/p\"\nstrict = true\n[[build]]\nsource = \"b.ts\"\noutput = \"./b/p\"\n", "are the same file"),
+            ("[[build]]\nname = \"x\"\nsource = \"a.ts\"\noutput = \"p\"\n[[build]]\nsource = \"b.ts\"\noutput = \"q\"\nevidence = \"b/../p\"\n", "are the same file"),
+            ("[[build]]\nname = \"x\"\nsource = \"a.ts\"\noutput = \"p.node\"\ntarget = \"node\"\n[[build]]\nsource = \"b.ts\"\noutput = \"p.d.ts\"\n", "are the same file"),
+            ("[[build]]\nname = \"x\"\nsource = \"a.ts\"\noutput = \"p\"\n[[build]]\nsource = \"b.ts\"\noutput = \"./a.ts\"\n", "is build `x`'s source"),
             ("[[build]]\nsource = \"a.ts\"\noutput = \"a\"\ntarget = \"node\"\nbackend = \"rust\"\n", "needs `backend = \"c\"`"),
             ("[[build]]\nsource = \"a.ts\"\noutput = \"a\"\nproved = true\n", "needs `backend = \"rattle\"`"),
             ("[[build]]\nsource = \"\"\noutput = \"a\"\n", "`source` is empty"),
@@ -309,15 +354,19 @@ mod tests {
     }
 
     #[test]
-    fn found_in_a_parent() {
+    fn found_in_a_parent_up_to_the_repository() {
         let root = std::env::temp_dir().join(format!("zoni-project-find-{}", std::process::id()));
-        let sub = root.join("a/b");
+        let sub = root.join("repo/a/b");
         std::fs::create_dir_all(&sub).unwrap();
-        assert_eq!(find(&sub).filter(|p| p.starts_with(&root)), None);
+        assert_eq!(find(&sub).unwrap().filter(|p| p.starts_with(&root)), None);
+        // Above the repository's root: not used.
         std::fs::write(root.join(FILE_NAME), "").unwrap();
-        assert_eq!(find(&sub), Some(root.join(FILE_NAME)));
+        std::fs::create_dir_all(root.join("repo/.git")).unwrap();
+        assert_eq!(find(&sub).unwrap(), None);
+        std::fs::write(root.join("repo").join(FILE_NAME), "").unwrap();
+        assert_eq!(find(&sub).unwrap(), Some(root.join("repo").join(FILE_NAME)));
         std::fs::write(sub.join(FILE_NAME), "").unwrap();
-        assert_eq!(find(&sub), Some(sub.join(FILE_NAME)));
+        assert_eq!(find(&sub).unwrap(), Some(sub.join(FILE_NAME)));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

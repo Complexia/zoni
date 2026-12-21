@@ -428,8 +428,14 @@ fn z3() -> Option<String> {
     have("z3").then(|| "z3".to_string())
 }
 
+/// The zoni under test: this build's, or `ZONI_TEST_BIN` (used to check
+/// that a regression test fails on an older binary).
+fn zoni_bin() -> PathBuf {
+    std::env::var_os("ZONI_TEST_BIN").map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_zoni")), PathBuf::from)
+}
+
 fn zoni(args: &[&str]) -> (bool, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zoni"));
+    let mut cmd = Command::new(zoni_bin());
     cmd.args(args).current_dir(root());
     if let Some(z) = z3() {
         cmd.env("ZONI_Z3", z);
@@ -1136,7 +1142,7 @@ fn native_batch_lines_of_any_length() {
 
 /// `zoni` run in `dir` with extra environment variables.
 fn zoni_in(dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> (bool, String) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zoni"));
+    let mut cmd = Command::new(zoni_bin());
     cmd.args(args).current_dir(dir);
     if let Some(z) = z3() {
         cmd.env("ZONI_Z3", z);
@@ -1342,8 +1348,15 @@ fn project_file_rules() {
 /// and the app falls back to the TypeScript when the addon is absent.
 #[test]
 fn addon_app() {
+    for tool in ["clang", "node", "bun"] {
+        if !have(tool) {
+            missing_tool(tool, if tool == "bun" { "the app, compare.ts and the fallback under Bun" } else { "the whole demo" });
+        }
+    }
+    if z3().is_none() {
+        missing_tool("z3", "the strict builds zoni.toml asks for (built with --no-strict --allow-weaker instead)");
+    }
     if !have("clang") || !have("node") {
-        eprintln!("skipping: needs clang and node");
         return;
     }
     let dir = std::env::temp_dir().join(format!("zoni-addon-app-{}", std::process::id()));
@@ -1358,7 +1371,6 @@ fn addon_app() {
     // override is explicit (and reported).
     let mut args = vec!["build"];
     if z3().is_none() {
-        eprintln!("note: no z3, so the demo is built with --no-strict --allow-weaker");
         args.extend(["--no-strict", "--allow-weaker"]);
     }
     let (ok, text) = zoni_in(&app.join("samples"), &args, &[]);
@@ -1389,8 +1401,6 @@ fn addon_app() {
     let mut hosts = vec!["node"];
     if have("bun") {
         hosts.push("bun");
-    } else {
-        eprintln!("skipping the Bun part: bun not installed");
     }
     for host in &hosts {
         let (code, out, err) = run(host, "compare.ts", &samples, None);
@@ -1419,4 +1429,236 @@ fn addon_app() {
         assert!(code == Some(2) && err.contains("no addon at"), "{host}: {err}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A fresh directory for one test, with `tests/strict/passes.zn` as `p.zn`
+/// and `examples/binary/sniff.ts` as `s.ts`.
+fn review_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("zoni-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(root().join("tests/strict/passes.zn"), dir.join("p.zn")).unwrap();
+    std::fs::copy(root().join("examples/binary/sniff.ts"), dir.join("s.ts")).unwrap();
+    dir
+}
+
+/// Review of E33, D1 and D2: the evidence can be neither the output nor the
+/// source, however it is spelled and through a hard link, from the command
+/// line and from zoni.toml; and `-o` is never a hard link of the source.
+#[test]
+fn evidence_is_neither_output_nor_source() {
+    if !have("clang") {
+        eprintln!("skipping: needs clang");
+        return;
+    }
+    let dir = review_dir("evidence-paths");
+    let src = std::fs::read(dir.join("p.zn")).unwrap();
+    // D1: `./out` is `out`, which does not exist yet.
+    let (ok, text) = zoni_in(&dir, &["build", "p.zn", "-o", "out", "--evidence", "./out", "--strict"], &[]);
+    assert!(!ok && text.contains("are the same file"), "{text}");
+    assert!(!dir.join("out").exists(), "{text}");
+    let (ok, text) = zoni_in(&dir, &["build", "p.zn", "-o", "b/../out", "--evidence", "out"], &[]);
+    assert!(!ok && text.contains("are the same file"), "{text}");
+    // D2: a hard link of the source.
+    std::fs::hard_link(dir.join("p.zn"), dir.join("hl.zn")).unwrap();
+    let (ok, text) = zoni_in(&dir, &["build", "p.zn", "-o", "o7", "--evidence", "hl.zn"], &[]);
+    assert!(!ok && text.contains("are the same file"), "{text}");
+    for backend in ["c", "rust", "rattle"] {
+        let (ok, text) = zoni_in(&dir, &["build", "p.zn", "--backend", backend, "-o", "hl.zn"], &[]);
+        assert!(!ok && text.contains("are the same file"), "{backend}: {text}");
+    }
+    assert_eq!(std::fs::read(dir.join("p.zn")).unwrap(), src, "the source was changed");
+    // From zoni.toml.
+    std::fs::write(dir.join("zoni.toml"), "[[build]]\nsource = \"p.zn\"\noutput = \"build/p\"\nevidence = \"./build/p\"\nstrict = true\n").unwrap();
+    let (ok, text) = zoni_in(&dir, &["build"], &[]);
+    assert!(!ok && text.contains("are the same file"), "{text}");
+    assert!(!dir.join("build/p").exists());
+    // The evidence replaces a link's directory entry, not the file behind it.
+    std::fs::write(dir.join("other.json"), "keep").unwrap();
+    std::os::unix::fs::symlink(dir.join("other.json"), dir.join("ev.json")).unwrap();
+    let (ok, text) = zoni_in(&dir, &["build", "p.zn", "-o", "o8", "--evidence", "ev.json"], &[]);
+    assert!(ok, "{text}");
+    assert_eq!(std::fs::read_to_string(dir.join("other.json")).unwrap(), "keep");
+    assert!(std::fs::read_to_string(dir.join("ev.json")).unwrap().contains("zoni_build_evidence"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review of E33, D3: the emitted source is never the output (nor the
+/// source or the evidence).
+#[test]
+fn emitted_source_is_not_the_output() {
+    if !have("clang") {
+        eprintln!("skipping: needs clang");
+        return;
+    }
+    let dir = review_dir("emit-output");
+    let (ok, text) = zoni_in(&dir, &["build", "p.zn", "-o", "prog.c", "--emit-c"], &[]);
+    assert!(!ok && text.contains("are the same file"), "{text}");
+    assert!(!dir.join("prog.c").exists());
+    let (ok, text) = zoni_in(&dir, &["build", "p.zn", "-o", "prog", "--emit-c", "--evidence", "prog.c"], &[]);
+    assert!(!ok && text.contains("are the same file"), "{text}");
+    if have("rustc") {
+        let (ok, text) = zoni_in(&dir, &["build", "p.zn", "--backend", "rust", "-o", "x.rs", "--emit-c"], &[]);
+        assert!(!ok && text.contains("are the same file"), "{text}");
+        assert!(!dir.join("x.rs").exists());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review of E33, D4: in zoni.toml, no two builds write the same file
+/// (outputs, evidence, declarations, emitted sources), however spelled, and
+/// none writes a source. A loose build could replace a strict one's output.
+#[test]
+fn project_builds_write_distinct_files() {
+    let dir = review_dir("project-distinct");
+    for (body, want) in [
+        ("[[build]]\nname = \"strict\"\nsource = \"p.zn\"\noutput = \"b/p\"\nstrict = true\n[[build]]\nname = \"loose\"\nsource = \"p.zn\"\noutput = \"./b/p\"\n", "are the same file"),
+        ("[[build]]\nname = \"one\"\nsource = \"p.zn\"\noutput = \"b/p\"\n[[build]]\nname = \"two\"\nsource = \"p.zn\"\noutput = \"b/q\"\nevidence = \"b/../b/p\"\n", "are the same file"),
+        ("[[build]]\nname = \"addon\"\nsource = \"s.ts\"\noutput = \"b/s.node\"\ntarget = \"node\"\n[[build]]\nname = \"exe\"\nsource = \"p.zn\"\noutput = \"b/s.d.ts\"\n", "are the same file"),
+        ("[[build]]\nname = \"one\"\nsource = \"p.zn\"\noutput = \"b/p\"\n[[build]]\nname = \"two\"\nsource = \"s.ts\"\noutput = \"./p.zn\"\n", "is build `one`'s source"),
+    ] {
+        std::fs::write(dir.join("zoni.toml"), body).unwrap();
+        let (ok, text) = zoni_in(&dir, &["build"], &[]);
+        assert!(!ok && text.contains(want), "{body}\n{text}");
+        assert!(!dir.join("b").exists(), "{body}: built something");
+    }
+    // Emitted sources across builds: `b/p` and `b/p.node` both emit `b/p.c`.
+    std::fs::write(dir.join("zoni.toml"), "[[build]]\nname = \"exe\"\nsource = \"p.zn\"\noutput = \"b/p\"\n[[build]]\nname = \"addon\"\nsource = \"s.ts\"\noutput = \"b/p.node\"\ntarget = \"node\"\n").unwrap();
+    let (ok, text) = zoni_in(&dir, &["build", "--emit-c"], &[]);
+    assert!(!ok && text.contains("are the same file"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review of E33, D5: `--proved` (or `proved = true`) without the Rattle
+/// backend is an error, not silently a C build.
+#[test]
+fn proved_needs_the_rattle_backend() {
+    let dir = review_dir("proved-backend");
+    for args in [vec!["build", "p.zn", "--proved", "--strict", "-o", "x"], vec!["build", "p.zn", "--proved", "--backend", "rust", "-o", "x"]] {
+        let (ok, text) = zoni_in(&dir, &args, &[]);
+        assert!(!ok && text.contains("`--proved` needs `--backend rattle`"), "{args:?}: {text}");
+    }
+    std::fs::write(dir.join("zoni.toml"), "[[build]]\nsource = \"p.zn\"\noutput = \"b/p\"\n").unwrap();
+    let (ok, text) = zoni_in(&dir, &["build", "--proved"], &[]);
+    assert!(!ok && text.contains("`--proved` needs `--backend rattle`"), "{text}");
+    assert!(!dir.join("x").exists() && !dir.join("b/p").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review of E33, D6: a build interrupted by SIGINT or SIGTERM while the C
+/// compiler runs removes its private directory, and still ends by the signal.
+#[test]
+fn interrupted_build_removes_its_directory() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = review_dir("interrupt");
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    // A "C compiler" that takes its time.
+    let cc = dir.join("slow-cc");
+    std::fs::write(&cc, "#!/bin/sh\nsleep 5\nexit 1\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for sig in ["INT", "TERM"] {
+        let mut child = Command::new(zoni_bin())
+            .args(["build", "--no-trap-proofs", "s.ts", "-o", "s", "--cc"])
+            .arg(&cc)
+            .current_dir(&dir)
+            .env("TMPDIR", &tmp)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // Wait until the C is in the private directory.
+        let start = std::time::Instant::now();
+        loop {
+            let ready = std::fs::read_dir(&tmp).unwrap().flatten().any(|e| e.path().join("zoni_native.c").exists());
+            if ready {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 60, "no build directory appeared");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let ok = Command::new("kill").args([format!("-{sig}"), child.id().to_string()]).status().unwrap().success();
+        assert!(ok);
+        let status = child.wait().unwrap();
+        let want = if sig == "INT" { 2 } else { 15 };
+        assert_eq!(status.signal(), Some(want), "{sig}: {status}");
+        let left: Vec<_> = std::fs::read_dir(&tmp).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(left.is_empty(), "SIG{sig} left {left:?} in TMPDIR");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review of E33, D7: `--emit-c` never writes through a symlink, and a
+/// failed strict build removes only files it wrote.
+#[test]
+fn emit_c_does_not_follow_symlinks() {
+    if !have("clang") {
+        eprintln!("skipping: needs clang");
+        return;
+    }
+    let dir = review_dir("emit-symlink");
+    let generated = "/* Generated by zoni from somewhere. Do not edit. */\nint theirs;\n";
+    std::fs::write(dir.join("target.c"), generated).unwrap();
+    std::os::unix::fs::symlink(dir.join("target.c"), dir.join("out.c")).unwrap();
+    let (ok, text) = zoni_in(&dir, &["build", "p.zn", "-o", "out", "--emit-c"], &[]);
+    assert!(!ok && text.contains("symbolic link"), "{text}");
+    assert_eq!(std::fs::read_to_string(dir.join("target.c")).unwrap(), generated);
+    if z3().is_some() {
+        std::fs::copy(root().join("tests/strict/fails.zn"), dir.join("f.zn")).unwrap();
+        std::os::unix::fs::symlink(dir.join("target.c"), dir.join("f.c")).unwrap();
+        let (ok, text) = zoni_in(&dir, &["build", "--strict", "--emit-c", "f.zn", "-o", "f"], &[]);
+        assert!(!ok, "{text}");
+        assert!(dir.join("f.c").symlink_metadata().is_ok(), "the user's symlink was removed: {text}");
+        assert_eq!(std::fs::read_to_string(dir.join("target.c")).unwrap(), generated);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review of E33, the other findings: the zoni.toml search stops at the
+/// repository's root, the file used is named, `zoni build FILE` warns when
+/// it ignores a strict project build, `--emit-c` with a proved Rattle build
+/// is an error, `--opt` takes only optimization levels, and the evidence
+/// records `cc` and `opt`.
+#[test]
+fn project_search_and_build_flags() {
+    let dir = review_dir("project-search");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    // A zoni.toml above the repository, whose `cc` would run: never used.
+    std::fs::write(dir.join("zoni.toml"), "[[build]]\nsource = \"p.zn\"\noutput = \"x\"\ncc = \"/bin/false\"\n").unwrap();
+    let (ok, text) = zoni_in(&repo.join("src"), &["build"], &[]);
+    assert!(!ok && text.contains("no FILE given, and no zoni.toml"), "{text}");
+    std::fs::copy(dir.join("p.zn"), repo.join("p.zn")).unwrap();
+    std::fs::write(repo.join("zoni.toml"), "[[build]]\nsource = \"p.zn\"\noutput = \"b/p\"\nstrict = true\n").unwrap();
+    let (ok, text) = zoni_in(&repo.join("src"), &["build", "--name", "nope"], &[]);
+    assert!(!ok && text.contains("using ../zoni.toml"), "{text}");
+    let (ok, text) = zoni_in(&repo, &["build", "--emit-c", "--backend", "rattle", "--proved", "p.zn", "-o", "x"], &[]);
+    assert!(!ok && text.contains("`--emit-c` is not supported with `--backend rattle --proved`"), "{text}");
+    for opt in ["-Ofast", "-DZN_MAX_DEPTH=100000000", "-UZN_TLS"] {
+        let (ok, text) = zoni_in(&repo, &["build", "p.zn", "-o", "x", &format!("--opt={opt}")], &[]);
+        assert!(!ok && text.contains("is not one of"), "{opt}: {text}");
+    }
+    if !have("clang") {
+        eprintln!("skipping the builds: needs clang");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let (ok, text) = zoni_in(&repo, &["build", "p.zn", "-o", "x", "--opt=-O1", "--evidence", "ev.json"], &[]);
+    assert!(ok && text.contains("warning: zoni.toml builds p.zn (`p`) with strict = true, but `zoni build FILE` ignores zoni.toml"), "{text}");
+    let ev: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(repo.join("ev.json")).unwrap()).unwrap();
+    assert_eq!((ev["cc"].as_str(), ev["opt"].as_str()), (Some("clang"), Some("-O1")), "{ev}");
+    let (ok, text) = zoni_in(&repo, &["build", "--strict", "p.zn", "-o", "x"], &[]);
+    assert!(ok && !text.contains("ignores zoni.toml"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A tool a test needs is missing: say what was not checked where it shows
+/// even for a passing test (straight to standard error, which the test
+/// harness does not capture), and fail instead if ZONI_REQUIRE_ALL=1.
+fn missing_tool(tool: &str, unchecked: &str) {
+    use std::io::Write;
+    assert!(std::env::var("ZONI_REQUIRE_ALL").as_deref() != Ok("1"), "{tool} is missing and ZONI_REQUIRE_ALL=1: {unchecked} would not be checked");
+    let _ = writeln!(std::io::stderr(), "NOT CHECKED ({tool} is not installed): {unchecked}");
 }

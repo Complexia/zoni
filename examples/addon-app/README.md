@@ -1,6 +1,6 @@
 # A TypeScript app with a Zoni addon
 
-A small command-line app, written in TypeScript and run by Node or Bun, that validates JSON files. Its validator is [`examples/json/json.ts`](../json/README.md), a strict RFC 8259 validator over bytes. `zoni build` compiles that same file to a Node-API addon, as [`zoni.toml`](zoni.toml) says, and the app loads the addon when it is there. When it is not, the app imports `json.ts` itself and the JavaScript engine runs it. Both give the same answers: `compare.ts` checks that on the 9,562-case corpus whose expected answers come from `JSON.parse`, and `cargo test` runs it (`addon_app` in `cli/tests/conformance.rs`).
+A small command-line app, written in TypeScript and run by Node or Bun, that validates JSON files. Its validator is [`examples/json/json.ts`](../json/README.md), a strict RFC 8259 validator over bytes. `zoni build` compiles that same file to a Node-API addon, as [`zoni.toml`](zoni.toml) says, and the app loads the addon when it is there. When it is not, the app imports `json.ts` itself and the JavaScript engine runs it. Both give the same answers: `compare.ts` checks that on the 9,562-case corpus of `examples/json`, whose expected answers `corpus.mjs` computed with `JSON.parse` behind a fatal `TextDecoder` and a depth limit of 256 that it enforces itself, and `cargo test` runs it (`addon_app` in `cli/tests/conformance.rs`).
 
 | File | What it is |
 | --- | --- |
