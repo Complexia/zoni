@@ -1073,14 +1073,15 @@ impl Lowerer<'_> {
     }
 
     /// A node as an i64 expression of the lowered code, if it has one.
-    fn node_expr(&self, n: Node, span: Span) -> Option<Expr> {
+    /// A node as an expression of its own lowered type (no conversion).
+    fn node_native(&self, n: Node, span: Span) -> Option<Expr> {
         match n {
             Node::V(v) => {
                 let l = self.f.locals.get(v as usize)?;
                 if self.retyped.contains(&v) {
                     Some(Expr::var(v, I64, span))
                 } else if let Ty::Int(t) = l.ty {
-                    Some(widen_to_i64(Expr::var(v, Ty::Int(t), span), span))
+                    Some(Expr::var(v, Ty::Int(t), span))
                 } else {
                     None
                 }
@@ -1091,19 +1092,40 @@ impl Lowerer<'_> {
                     return None;
                 }
                 let sv = Expr::var(s, l.ty.clone(), span);
-                Some(widen_to_i64(Expr::new(ExprKind::Len(Box::new(sv)), Ty::Int(IntTy::Usize), span), span))
+                Some(Expr::new(ExprKind::Len(Box::new(sv)), Ty::Int(IntTy::Usize), span))
             }
         }
+    }
+
+    /// A node as an `i64`, when the conversion is provably defined without
+    /// this analysis' own assumptions: lengths (every prover knows a slice
+    /// is shorter than 2^63), types narrower than 64 bits, and `u64` or
+    /// `usize` locals whose range bound (stated first) is below the
+    /// platform's length limit.
+    fn node_i64(&self, n: Node, head: &Env, span: Span) -> Option<Expr> {
+        let x = self.node_native(n, span)?;
+        let wide = matches!(x.ty, Ty::Int(IntTy::U64 | IntTy::Usize));
+        let ok = match n {
+            Node::Len(_) => true,
+            Node::V(v) => !wide || head.ranges.get(&v).is_some_and(|r| r.hi < PLATFORM_MAX_LEN / 2),
+        };
+        ok.then(|| widen_to_i64(x, span))
     }
 
     /// The facts of a loop-head environment as clauses over the lowered
     /// code: range bounds first (they make the differences well defined),
     /// then difference constraints not already implied by the ranges.
+    /// Clause arithmetic is mathematical, so sums cannot overflow; a clause
+    /// between two values of one type is stated in that type, with no
+    /// conversion a prover would have to show defined.
     fn inferred_invariants(&self, head: &Env, span: Span) -> Vec<Expr> {
         if !head.reachable {
             return vec![];
         }
-        let lit = |v: i128| int_lit(v, IntTy::I64, span);
+        let lit_in = |v: i128, t: &Ty| -> Option<Expr> {
+            let Ty::Int(it) = t else { return None };
+            Range::of_ty(*it).contains(v).then(|| int_lit(v, *it, span))
+        };
         let le = |a: Expr, b: Expr| Expr::binary(BinOp::Le, a, b, Ty::Bool, span);
         let mut out = vec![];
         let range_of = |n: Node| -> Option<Range> {
@@ -1113,25 +1135,34 @@ impl Lowerer<'_> {
             }
         };
         for (&v, r) in &head.ranges {
-            let Some(x) = self.node_expr(Node::V(v), span) else { continue };
+            let Some(x) = self.node_native(Node::V(v), span) else { continue };
             let ty_range = match self.f.locals[v as usize].ty {
                 Ty::Int(t) if !self.retyped.contains(&v) => Range::of_ty(t),
                 _ => Range { lo: -MAX_EXACT, hi: MAX_EXACT },
             };
-            // Bounds at or past the platform's length limit come from that
-            // assumption, which other provers do not share (Rattle allows
-            // longer slices); the difference constraints carry what matters.
-            if r.lo > ty_range.lo && r.lo.abs() < PLATFORM_MAX_LEN {
-                out.push(le(lit(r.lo), x.clone()));
+            // Bounds near or past the platform's length limit (an index
+            // below a length is at most 2^47 - 2) come from that assumption,
+            // which other provers do not share (Rattle allows longer
+            // slices); the difference constraints carry what matters.
+            // Leaving a fact out is always sound.
+            let near_limit = |b: i128| b.abs() >= PLATFORM_MAX_LEN / 2;
+            if r.lo > ty_range.lo && !near_limit(r.lo) {
+                if let Some(l) = lit_in(r.lo, &x.ty) {
+                    out.push(le(l, x.clone()));
+                }
             }
-            if r.hi < ty_range.hi && r.hi.abs() < PLATFORM_MAX_LEN {
-                out.push(le(x, lit(r.hi)));
+            if r.hi < ty_range.hi && !near_limit(r.hi) {
+                if let Some(h) = lit_in(r.hi, &x.ty) {
+                    out.push(le(x, h));
+                }
             }
         }
         for (&s, &m) in &head.min_len {
             if m > 0 {
-                if let Some(x) = self.node_expr(Node::Len(s), span) {
-                    out.push(le(lit(m), x));
+                if let Some(x) = self.node_native(Node::Len(s), span) {
+                    if let Some(l) = lit_in(m, &x.ty) {
+                        out.push(le(l, x));
+                    }
                 }
             }
         }
@@ -1145,15 +1176,22 @@ impl Lowerer<'_> {
             if k.abs() > MAX_EXACT {
                 continue;
             }
-            let (Some(x), Some(y)) = (self.node_expr(a, span), self.node_expr(b, span)) else { continue };
+            let (Some(xn), Some(yn)) = (self.node_native(a, span), self.node_native(b, span)) else { continue };
+            let (x, y) = if xn.ty == yn.ty {
+                (xn, yn)
+            } else {
+                let (Some(x), Some(y)) = (self.node_i64(a, head, span), self.node_i64(b, head, span)) else { continue };
+                (x, y)
+            };
+            let t = x.ty.clone();
             // a - b <= k, as a <= b + k (or a + |k| <= b), with no
             // subtraction that could leave the range.
             let clause = match k.cmp(&0) {
-                std::cmp::Ordering::Equal => le(x, y),
-                std::cmp::Ordering::Greater => le(x, Expr::binary(BinOp::Add, y, lit(k), I64, span)),
-                std::cmp::Ordering::Less => le(Expr::binary(BinOp::Add, x, lit(-k), I64, span), y),
+                std::cmp::Ordering::Equal => Some(le(x, y)),
+                std::cmp::Ordering::Greater => lit_in(k, &t).map(|l| le(x, Expr::binary(BinOp::Add, y, l, t.clone(), span))),
+                std::cmp::Ordering::Less => lit_in(-k, &t).map(|l| le(Expr::binary(BinOp::Add, x, l, t.clone(), span), y)),
             };
-            out.push(clause);
+            out.extend(clause);
         }
         out
     }
