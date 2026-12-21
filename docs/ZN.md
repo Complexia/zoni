@@ -82,7 +82,7 @@ Clauses follow the signature:
 | Clause | Meaning |
 | --- | --- |
 | `requires P` | The caller must establish `P` |
-| `ensures Q` | `Q` holds when the function returns. `old(e)` is `e` on entry. `result` is the return value. `success` and `failure` are `result.is_ok()` and `result.is_err()`. `unchanged(a, b)` says every field of `a` and `b` equals its entry value |
+| `ensures Q` | `Q` holds when the function returns. `old(e)` is `e` on entry. `result` is the return value. `success` and `failure` are `result.is_ok()` and `result.is_err()`, and `result.unwrap_err()` is the error of a failure (`failure implies result.unwrap_err() == E.Variant`). `unchanged(a, b)` says every field of `a` and `b` equals its entry value |
 | `invariant I` (on loops) | `I` holds each time the condition is about to be evaluated |
 | `effects { alloc, panic, mutate(p) }` | The complete set of effects. Writing to a `&mut` parameter that is not listed is `ZN0302`. Traps are governed by `panics never` |
 | `allocations N` | At most `N` heap allocations per call |

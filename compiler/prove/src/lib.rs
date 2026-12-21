@@ -141,6 +141,13 @@ pub struct Options {
     /// Z3's per-query resource limit (0: none). Builds use one, so what is
     /// proved, and so which checks are omitted, does not depend on load.
     pub rlimit: u64,
+    /// With `Some(known)`: obligations listed in `known` (by kind, span and
+    /// the callee they were inlined from) are not checked and stay
+    /// `Unknown`; solving stops at the first other obligation that is not
+    /// proved, and only the obligations up to it are returned. For callers
+    /// that ask whether a variant proves everything an original proved
+    /// (`zoni challenge`).
+    pub early_exit: Option<Vec<(ObKind, Span, Option<String>)>>,
 }
 
 /// Prove every function in `m`.
@@ -251,7 +258,11 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
         proof.vacuous = z.check() == z3::Sat::Unsat;
         z.send("(pop 1)");
     }
-    for ob in &mut obs {
+    let mut stop_at = None;
+    for (i, ob) in obs.iter_mut().enumerate() {
+        if opts.early_exit.as_ref().is_some_and(|known| known.iter().any(|(k, s, v)| *k == ob.kind && *s == ob.span && *v == ob.via)) {
+            continue;
+        }
         if proof.vacuous || slicer.conjunct_of(&ob.cond, &ob.reach) {
             ob.status = Status::Proved;
             continue;
@@ -340,6 +351,13 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
             }
         };
         z.send("(pop 1)");
+        if opts.early_exit.is_some() && ob.status != Status::Proved {
+            stop_at = Some(i + 1);
+            break;
+        }
+    }
+    if let Some(n) = stop_at {
+        obs.truncate(n);
     }
     if let Some(d) = &opts.dump {
         let mut text = format!("; ---- {}\n", f.name);

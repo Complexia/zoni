@@ -384,6 +384,8 @@ impl Lowerer {
         match &e.kind {
             K::Call(f, _) => self.g.fns.values().any(|s| s.id == *f && s.result),
             K::Var(v) => cx.result_locals.contains(v),
+            // `result` in an `ensures` of a function returning `Result`.
+            K::Result => cx.result,
             _ => false,
         }
     }

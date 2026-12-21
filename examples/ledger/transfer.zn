@@ -29,6 +29,9 @@ pub fn transfer(from: &mut Account, to: &mut Account, amount: Credits, memo: &[u
     ensures success implies from.balance == old(from.balance) - amount
     ensures failure implies unchanged(from, to)
     ensures from.id == old(from.id) and to.id == old(to.id)
+    ensures memo.len() > MAX_MEMO implies failure and result.unwrap_err() == TransferError.MemoTooLong
+    ensures memo.len() <= MAX_MEMO and old(from.balance) < amount implies failure and result.unwrap_err() == TransferError.InsufficientFunds
+    ensures memo.len() <= MAX_MEMO and old(from.balance) >= amount and old(to.balance) + amount > Credits.max implies failure and result.unwrap_err() == TransferError.RecipientOverflow
     effects { mutate(from), mutate(to) }
     allocations 0
     panics never
@@ -52,6 +55,10 @@ pub fn transfer(from: &mut Account, to: &mut Account, amount: Credits, memo: &[u
 
 pub fn outcome(from_balance: Credits, to_balance: Credits, amount: Credits, memo: &[u8]) -> u32
     requires amount > 0
+    ensures memo.len() > MAX_MEMO implies result == 3
+    ensures memo.len() <= MAX_MEMO and from_balance < amount implies result == 1
+    ensures memo.len() <= MAX_MEMO and from_balance >= amount and to_balance + amount > Credits.max implies result == 2
+    ensures memo.len() <= MAX_MEMO and from_balance >= amount and to_balance + amount <= Credits.max implies result == 0
 {
     let mut a = Account { id: 1, balance: from_balance }
     let mut b = Account { id: 2, balance: to_balance }

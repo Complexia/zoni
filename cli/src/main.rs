@@ -4,7 +4,9 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 mod analyze;
+mod challenge;
 mod diff;
+mod mutate;
 use zoni_core::{SourceFile, Ty};
 use zoni_interp::{Interpreter, Value};
 
@@ -170,6 +172,36 @@ enum Cmd {
         include_node_modules: bool,
         #[arg(long)]
         include_dts: bool,
+    },
+    /// Challenge the specifications: plant deliberate mistakes (mutants) in
+    /// each function that has a contract or a declared budget, and report
+    /// which ones every proof obligation of the original contract still
+    /// accepts (needs z3).
+    ///
+    /// A mutant is killed when `zoni prove` (or a `zoni verify` budget)
+    /// rejects it. One that is still proved and behaves differently from the
+    /// original on some input is a specification gap. One that no generated
+    /// input tells apart is reported as possibly equivalent. Exits 1 when a
+    /// mutant survives.
+    Challenge {
+        file: PathBuf,
+        /// Only this function.
+        #[arg(long)]
+        function: Option<String>,
+        #[arg(long)]
+        json: bool,
+        /// At most this many mutants per function (chosen round-robin over
+        /// the mutant families, deterministically).
+        #[arg(long, default_value_t = 100)]
+        max_mutants: usize,
+        /// Inputs per function for telling a surviving mutant from the original.
+        #[arg(long, default_value_t = 400)]
+        cases: usize,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Solver timeout per obligation, in milliseconds.
+        #[arg(long, default_value_t = 10000)]
+        timeout: u32,
     },
     /// Run a native function in the reference interpreter.
     ///
@@ -468,7 +500,7 @@ fn real_main() -> ExitCode {
             if let Some(p) = &smt {
                 let _ = std::fs::remove_file(p);
             }
-            let opts = zoni_prove::Options { z3, timeout_ms: timeout, inline_depth: 4, dump: smt, stop_at_failure: false, rlimit: 0 };
+            let opts = zoni_prove::Options { z3, timeout_ms: timeout, inline_depth: 4, dump: smt, stop_at_failure: false, rlimit: 0, early_exit: None };
             let mut ok = true;
             for (i, f) in out.module.functions.iter().enumerate() {
                 if function.as_ref().is_some_and(|n| n != &f.name) {
@@ -486,6 +518,32 @@ fn real_main() -> ExitCode {
         }
         Cmd::Analyze { paths, json, functions, build, cc, prove, timeout, include_tests, include_node_modules, include_dts } => {
             analyze::run(analyze::Options { paths, json, functions, build, cc, prove, timeout, include_tests, include_node_modules, include_dts })
+        }
+        Cmd::Challenge { file, function, json, max_mutants, cases, seed, timeout } => {
+            let Some(src) = load(&file) else { return ExitCode::from(2) };
+            let out = frontend(&src);
+            report(&src, &out.diagnostics, json);
+            if out.has_errors() {
+                return ExitCode::FAILURE;
+            }
+            let Some(z3) = zoni_prove::z3::find() else {
+                eprintln!("error: z3 not found; install it or set ZONI_Z3 to its path");
+                return ExitCode::from(2);
+            };
+            if let Some(n) = &function {
+                if out.module.function(n).is_none() {
+                    eprintln!("error: no native function named `{n}`");
+                    return ExitCode::from(2);
+                }
+            }
+            let opts = challenge::Options { z3, timeout_ms: timeout, max_mutants, cases, seed, function };
+            let reports = challenge::challenge(&src, &out.module, &opts);
+            if json {
+                println!("{}", challenge::to_json(&src.name, &reports));
+            } else {
+                print!("{}", challenge::render(&reports));
+            }
+            if reports.iter().any(|r| r.survived() > 0) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
         Cmd::Run { file, contracts, function, args } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
@@ -555,7 +613,7 @@ fn proved_trap_free(module: &zoni_core::Module) -> std::collections::BTreeSet<u3
     let Some(z3) = zoni_prove::z3::find() else { return out };
     // The resource budget decides; the timeout is only a backstop well above
     // it, so a loaded machine proves the same functions as an idle one.
-    let opts = zoni_prove::Options { z3, timeout_ms: 30_000, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: BUILD_RLIMIT };
+    let opts = zoni_prove::Options { z3, timeout_ms: 30_000, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: BUILD_RLIMIT, early_exit: None };
     let proofs = zoni_prove::prove_module(module, &opts);
     for (i, p) in proofs.iter().enumerate() {
         if p.all_proved() && module.functions[i].contract.requires.is_empty() {
@@ -955,7 +1013,7 @@ fn build_rattle(src: &SourceFile, output: &std::path::Path) -> Result<(), String
 /// Run the prover when Z3 is available and summarise per function.
 fn prove_summaries(m: &zoni_core::Module) -> (Vec<zoni_verify::report::ProofSummary>, Vec<zoni_core::Diagnostic>) {
     let Some(z3) = zoni_prove::z3::find() else { return (vec![], vec![]) };
-    let opts = zoni_prove::Options { z3, timeout_ms: 10000, inline_depth: 4, dump: None, stop_at_failure: false, rlimit: 0 };
+    let opts = zoni_prove::Options { z3, timeout_ms: 10000, inline_depth: 4, dump: None, stop_at_failure: false, rlimit: 0, early_exit: None };
     let proofs = zoni_prove::prove_module(m, &opts);
     // No trap is reachable from `f` if its own obligations (including
     // inlined callees) are proved and every callee is trap-free too.
@@ -1180,7 +1238,7 @@ pub fn parse_arg(t: &Ty, a: &str) -> Result<Value, String> {
     }
 }
 
-fn decode_hex(h: &str) -> Option<Vec<u8>> {
+pub fn decode_hex(h: &str) -> Option<Vec<u8>> {
     let h: String = h.chars().filter(|c| !c.is_whitespace() && *c != '_').collect();
     if h.len() % 2 != 0 {
         return None;
