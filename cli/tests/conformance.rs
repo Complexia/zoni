@@ -560,6 +560,51 @@ fn trap_proofs_omit_checks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Code after an inlined call is checked under the callee's return
+/// condition (journal E34). A check it proves unreachable is omitted, and
+/// the executable then loops where the callee loops: it never reaches the
+/// omitted check. The other functions of `inline_returned.zn` keep their
+/// checks and trap.
+#[test]
+fn inline_return_condition() {
+    if z3().is_none() || !have("clang") {
+        eprintln!("skipping: needs z3 and clang");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zoni-inline-returned-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("prog");
+    let (ok, text) = zoni(&["build", "tests/soundness/inline_returned.zn", "-o", exe.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    for f in ["after_spin", "taken_and"] {
+        assert!(text.contains(&format!("`{f}`: Z3 proved the lowered code free of traps")), "{text}");
+    }
+    for f in ["before_spin", "inside_spin", "skipped_or", "skipped_and", "havoc_exit", "past_depth", "after_recursion", "trap_callee", "arg_before_never", "cond_call"] {
+        assert!(!text.contains(&format!("`{f}`: Z3 proved")), "{f}: {text}");
+    }
+    let bytes = "hex:000102030405060708090a";
+    let out = Command::new(&exe).args(["after_spin", "5", bytes]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "5", "{out:?}");
+    // `spin_big(n)` never returns for these `n`, so the omitted check after
+    // it is never reached: the program is still running when it is stopped.
+    if Command::new("timeout").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        for (f, n) in [("after_spin", "4000000000"), ("taken_and", "50")] {
+            let out = Command::new("timeout").arg("2").arg(&exe).args([f, n, bytes]).output().unwrap();
+            assert_eq!(out.status.code(), Some(124), "{f}: {out:?}");
+        }
+    }
+    for (f, n) in [("skipped_or", "200"), ("skipped_and", "200"), ("before_spin", "11"), ("inside_spin", "11")] {
+        let out = Command::new(&exe).args([f, n, bytes]).output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{f}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "trap: index out of bounds", "{f}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    // The helper validator's `scanKey`: `skipWs`'s loop exit reaches it
+    // (it kept four open obligations before, E31).
+    let (_, text) = zoni(&["prove", "--lowered", "--function", "scanKey", "bench/params/helpers.ts"]);
+    assert!(text.starts_with("scanKey\n") && !text.contains("REFUTED") && !text.contains("UNPROVED") && !text.contains("UNKNOWN"), "{text}");
+}
+
 /// Guarded entries (journal E26): which functions get one, and what the
 /// clones' `requires` lets Z3 prove.
 #[test]
@@ -1043,7 +1088,10 @@ fn rattle_proves_contracts() {
     // Rattle proves a specialized function's contract assuming the ranges
     // number lowering stated, and does not check callers. A strict build
     // counts it only where Z3 proves every call meets them (journal E31,
-    // review 14): `classAfterSpaces`'s range is known only to the analysis.
+    // review 14): `classAfterStated`'s range is known only to the analysis
+    // (the calls to `skipStated` are modular). `classAfterSpaces`'s range
+    // was too, until Z3 saw `skip`'s loop exit after the inlined call
+    // (journal E34).
     let ev = out_dir.join("ranges.json");
     let out = Command::new(env!("CARGO_BIN_EXE_zoni"))
         .current_dir(root())
@@ -1054,11 +1102,15 @@ fn rattle_proves_contracts() {
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stderr).to_string();
-    assert!(!out.status.success() && text.contains("1 requested guarantee(s) not established"), "{text}");
-    assert!(text.contains("`classAfterSpaces`: contract weakened in the compiled code") && text.contains("which are not established: Z3 does not establish them at the calls in `anyHighWord`"), "{text}");
+    assert!(!out.status.success() && text.contains("2 requested guarantee(s) not established"), "{text}");
+    assert!(text.contains("`classAfterStated`: contract weakened in the compiled code") && text.contains("which are not established: Z3 does not establish them at the calls in `anyHighStated`"), "{text}");
+    assert!(text.contains("`skipStated`: contract weakened in the compiled code"), "{text}");
+    assert!(!text.contains("`classAfterSpaces`: contract weakened"), "{text}");
     let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ev).unwrap()).unwrap();
     let status = |f: &str| doc["functions"].as_array().unwrap().iter().find(|x| x["name"] == f).unwrap()["compiled_code_contract"]["status"].as_str().unwrap().to_string();
-    assert_eq!(status("classAfterSpaces"), "partly proved");
+    assert_eq!(status("classAfterStated"), "partly proved");
+    assert_eq!(status("skipStated"), "partly proved");
+    assert_eq!(status("classAfterSpaces"), "proved");
     assert_eq!(status("classAt"), "proved");
 }
 
