@@ -12,8 +12,9 @@ Most files cover one early error or type-stripping rule: the strict mode
 directive as type stripping and V8 each see it (`strict_*`, `swc_*`),
 reserved names in declarations type stripping keeps or erases
 (`reserved_*`, `type_only_names.ts`), the TypeScript Node's type stripping
-refuses (`strip_*`, `module_keyword*`), the export checks of an ES module
-(`export_*`), and the other early errors (`legacy_octal.ts`,
+refuses or erases (`strip_*`, `module_keyword*`, `abstract_*`), where swc
+reserves `await` (`await_*`, `strict_before_import.ts`), the export checks
+of an ES module (`export_*`), and the other early errors (`legacy_octal.ts`,
 `strict_delete.ts`, `import_type_html_comment.ts`, `with_statement.ts`,
 ...).
 
@@ -23,5 +24,6 @@ checkout changes how these files load. The copy also gets the cases that are
 better not committed: package configs that Node reads in its own way or
 refuses (`package-configs/`: escaped keys and values, duplicates, skipped
 values, trailing text, `"exports"` that is not JSON, invalid files),
-symbolic links (Node decides by the real path) and a byte order mark before
+symbolic links (Node decides kind and extension by the real path) and a
+byte order mark before
 a hashbang (`bom_hashbang*.ts`).

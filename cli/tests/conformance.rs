@@ -104,7 +104,7 @@ fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
         let p = e.unwrap().path();
         if p.is_dir() {
             files_under(&p, out);
-        } else if p.extension().is_some_and(|x| x == "ts" || x == "cts" || x == "mts") {
+        } else if p.extension().is_some_and(|x| x == "ts" || x == "cts" || x == "mts" || x == "js") {
             out.push(p);
         }
     }
@@ -341,6 +341,11 @@ fn add_symlink_cases(dir: &Path) {
     symlink("sloppy_dup_params.ts", dir.join("link_to_sloppy.mts")).unwrap();
     std::fs::write(dir.join("strict.mts"), format!("// expect: ZT0001\n// message: the parameter `x` is declared twice\n// node: Duplicate parameter name not allowed in this context\n{DUP_PARAMS}")).unwrap();
     symlink("strict.mts", dir.join("link_to_strict.ts")).unwrap();
+    // The extension Node strips types by is the real path's too: a `.js`
+    // link to a `.ts` file is stripped, a `.ts` link to a `.js` file is not.
+    symlink("sloppy_dup_params.ts", dir.join("link_to_ts.js")).unwrap();
+    std::fs::write(dir.join("typed.js"), "// expect: ZT0001\n// message: Node does not strip types from a `.js` file\n// node: Missing initializer in const declaration\nconst n: number = 1\nmodule.exports = { n }\n").unwrap();
+    symlink("typed.js", dir.join("link_to_js.ts")).unwrap();
 }
 
 /// `zoni diff` reports a `@case` it cannot run instead of panicking, and

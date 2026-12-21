@@ -71,10 +71,14 @@ pub(crate) fn walk_program(program: &ast::Program, loading: &Loading, natives: &
         text,
         esm,
         imports: loading.imports,
+        await_from: loading.await_from,
+        after_import: false,
         v8: esm || has_use_strict(&program.directives, &program.body),
         swc: loading.imports || swc_use_strict(text, &program.directives, &program.body),
+        swc_strict: swc_use_strict(text, &program.directives, &program.body),
         kept: true,
         in_type: false,
+        in_function: false,
         ambient: false,
         native: false,
         method: false,
@@ -101,15 +105,26 @@ struct Walker<'t> {
     esm: bool,
     /// swc parses the file as a module (`Loading::imports`).
     imports: bool,
+    /// Where `await` becomes reserved for swc (`Loading::await_from`).
+    await_from: u32,
+    /// The walk has reached `await_from`.
+    after_import: bool,
     /// V8 runs the current code as strict mode code.
     v8: bool,
     /// swc parses the current code as strict mode code.
     swc: bool,
+    /// swc reads the current code as strict mode code by a `"use strict"`
+    /// or a class, not just because the file has an `import`.
+    swc_strict: bool,
     /// The current code survives type stripping, so V8 sees it.
     kept: bool,
     /// Inside a type: names in it are not references.
     in_type: bool,
-    /// Inside `declare namespace`, `declare module ".."` or `declare global`.
+    /// Inside a function, its parameters included.
+    in_function: bool,
+    /// Inside a `declare` declaration (`declare namespace`, `declare module
+    /// ".."`, `declare global`, `declare const`, `declare function`,
+    /// `declare class`), where swc accepts `await` as a name.
     ambient: bool,
     /// Inside a top-level native function.
     native: bool,
@@ -128,8 +143,10 @@ struct Walker<'t> {
 struct State {
     v8: bool,
     swc: bool,
+    swc_strict: bool,
     kept: bool,
     in_type: bool,
+    in_function: bool,
     ambient: bool,
     native: bool,
     lexical: bool,
@@ -161,8 +178,10 @@ impl<'t> Walker<'t> {
         State {
             v8: self.v8,
             swc: self.swc,
+            swc_strict: self.swc_strict,
             kept: self.kept,
             in_type: self.in_type,
+            in_function: self.in_function,
             ambient: self.ambient,
             native: self.native,
             lexical: self.lexical,
@@ -173,8 +192,10 @@ impl<'t> Walker<'t> {
     fn restore(&mut self, s: State) {
         self.v8 = s.v8;
         self.swc = s.swc;
+        self.swc_strict = s.swc_strict;
         self.kept = s.kept;
         self.in_type = s.in_type;
+        self.in_function = s.in_function;
         self.ambient = s.ambient;
         self.native = s.native;
         self.lexical = s.lexical;
@@ -187,10 +208,32 @@ impl<'t> Walker<'t> {
         self.swc || (self.kept && self.v8)
     }
 
-    /// `await` cannot be a name: swc parses the file as a module, or V8
-    /// runs the code as one.
+    /// `await` cannot be a name: swc has parsed an `import` or `export`
+    /// statement (`Loading::await_from`), or V8 runs the code as a module.
     fn await_reserved(&self) -> bool {
-        self.imports || (self.kept && self.esm)
+        (self.after_import && !self.ambient) || (self.kept && self.esm)
+    }
+
+    /// Whether the code at `at` ends an expression for swc's purposes: the
+    /// next token, after spaces and comments, is `,`, `;`, `:`, a closing
+    /// bracket or the end of the file, or is on a later line. swc parses
+    /// `await` followed by anything else (`await + 1`, `await(1)`,
+    /// `await.x`) in a function that is not `async` as an `await`
+    /// expression or a syntax error.
+    fn ends_expression(&self, at: u32) -> bool {
+        let mut rest = &self.text[at as usize..];
+        loop {
+            let trimmed = rest.trim_start_matches([' ', '\t']);
+            if let Some(r) = trimmed.strip_prefix("/*") {
+                let Some(end) = r.find("*/") else { return true };
+                if r[..end].contains('\n') {
+                    return true;
+                }
+                rest = &r[end + 2..];
+                continue;
+            }
+            return trimmed.starts_with("//") || trimmed.chars().next().is_none_or(|c| matches!(c, ',' | ';' | ':' | ')' | ']' | '}' | '\n' | '\r'));
+        }
     }
 
     fn where_(&self) -> &'static str {
@@ -268,10 +311,16 @@ impl<'a, 't> Visit<'a> for Walker<'t> {
     }
 
     fn visit_identifier_reference(&mut self, it: &ast::IdentifierReference<'a>) {
-        if self.native || self.in_type {
+        if self.in_type {
             return;
         }
         let name = it.name.as_str();
+        if name == "await" && self.in_function && !self.await_reserved() && !self.ends_expression(it.span.end) {
+            self.error(it.span, "`await` followed by an operator or `(` is an `await` expression to Node's type stripping, which refuses it in a function that is not `async`; parenthesize it or rename it".into());
+        }
+        if self.native {
+            return;
+        }
         if (self.strict_names() && STRICT_RESERVED.contains(&name)) || (name == "await" && self.await_reserved()) {
             let w = self.where_();
             self.error(it.span, format!("`{name}` is a reserved word {w} and cannot be used as a name"));
@@ -324,6 +373,7 @@ impl<'a, 't> Visit<'a> for Walker<'t> {
         let s = self.save();
         if it.declare {
             self.kept = false;
+            self.ambient = true;
         }
         for d in &it.declarations {
             self.lexical = it.kind != ast::VariableDeclarationKind::Var;
@@ -403,11 +453,15 @@ impl<'a, 't> Visit<'a> for Walker<'t> {
 
     fn visit_function(&mut self, f: &ast::Function<'a>, _flags: ScopeFlags) {
         let s = self.save();
+        self.in_function = true;
         let method = std::mem::take(&mut self.method);
         self.lexical = false;
         self.shorthand = false;
         if f.declare || f.body.is_none() {
             self.kept = false;
+        }
+        if f.declare {
+            self.ambient = true;
         }
         let (own_v8, own_swc) = match &f.body {
             Some(b) => (has_use_strict(&b.directives, &b.statements), swc_use_strict(self.text, &b.directives, &b.statements)),
@@ -441,6 +495,7 @@ impl<'a, 't> Visit<'a> for Walker<'t> {
         }
         if let Some(b) = &f.body {
             self.swc = self.swc || own_swc;
+            self.swc_strict = self.swc_strict || own_swc;
             self.visit_function_body(b);
         }
         self.restore(s);
@@ -448,6 +503,7 @@ impl<'a, 't> Visit<'a> for Walker<'t> {
 
     fn visit_arrow_function_expression(&mut self, f: &ast::ArrowFunctionExpression<'a>) {
         let s = self.save();
+        self.in_function = true;
         self.method = false;
         self.lexical = false;
         self.shorthand = false;
@@ -465,15 +521,23 @@ impl<'a, 't> Visit<'a> for Walker<'t> {
             self.visit_ts_type_annotation(t);
         }
         self.swc = self.swc || own_swc;
+        self.swc_strict = self.swc_strict || own_swc;
         self.visit_arrow_function_body(&f.body);
         self.restore(s);
     }
 
     fn visit_method_definition(&mut self, it: &ast::MethodDefinition<'a>) {
+        // An abstract method or an overload is erased, its decorators and
+        // computed key included.
+        let s = self.save();
+        if it.r#type.is_abstract() || it.value.body.is_none() {
+            self.kept = false;
+        }
         self.visit_decorators(&it.decorators);
         self.visit_property_key(&it.key);
         self.method = true;
         self.visit_function(&it.value, ScopeFlags::Function);
+        self.restore(s);
     }
 
     fn visit_object_method_property(&mut self, it: &ast::ObjectMethodProperty<'a>) {
@@ -497,6 +561,7 @@ impl<'a, 't> Visit<'a> for Walker<'t> {
         let s = self.save();
         if c.declare {
             self.kept = false;
+            self.ambient = true;
         }
         self.visit_decorators(&c.decorators);
         if let Some(id) = &c.id {
@@ -511,6 +576,7 @@ impl<'a, 't> Visit<'a> for Walker<'t> {
         self.shorthand = false;
         self.v8 = true;
         self.swc = true;
+        self.swc_strict = true;
         if let Some(t) = &c.type_parameters {
             self.visit_ts_type_parameter_declaration(t);
         }
@@ -529,6 +595,20 @@ impl<'a, 't> Visit<'a> for Walker<'t> {
                 }
             }
         }
+        if !c.r#abstract {
+            // swc refuses an abstract property or method (not an abstract
+            // `accessor` field) outside an abstract class.
+            for e in &c.body.body {
+                let span = match e {
+                    ast::ClassElement::MethodDefinition(m) if m.r#type.is_abstract() => Some(m.span),
+                    ast::ClassElement::PropertyDefinition(p) if p.r#type.is_abstract() => Some(p.span),
+                    _ => None,
+                };
+                if let Some(span) = span {
+                    self.error(span, "an abstract member is only allowed in an abstract class (TypeScript and Node's type stripping reject it)".into());
+                }
+            }
+        }
         let t = self.enter_type();
         self.visit_ts_class_implements_list(&c.implements);
         self.restore(t);
@@ -544,19 +624,46 @@ impl<'a, 't> Visit<'a> for Walker<'t> {
     }
 
     fn visit_accessor_property(&mut self, it: &ast::AccessorProperty<'a>) {
+        // An abstract accessor is erased, like a `declare` field.
+        let s = self.save();
+        if it.r#type.is_abstract() {
+            self.kept = false;
+        }
         if self.kept {
             self.refuse(it.span, "an `accessor` field (V8 does not run it)");
         }
         walk::walk_accessor_property(self, it);
+        self.restore(s);
     }
 
     fn visit_property_definition(&mut self, it: &ast::PropertyDefinition<'a>) {
         let s = self.save();
-        if it.declare {
+        if it.declare || it.r#type.is_abstract() {
             self.kept = false;
         }
         walk::walk_property_definition(self, it);
         self.restore(s);
+    }
+
+    fn visit_statement(&mut self, it: &ast::Statement<'a>) {
+        if it.span().start >= self.await_from {
+            self.after_import = true;
+        }
+        walk::walk_statement(self, it);
+    }
+
+    /// swc parses an index signature's parameter (`{ [yield: string]: T }`)
+    /// as a name: a reserved word in strict mode code, or `await` there or
+    /// after the file's first `import` or `export` statement (in a
+    /// `declare` declaration too), is a syntax error (`eval` and
+    /// `arguments` are not).
+    fn visit_ts_index_signature_name(&mut self, it: &ast::TSIndexSignatureName<'a>) {
+        let name = it.name.as_str();
+        if (self.swc && STRICT_RESERVED.contains(&name)) || (name == "await" && (self.after_import || self.swc_strict)) {
+            let w = self.where_();
+            self.error(it.span, format!("`{name}` cannot be an index signature's parameter {w}"));
+        }
+        walk::walk_ts_index_signature_name(self, it);
     }
 
     fn visit_ts_type_annotation(&mut self, it: &ast::TSTypeAnnotation<'a>) {
@@ -716,4 +823,42 @@ impl<'a, 't> Visit<'a> for Walker<'t> {
     /// The names in an export list are checked against the module's
     /// bindings (`module_early_errors`), not as references here.
     fn visit_export_specifier(&mut self, _it: &ast::ExportSpecifier<'a>) {}
+}
+
+/// Whether `d`, a diagnostic of oxc's parser, is one of the TypeScript
+/// grammar errors that Node's type stripping (swc) does not report, for
+/// code it erases: a decorator on an overload, an abstract method or a
+/// constructor overload (`@dec m(): void;`); `static abstract`, `private
+/// abstract` and `abstract async` (swc accepts these orders, not `abstract
+/// private` or `async abstract`); and a generator overload or ambient
+/// generator (`function* g(): T;`, `declare function* g(): T`).
+/// `label` is the diagnostic's first label (offset, length).
+pub(crate) fn swc_accepts(message: &str, label: Option<(usize, usize)>, text: &str, erased_decorators: &HashSet<u32>) -> bool {
+    let Some((offset, len)) = label else { return false };
+    let at = text.get(offset..offset + len).unwrap_or("");
+    match message {
+        "A decorator can only decorate a method implementation, not an overload." | "Decorators are not valid here." => erased_decorators.contains(&(offset as u32)),
+        "'static' modifier cannot be used with 'abstract' modifier." => true,
+        "'private' modifier cannot be used with 'abstract' modifier." => at == "abstract",
+        "'async' modifier cannot be used with 'abstract' modifier." => at == "async",
+        "An overload signature cannot be declared as a generator." | "Generators are not allowed in an ambient context." => true,
+        _ => false,
+    }
+}
+
+/// The start of each decorator of a method that type stripping erases (an
+/// abstract method, or one without a body).
+pub(crate) fn erased_method_decorators(program: &ast::Program) -> HashSet<u32> {
+    struct Collect(HashSet<u32>);
+    impl<'a> Visit<'a> for Collect {
+        fn visit_method_definition(&mut self, it: &ast::MethodDefinition<'a>) {
+            if it.r#type.is_abstract() || it.value.body.is_none() {
+                self.0.extend(it.decorators.iter().map(|d| d.span.start));
+            }
+            walk::walk_method_definition(self, it);
+        }
+    }
+    let mut c = Collect(HashSet::new());
+    c.visit_program(program);
+    c.0
 }

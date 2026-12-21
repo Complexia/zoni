@@ -324,8 +324,10 @@ struct Lowerer<'s> {
     /// name hides a global of the same name (`Math`, `Number`, `NaN`).
     module_names: HashSet<String>,
     /// The file is parsed with the module goal (`Loading::module_goal`):
-    /// no code in it may bind a reserved word or `await`.
+    /// no code in it may bind a reserved word.
     module: bool,
+    /// Where `await` becomes reserved (`Loading::await_from`).
+    await_from: u32,
     /// The whole file is strict mode code: an ES module, or a file whose
     /// directive prologue has `"use strict"`.
     strict_file: bool,
@@ -429,9 +431,10 @@ pub struct Loading {
     /// The code is parsed with the module goal: it is an ES module, or it
     /// has an `import` or `export` statement (an `import .. = ..` included),
     /// type-only ones included. Node's type stripping parses such a file as
-    /// a module whatever its kind, and rejects a reserved word or `await`
-    /// used as a binding anywhere in it, even when the stripped code runs
-    /// as CommonJS.
+    /// a module whatever its kind, and rejects a reserved word used as a
+    /// binding anywhere in it, even when the stripped code runs as
+    /// CommonJS (`await` only from the first such statement on, see
+    /// `await_from`).
     pub module_goal: bool,
     /// The file has an `import` or `export` statement (type-only ones and
     /// `import .. = ..` included). Type stripping's parser (swc) then parses
@@ -439,6 +442,13 @@ pub struct Loading {
     /// declarations bind as strict mode code; it parses any other file, an
     /// `.mts` one included, as a script.
     pub imports: bool,
+    /// The offset from which type stripping's parser (swc) does not accept
+    /// `await` as a name: the start of the first `import` or `export`
+    /// statement (as `imports` counts them), or `u32::MAX` without one.
+    /// swc reads the code before that statement as a script (where `await`
+    /// is a name), while its strict mode errors there are reported all the
+    /// same. (V8 reserves `await` in all of an ES module's code it runs.)
+    pub await_from: u32,
     /// Why Node refuses to load the file before running it: the nearest
     /// `package.json` cannot be read, or is not a valid package config, or
     /// (for a file it loads as an ES module because of that package config
@@ -466,6 +476,12 @@ struct Declared {
     /// CommonJS file run directly (`node f.ts`) loads anyway; one that is
     /// imported, or that is an ES module, does not.
     import_error: Option<String>,
+}
+
+/// `name`'s real path (symbolic links resolved), which Node goes by, or
+/// `name` if it cannot be resolved.
+fn real_name(name: &str) -> String {
+    std::fs::canonicalize(name).ok().and_then(|p| p.to_str().map(str::to_string)).unwrap_or_else(|| name.to_string())
 }
 
 fn declared_module_kind(name: &str) -> Declared {
@@ -524,9 +540,11 @@ const COMMONJS_WRAPPER: [&str; 5] = ["require", "module", "exports", "__filename
 /// the same length (oxc only accepts a hashbang at offset 0). oxc refuses
 /// `import type X = Q.T` ("An import alias cannot use 'import type'"),
 /// which Node's type stripping erases; that one diagnostic is dropped, and
-/// the declaration stays in the tree as a type-only import.
+/// the declaration stays in the tree as a type-only import. So are the
+/// other grammar errors type stripping does not report
+/// (`early::swc_accepts`).
 pub(crate) fn parse_file<'a>(allocator: &'a Allocator, file: &'a SourceFile) -> (oxc_parser::ParserReturn<'a>, Loading) {
-    let base = if file.name.ends_with(".tsx") { SourceType::tsx() } else { SourceType::ts() };
+    let base = if real_name(&file.name).ends_with(".tsx") { SourceType::tsx() } else { SourceType::ts() };
     let text: &'a str = match file.text.strip_prefix("\u{feff}#!") {
         Some(rest) => allocator.alloc_str(&format!("//   {rest}")),
         None => &file.text,
@@ -539,6 +557,8 @@ pub(crate) fn parse_file<'a>(allocator: &'a Allocator, file: &'a SourceFile) -> 
         // accepts and erases.
         let unchecked: HashSet<u32> = type_only_shorthand_imports(&ret.program).map(|s| s.start).collect();
         ret.diagnostics.retain(|d| d.labels.first().is_none_or(|l| !unchecked.contains(&(l.offset() as u32))));
+        let erased = early::erased_method_decorators(&ret.program);
+        ret.diagnostics.retain(|d| !early::swc_accepts(&d.message, d.labels.first().map(|l| (l.offset() as usize, l.len() as usize)), text, &erased));
         ret
     };
     let declared = declared_module_kind(&file.name);
@@ -563,10 +583,11 @@ pub(crate) fn parse_file<'a>(allocator: &'a Allocator, file: &'a SourceFile) -> 
     // statement, type-only ones, `import x = require(..)` and
     // `import type x = A.B` included (the last two are not
     // `ModuleDeclaration`s in oxc).
-    let imports = ret.program.body.iter().any(|s| s.as_module_declaration().is_some() || matches!(s, Statement::TSImportEqualsDeclaration(_)));
+    let imports = ret.program.body.iter().any(is_import_or_export);
     let module_goal = kind == ModuleKind::Esm || imports;
     let package_error = declared.error.or(declared.import_error);
-    (ret, Loading { kind, module_goal, imports, package_error })
+    let await_from = ret.program.body.iter().find(|s| is_import_or_export(s)).map_or(u32::MAX, |s| s.span().start);
+    (ret, Loading { kind, module_goal, imports, await_from, package_error })
 }
 
 /// The local names of the type-only import specifiers without `as`
@@ -583,6 +604,14 @@ pub(crate) fn type_only_shorthand_imports<'b>(program: &'b ast::Program) -> impl
             _ => None,
         })
     })
+}
+
+/// An `import` or `export` statement, type-only ones, `import x =
+/// require(..)` and `import type x = A.B` included (the last two are not
+/// `ModuleDeclaration`s in oxc): one makes type stripping parse the file
+/// as a module.
+fn is_import_or_export(s: &Statement) -> bool {
+    s.as_module_declaration().is_some() || matches!(s, Statement::TSImportEqualsDeclaration(_))
 }
 
 /// The first `import` or `export` statement that type stripping keeps, or
@@ -717,18 +746,19 @@ pub(crate) fn has_use_strict(directives: &[ast::Directive], body: &[Statement]) 
     false
 }
 
-/// Whether binding `name` is an early error: in strict mode code, `eval`,
-/// `arguments` and the words reserved in strict mode; with the module goal
-/// (`Loading::module_goal`), those and `await`.
-fn reserved_binding(name: &str, strict: bool, module: bool) -> bool {
+/// Whether binding `name` is an early error: in strict mode code or with
+/// the module goal (`Loading::module_goal`), `eval`, `arguments` and the
+/// words reserved in strict mode; where `await` is reserved
+/// (`Loading::await_from`), `await`.
+fn reserved_binding(name: &str, strict: bool, module: bool, await_reserved: bool) -> bool {
     ((strict || module) && matches!(name, "eval" | "arguments" | "implements" | "interface" | "let" | "package" | "private" | "protected" | "public" | "static" | "yield"))
-        || (module && name == "await")
+        || (await_reserved && name == "await")
 }
 
 /// Whether a `let`, `const` or `class` declaration of `name` is an early
 /// error: a reserved binding, or `let` even in sloppy mode code.
-fn reserved_lexical(name: &str, strict: bool, module: bool) -> bool {
-    name == "let" || reserved_binding(name, strict, module)
+fn reserved_lexical(name: &str, strict: bool, module: bool, await_reserved: bool) -> bool {
+    name == "let" || reserved_binding(name, strict, module, await_reserved)
 }
 
 fn early_error(span: oxc_span::Span, msg: String) -> Diagnostic {
@@ -853,12 +883,18 @@ fn node_load_errors(ret: &oxc_parser::ParserReturn, loading: &Loading) -> Vec<Di
 /// `.js` file with types included, as JavaScript, where a type annotation
 /// is a `SyntaxError`, so Zoni does not treat such a file as one Node runs.
 fn unstripped_extension(name: &str) -> Option<Diagnostic> {
-    if [".ts", ".mts", ".cts"].iter().any(|e| name.ends_with(e)) {
+    let real = real_name(name);
+    if [".ts", ".mts", ".cts"].iter().any(|e| real.ends_with(e)) {
         return None;
     }
-    let ext = std::path::Path::new(name).extension().map(|e| format!("a `.{}` file", e.to_string_lossy())).unwrap_or_else(|| "a file without an extension".into());
+    let ext = std::path::Path::new(&real).extension().map(|e| format!("a `.{}` file", e.to_string_lossy())).unwrap_or_else(|| "a file without an extension".into());
+    let link = if std::path::Path::new(name).file_name() != std::path::Path::new(&real).file_name() {
+        format!(" (`{name}` is a symbolic link to {real}, and Node goes by the real path)")
+    } else {
+        String::new()
+    };
     Some(
-        Diagnostic::error(codes::PARSE, Span::DUMMY, format!("Node does not strip types from {ext}: it runs it as JavaScript, so this is not a file Zoni can compile for Node"))
+        Diagnostic::error(codes::PARSE, Span::DUMMY, format!("Node does not strip types from {ext}{link}: it runs it as JavaScript, so this is not a file Zoni can compile for Node"))
             .with_note("Node 26 strips types only from files named `.ts`, `.mts` or `.cts` (lowercase); rename the file"),
     )
 }
@@ -1217,6 +1253,8 @@ struct FnCx {
     strict: bool,
     /// The file is parsed with the module goal (`Lowerer::module`).
     module: bool,
+    /// `await` cannot be a name in the function (`Lowerer::await_reserved`).
+    await_reserved: bool,
     /// The file is an ES module (`Lowerer::esm`).
     esm: bool,
 }
@@ -1311,6 +1349,7 @@ fn new_cx(lw: &Lowerer, f: &FnLike, param_tys: &[Option<TsTy>], ret: Option<TsTy
         hoisted: f.hoisted,
         strict: lw.names_strict(f),
         module: lw.module,
+        await_reserved: lw.await_reserved(f.span),
         esm: lw.esm,
     };
     let mut params = vec![];
@@ -1366,6 +1405,7 @@ impl<'s> Lowerer<'s> {
             consts: HashMap::new(),
             module_names: HashSet::new(),
             module: true,
+            await_from: 0,
             strict_file: true,
             swc_strict_file: true,
             esm: true,
@@ -1375,6 +1415,7 @@ impl<'s> Lowerer<'s> {
     fn set_loading(&mut self, program: &ast::Program, loading: &Loading) {
         self.esm = loading.kind == ModuleKind::Esm;
         self.module = loading.module_goal;
+        self.await_from = loading.await_from;
         self.strict_file = self.esm || has_use_strict(&program.directives, &program.body);
         self.swc_strict_file = early::swc_use_strict(program.source_text, &program.directives, &program.body);
     }
@@ -1389,6 +1430,12 @@ impl<'s> Lowerer<'s> {
     /// it as strict mode code (`fn_strict`), or type stripping's parser
     /// reads it so (a first statement that starts with `"use strict"`, in
     /// the file or in `f`'s body; the module goal is `module`).
+    /// `await` cannot be a name in a top-level function at `span`
+    /// (`Loading::await_from`).
+    fn await_reserved(&self, span: oxc_span::Span) -> bool {
+        self.esm || span.start >= self.await_from
+    }
+
     fn names_strict(&self, f: &FnLike) -> bool {
         self.fn_strict(f)
             || self.swc_strict_file
@@ -1516,7 +1563,7 @@ impl<'s> Lowerer<'s> {
             let n = id.name.as_str();
             let problem = if !names.insert(n.to_string()) && unique {
                 Some(format!("the parameter `{n}` is declared twice"))
-            } else if reserved_binding(n, self.names_strict(f), self.module) {
+            } else if reserved_binding(n, self.names_strict(f), self.module, self.await_reserved(f.span)) {
                 Some(format!("a parameter cannot be named `{n}`"))
             } else {
                 None
@@ -2018,7 +2065,7 @@ impl<'s> Lowerer<'s> {
                 let var = d.kind == ast::VariableDeclarationKind::Var;
                 for decl in &d.declarations {
                     for name in self.declared_names(&decl.id) {
-                        let reserved = if var { reserved_binding(&name, cx.strict, cx.module) } else { reserved_lexical(&name, cx.strict, cx.module) };
+                        let reserved = if var { reserved_binding(&name, cx.strict, cx.module, cx.await_reserved) } else { reserved_lexical(&name, cx.strict, cx.module, cx.await_reserved) };
                         let twice = lexical.contains(&name) || (!var && vars.contains(&name));
                         if twice || reserved {
                             let m = if reserved {
@@ -2419,7 +2466,7 @@ impl<'s> Lowerer<'s> {
                         // `var` may repeat (it is rejected as unsupported).
                         let var = d.kind == ast::VariableDeclarationKind::Var;
                         let twice = !var && cx.scopes.last().unwrap().pending.contains(&name);
-                        let reserved = if var { reserved_binding(&name, cx.strict, cx.module) } else { reserved_lexical(&name, cx.strict, cx.module) };
+                        let reserved = if var { reserved_binding(&name, cx.strict, cx.module, cx.await_reserved) } else { reserved_lexical(&name, cx.strict, cx.module, cx.await_reserved) };
                         if twice || reserved {
                             let m = if reserved {
                                 format!("`{name}` cannot be declared {}", reserved_where(cx.esm, cx.module, cx.strict))
