@@ -108,6 +108,31 @@ fn diff_checks_cases() {
     let check = Command::new(bin).args(["check", "--json"]).arg(root().join("tests/conformance/ts_optional_entry.ts")).output().unwrap();
     assert!(check.status.success());
     assert!(String::from_utf8_lossy(&check.stdout).contains("\"code\":\"ZT0106\""));
+
+    // ZT0106 only for functions that are accepted.
+    let check = Command::new(bin).args(["check", "--json"]).arg(root().join("tests/diff/optional_rejected.ts")).output().unwrap();
+    let text = String::from_utf8_lossy(&check.stdout);
+    assert!(!check.status.success() && text.contains("\"code\":\"ZT0101\"") && !text.contains("ZT0106"), "{text}");
+
+    // `-` would read standard input while the case is checked.
+    let out = Command::new(bin)
+        .args(["diff", "--no-node"])
+        .arg(root().join("tests/diff/case_stdin.ts"))
+        .stdin(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("`-` (standard input) cannot be used in a case"), "{text}");
+}
+
+/// Every strict-mode reserved parameter name is an early error, not only
+/// the first one in the file.
+#[test]
+fn early_errors_are_each_reported() {
+    let out = Command::new(env!("CARGO_BIN_EXE_zoni")).args(["check", "--json"]).arg(root().join("tests/reject/early_reserved_params.ts")).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.matches("\"code\":\"ZT0001\"").count(), 5, "{text}");
 }
 
 #[test]

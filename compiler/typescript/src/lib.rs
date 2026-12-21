@@ -170,6 +170,9 @@ pub fn lower(file: &SourceFile) -> Lowered {
         diags.push(Diagnostic::error(codes::PARSE, span, format!("TypeScript syntax error: {}", d.message)));
     }
     let module = Module { name: file.name.clone(), ..Default::default() };
+    if diags.is_empty() {
+        diags = module_early_errors(&ret.program);
+    }
     if !diags.is_empty() {
         return Lowered { module, diagnostics: diags, skipped: vec![] };
     }
@@ -223,9 +226,8 @@ fn lower_functions(mut lw: Lowerer, mut module: Module, native: &[FnLike], skipp
         return Lowered { module, diagnostics: lw.diags, skipped };
     }
     for f in native {
-        if let Some(func) = lw.function(f) {
-            module.functions.push(func);
-        }
+        let Some(func) = lw.function(f) else { continue };
+        module.functions.push(func);
         // An argument that may be `undefined` has no command-line form, so
         // an executable cannot call this function directly.
         let maybe_undefined = lw.sigs.get(&f.name).is_some_and(|s| s.params.contains(&TsTy::NumberOrUndefined));
@@ -371,6 +373,106 @@ fn module_constants(program: &ast::Program) -> HashMap<String, ModuleConst> {
         }
         quiet &= declares_only(s);
     }
+    out
+}
+
+/// Names a module (strict mode code) cannot bind: `eval`, `arguments` and
+/// the words reserved in strict mode. Binding one is a `SyntaxError`.
+fn strict_reserved(name: &str) -> bool {
+    matches!(
+        name,
+        "eval" | "arguments" | "implements" | "interface" | "let" | "package" | "private" | "protected" | "public" | "static" | "yield" | "await"
+    )
+}
+
+fn early_error(span: oxc_span::Span, msg: String) -> Diagnostic {
+    Diagnostic::error(codes::PARSE, sp(span), format!("{msg} (a SyntaxError in JavaScript)"))
+        .with_note("JavaScript rejects the whole module when it is loaded")
+}
+
+/// The early errors of a module's top level that the parser does not
+/// report, and that make JavaScript reject the module: a name declared
+/// twice where one declaration is lexical (`let`, `const`, `class`, a
+/// function, an import), or a binding of a strict-mode reserved name.
+/// TypeScript-only declarations (types, overloads, `declare`, type-only
+/// imports) are erased and are not counted. Enums and namespaces are left
+/// out: type stripping does not run them at all.
+fn module_early_errors(program: &ast::Program) -> Vec<Diagnostic> {
+    let mut lexical: Vec<(String, oxc_span::Span)> = vec![];
+    let mut vars: Vec<(String, oxc_span::Span)> = vec![];
+    fn decl<'p>(d: &'p ast::Declaration, lexical: &mut Vec<(String, oxc_span::Span)>, vars: &mut Vec<(String, oxc_span::Span)>) {
+        use ast::Declaration as D;
+        match d {
+            D::VariableDeclaration(v) if !v.declare => {
+                let to = if v.kind == ast::VariableDeclarationKind::Var { vars } else { lexical };
+                for x in &v.declarations {
+                    for id in x.id.get_binding_identifiers() {
+                        to.push((id.name.as_str().to_string(), id.span));
+                    }
+                }
+            }
+            D::FunctionDeclaration(f) if !f.declare && f.body.is_some() => {
+                if let Some(id) = &f.id {
+                    lexical.push((id.name.as_str().to_string(), id.span));
+                }
+            }
+            D::ClassDeclaration(c) if !c.declare => {
+                if let Some(id) = &c.id {
+                    lexical.push((id.name.as_str().to_string(), id.span));
+                }
+            }
+            _ => {}
+        }
+    }
+    for s in &program.body {
+        match s {
+            Statement::ImportDeclaration(i) if i.import_kind != ast::ImportOrExportKind::Type => {
+                for spec in i.specifiers.iter().flatten() {
+                    let type_only = matches!(spec, ast::ImportDeclarationSpecifier::ImportSpecifier(x) if x.import_kind == ast::ImportOrExportKind::Type);
+                    if !type_only {
+                        lexical.push((spec.local().name.as_str().to_string(), spec.local().span));
+                    }
+                }
+            }
+            Statement::ExportDeclaration(e) => decl(&e.declaration, &mut lexical, &mut vars),
+            Statement::ExportDefaultDeclaration(e) => match &e.declaration {
+                ast::ExportDefaultDeclarationKind::FunctionDeclaration(f) if f.body.is_some() => {
+                    if let Some(id) = &f.id {
+                        lexical.push((id.name.as_str().to_string(), id.span));
+                    }
+                }
+                ast::ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        lexical.push((id.name.as_str().to_string(), id.span));
+                    }
+                }
+                _ => {}
+            },
+            other => {
+                if let Some(d) = other.as_declaration() {
+                    decl(d, &mut lexical, &mut vars);
+                }
+            }
+        }
+    }
+    let mut out = vec![];
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (name, span) in &lexical {
+        if !seen.insert(name) {
+            out.push(early_error(*span, format!("`{name}` is declared twice at the top level")));
+        }
+    }
+    for (name, span) in &vars {
+        if seen.contains(name.as_str()) {
+            out.push(early_error(*span, format!("`{name}` is declared with `var` and also as a `let`, `const`, `class`, function or import")));
+        }
+    }
+    for (name, span) in lexical.iter().chain(&vars) {
+        if strict_reserved(name) {
+            out.push(early_error(*span, format!("`{name}` cannot be declared in a module")));
+        }
+    }
+    out.sort_by_key(|d| (d.span.lo, d.span.hi));
     out
 }
 
@@ -769,6 +871,25 @@ impl<'s> Lowerer<'s> {
         }
         let mut params = vec![];
         let mut required = 0;
+        // Duplicate and reserved parameter names are early errors in
+        // strict mode code, which every module is.
+        let mut names: HashSet<String> = HashSet::new();
+        let rest_ids = f.params.rest.iter().flat_map(|r| r.rest.argument.get_binding_identifiers());
+        for id in f.params.items.iter().flat_map(|p| p.pattern.get_binding_identifiers()).chain(rest_ids) {
+            let n = id.name.as_str();
+            let problem = if !names.insert(n.to_string()) {
+                Some(format!("the parameter `{n}` is declared twice"))
+            } else if strict_reserved(n) {
+                Some(format!("a parameter cannot be named `{n}`"))
+            } else {
+                None
+            };
+            if let Some(m) = problem {
+                self.diags.push(early_error(id.span, m));
+                self.key("a JavaScript early error (`SyntaxError`)", "");
+                fail!();
+            }
+        }
         for (i, p) in f.params.items.iter().enumerate() {
             let mut this_ok = true;
             // `x?: number` and `x = d` (`x: number = d`) take `undefined`
@@ -1255,6 +1376,16 @@ impl<'s> Lowerer<'s> {
             if let Statement::VariableDeclaration(d) = s {
                 for decl in &d.declarations {
                     for name in self.declared_names(&decl.id) {
+                        if scope.pending.contains(&name) || strict_reserved(&name) {
+                            let m = if strict_reserved(&name) {
+                                format!("`{name}` cannot be declared in strict mode code")
+                            } else {
+                                format!("`{name}` is declared twice in this block")
+                            };
+                            self.diags.push(early_error(decl.span, m));
+                            self.key("a JavaScript early error (`SyntaxError`)", "");
+                            redeclared = true;
+                        }
                         let params = &cx.scopes[0];
                         if body && (params.names.contains_key(&name) || params.pending.contains(&name) || params.poisoned.contains(&name)) {
                             self.err(codes::PARSE, decl.span, format!("`{name}` is already declared as a parameter (a SyntaxError in JavaScript)"));
@@ -1635,7 +1766,21 @@ impl<'s> Lowerer<'s> {
             Some(ast::ForStatementInit::VariableDeclaration(d)) => {
                 for decl in &d.declarations {
                     if let ast::BindingPattern::BindingIdentifier(id) = &decl.id {
-                        cx.scopes.last_mut().unwrap().pending.insert(id.name.as_str().to_string());
+                        let name = id.name.as_str().to_string();
+                        if cx.scopes.last().unwrap().pending.contains(&name) || strict_reserved(&name) {
+                            let m = if strict_reserved(&name) {
+                                format!("`{name}` cannot be declared in strict mode code")
+                            } else {
+                                format!("`{name}` is declared twice in this loop head")
+                            };
+                            self.diags.push(early_error(decl.span, m));
+                            self.key("a JavaScript early error (`SyntaxError`)", "");
+                            if !self.collect {
+                                return None;
+                            }
+                            ok = false;
+                        }
+                        cx.scopes.last_mut().unwrap().pending.insert(name);
                     }
                 }
                 match self.var_decl(cx, d) {

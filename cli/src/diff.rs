@@ -192,10 +192,21 @@ pub fn check_cases(m: &Module, cases: &[Case]) -> Result<(), String> {
             return Err(format!("`@case {}`: `{}` takes {} arguments, but the case gives {}", c.function, c.function, tys.len(), c.args.len()));
         }
         for (t, a) in tys.iter().zip(&c.args) {
-            crate::parse_arg(t, a).map_err(|e| format!("`@case {}`: {e}", c.function))?;
+            check_arg(t, a).map_err(|e| format!("`@case {}`: {e}", c.function))?;
         }
     }
     Ok(())
+}
+
+/// Check an argument without reading anything: `parse_arg` reads stdin for
+/// `-` and a file for `@file`. Standard input is not an argument a case
+/// can give (the engines would each need it, and Node reads `-` as NaN).
+fn check_arg(t: &Ty, a: &str) -> Result<(), String> {
+    match t {
+        Ty::Slice(_) if a == "-" => Err("`-` (standard input) cannot be used in a case".into()),
+        Ty::Slice(e) if **e == Ty::Int(IntTy::U8) && a.starts_with('@') => Ok(()),
+        _ => crate::parse_arg(t, a).map(|_| ()),
+    }
 }
 
 /// Generate cases for every exported native function.

@@ -26,7 +26,7 @@ use oxc_span::{GetSpan, SourceType};
 use zoni_core::ir::{FnId, Module};
 use zoni_core::{Diagnostic, SourceFile, Span};
 
-use crate::{FnBody, FnLike, Lowered, Lowerer, codes, lower_functions, module_constants, module_value_names, sp};
+use crate::{FnBody, FnLike, Lowered, Lowerer, codes, lower_functions, module_constants, module_early_errors, module_value_names, sp};
 
 /// A function-like declaration that `zoni analyze` treats as native.
 #[derive(Clone, Debug)]
@@ -323,6 +323,10 @@ pub fn analyze_file(file: &SourceFile) -> FileAnalysis {
     if let Some(d) = ret.diagnostics.first() {
         let span = d.labels.first().map(|l| Span::new(l.offset() as u32, (l.offset() + l.len()) as u32)).unwrap_or_default();
         let diag = Diagnostic::error(codes::PARSE, span, format!("TypeScript syntax error: {}", d.message));
+        return FileAnalysis { syntax_error: Some(diag), ..Default::default() };
+    }
+    // An early error rejects the whole module, as a syntax error does.
+    if let Some(diag) = module_early_errors(&ret.program).into_iter().next() {
         return FileAnalysis { syntax_error: Some(diag), ..Default::default() };
     }
     let c = collect(&ret.program, file);

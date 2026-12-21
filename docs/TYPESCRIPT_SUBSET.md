@@ -72,7 +72,7 @@ Otherwise the read is rejected (`ZT0201`).
 
 ## Optional and default parameters
 
-`x?: number` (also `x?: number | undefined`) is a `number | undefined` parameter. `x = d` or `x: number = d` takes `d`, which must be a `number`, whenever the argument is `undefined`, whether it was left out or passed explicitly. Defaults are evaluated left to right on entry, only when needed, with the earlier parameters in scope; reading a later parameter is a temporal dead zone error (`ZT0203`). A native caller may leave out trailing optional and default arguments; each missing one is `undefined`. Defaults of other types are rejected, and so are `requires`/`ensures` clauses on a function with a default parameter, since a clause speaks of the arguments before the defaults apply. A `number | undefined` parameter has no command-line form, so an exported function with one is not an entry point of an executable: `zoni check` warns (`ZT0106`), `zoni build` leaves it out, and `zoni diff` tests it only through other exported functions (a `// @case` line for it is an error).
+`x?: number` (also `x?: number | undefined`) is a `number | undefined` parameter. `x = d` or `x: number = d` takes `d`, which must be a `number`, whenever the argument is `undefined`, whether it was left out or passed explicitly. Defaults are evaluated left to right on entry, only when needed, with the earlier parameters in scope; reading a later parameter is a temporal dead zone error (`ZT0203`). A native caller may leave out trailing optional and default arguments; each missing one is `undefined`. Defaults of other types are rejected, and so are `requires`/`ensures` clauses on a function with a default parameter, since a clause speaks of the arguments before the defaults apply. A `number | undefined` parameter has no command-line form, so an exported function with one is not an entry point of an executable: `zoni check` warns (`ZT0106`), `zoni build` leaves it out, and `zoni diff` tests it only through other exported functions (a `// @case` line for it is an error). A `// @case` line cannot pass standard input (`-`) as an argument; `hex:..` and `@file` can be used for a `Uint8Array`.
 
 ## Proofs
 
@@ -85,6 +85,17 @@ The encoding keeps a value that is provably an exact integer (|v| ≤ 2^53, neve
 Using a `let`/`const` before its declaration in the same block is a `ReferenceError` in JavaScript. Zoni rejects it statically (`ZT0203`) instead of resolving the name to an outer binding. The same holds for a parameter read by an earlier parameter's default.
 
 Any local, parameter or top-level declaration hides the global of the same name, including while it is in its temporal dead zone: with `const Math = 5` later in the block, or a parameter `Math` after the default being evaluated, `Math.abs(x)` is a TDZ error, never the builtin. Likewise a local or parameter hides a native function of the same name, so `g(g)` with a parameter `g` is a call of a number, which is rejected. A `let` or `const` in the function body that reuses a parameter's name is a JavaScript `SyntaxError`, and is rejected (`ZT0001`).
+
+## Early errors
+
+Modules are strict code, and JavaScript rejects a whole module that contains an early error before running any of it. Zoni reports these as `ZT0001`:
+
+- two parameters with the same name, including with defaults (`f(x: number, x = 1)`);
+- a name declared twice with `let` or `const` in one block or one `for` head;
+- at the top level, a name declared twice among `let`, `const`, `class`, function declarations and imports, or declared with `var` and also with one of those (`function g() {}` and `var g = 3`);
+- a parameter or binding named `eval`, `arguments`, `implements`, `interface`, `let`, `package`, `private`, `protected`, `public`, `static`, `yield` or `await`.
+
+Function overloads, `var` declared twice, and shadowing in an inner block or a loop body are valid and accepted (`tests/conformance/ts_early_ok.ts`). The top-level checks cover every file; the checks on parameters, blocks and `for` heads cover native functions, the only code Zoni compiles. They are targeted checks, not the full set of ECMAScript early errors: the rest are reported only where the parser reports them (`tests/reject/early_*.ts`).
 
 ## Boundary
 

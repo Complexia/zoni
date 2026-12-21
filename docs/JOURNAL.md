@@ -657,4 +657,17 @@ The corpus scoreboard is byte-identical after these fixes, and so is the output 
 
 **Lesson.** Both new defects were the TDZ again, at a finer grain than the rule had been written for: declarators within a statement, and parameters within a parameter list. A rule about "before" has to name the unit of evaluation it orders.
 
-**Open.** The fixes themselves have not been reviewed again.
+**Re-review.** The fixes above passed an independent re-review. It listed four more older defects, fixed in a follow-up.
+
+**Follow-up: early errors and `zoni diff` cases.**
+
+| Finding | Fix |
+| --- | --- |
+| (older) Duplicate parameters, `f(x: number, x: number)` and `f(x: number, x = 1)`, a `SyntaxError` in a module, were accepted. The second `x` won | Rejected with ZT0001 (`tests/reject/early_dup_param.ts`, `early_dup_default_param.ts`) |
+| (older) Other early errors were accepted and compiled to code that returns a value where JavaScript refuses to load the module: `let y = 1; let y = 2` in one block or `for` head; a parameter or `const` named `eval` or `arguments`; parameters named `yield`, `static`, `implements`, `let` or `package`; `function g() {}` and then `var g = 3` at the top level | ZT0001 for each, with the note that JavaScript rejects the whole module. A top-level early error rejects the file, as a syntax error does, in `check` and in `analyze` (`early_dup_let.ts`, `early_dup_for_head.ts`, `early_eval_param.ts`, `early_arguments_const.ts`, `early_reserved_params.ts` with one error for each of its five functions, `early_top_level_var.ts`, `early_import_dup.ts`, `early_reserved_top_level.ts`). Valid near misses are accepted and agree on every engine: shadowing a parameter in an inner block or a loop body, overloads, a parameter named like a function, `var` declared twice (`tests/conformance/ts_early_ok.ts`) |
+| (older) `zoni diff` read standard input while checking a `// @case f -` line, and would read a file for `@file`, before running anything | Cases are checked without reading anything. `-` is rejected, since each engine would need the same input; `@file` is read only when the case runs (`tests/diff/case_stdin.ts`) |
+| ZT0106 (no entry point) was also reported for functions that were rejected anyway | Reported only for accepted functions (`tests/diff/optional_rejected.ts`) |
+
+The preferred fix was oxc's semantic checker (`oxc_semantic`), which reports all of ECMAScript's early errors. It is not in the offline cargo registry, and fetching it is outside this work's network rule. The checks are therefore targeted: the top level of every file, and the parameters, blocks and `for` heads of native functions, the only code Zoni compiles. Other early errors are reported only where the parser reports them. To check that nothing Node accepts is rejected, every repro and new rejection test was run in Node, which throws a `SyntaxError` on each. The output of `check`, `core` and `verify` is byte-identical to the base binary for all 183 earlier tests, examples, benchmarks and `.zn` files. The corpus scoreboard is byte-identical, and with `--include-tests` (2206 files) no file has an early error, before or after.
+
+**Open.** The follow-up has not been reviewed. Replacing the targeted checks with `oxc_semantic` remains worthwhile once it can be vendored.

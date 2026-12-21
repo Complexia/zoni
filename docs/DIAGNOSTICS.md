@@ -6,7 +6,7 @@ Every diagnostic has a stable code, a primary location, and optional notes, help
 
 | Code | Meaning |
 | --- | --- |
-| ZT0001 | TypeScript syntax error |
+| ZT0001 | TypeScript syntax error, or a JavaScript early error (a `SyntaxError` when the module is loaded): a duplicate parameter, a name declared twice with `let`/`const`/`class`/function/import in one scope, a top-level `var` clashing with one of those, or a binding named `eval`, `arguments` or a strict-mode reserved word |
 | ZT0101 | A construct outside the native subset |
 | ZT0102 | Missing type annotation on a parameter, or a missing return type annotation where the return type cannot be inferred within the subset (or depends on itself through calls) |
 | ZT0103 | `let`/`const` without an initializer |
