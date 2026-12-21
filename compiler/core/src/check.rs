@@ -13,6 +13,37 @@ pub fn check_module(m: &Module) -> Vec<Diagnostic> {
         let mut c = Checker { m, f, fn_id: i as FnId, diags: &mut diags, loop_depth: 0, bound: vec![false; f.locals.len()] };
         c.function();
     }
+    // Termination measures are integers, and the functions of one recursive
+    // cycle compare theirs lexicographically, so they must have one length.
+    let (comp, _) = crate::ir::call_sccs(m);
+    let mut len_of: std::collections::HashMap<usize, (usize, &str)> = Default::default();
+    for (i, f) in m.functions.iter().enumerate() {
+        let mut measures: Vec<&Expr> = f.contract.decreases.iter().collect();
+        crate::ir::walk_block_stmts(&f.body, &mut |s| {
+            if let StmtKind::While { dec, .. } = &s.kind {
+                measures.extend(dec.iter());
+            }
+        });
+        for d in measures {
+            if !d.ty.is_int() {
+                diags.push(Diagnostic::error("ZC0001", d.span, format!("invalid Core in `{}`: a `decreases` measure must be an integer, not {}", f.name, d.ty)));
+            }
+        }
+        if f.contract.decreases.is_empty() {
+            continue;
+        }
+        match len_of.get(&comp[i]) {
+            Some(&(n, g)) if n != f.contract.decreases.len() => diags.push(Diagnostic::error(
+                "ZC0001",
+                f.span,
+                format!("invalid Core in `{}`: its `decreases` has {} clause(s) but `{g}`, in the same recursive cycle, has {n}", f.name, f.contract.decreases.len()),
+            )),
+            Some(_) => {}
+            None => {
+                len_of.insert(comp[i], (f.contract.decreases.len(), f.name.as_str()));
+            }
+        }
+    }
     diags
 }
 

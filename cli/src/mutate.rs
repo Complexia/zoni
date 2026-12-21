@@ -607,8 +607,8 @@ pub fn candidates(m: &Module, f: &Function, source: &dyn Fn(Span) -> Option<Stri
                 let neg = Stmt { kind: StmtKind::If { cond: not(cond.clone()), then_: then_.clone(), else_: else_.clone() }, span: s.span };
                 push(Family::Condition, format!("`if {}` with its condition negated", pe(cond)), s.span, vec![Edit::Stmt(k, vec![neg])]);
             }
-            StmtKind::While { cond, body, step, inv } => {
-                let w = |cond: Expr, body: Block, step: Block| Stmt { kind: StmtKind::While { cond, body, step, inv: inv.clone() }, span: s.span };
+            StmtKind::While { cond, body, step, inv, dec } => {
+                let w = |cond: Expr, body: Block, step: Block| Stmt { kind: StmtKind::While { cond, body, step, inv: inv.clone(), dec: dec.clone() }, span: s.span };
                 // `while c`, or a `.zn` `for` loop's header.
                 let head = match source(s.span) {
                     Some(t) if t.starts_with("for ") => t.split(" invariant ").next().unwrap_or(&t).split(" {").next().unwrap_or(&t).to_string(),

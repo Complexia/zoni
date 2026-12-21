@@ -652,7 +652,7 @@ fn proved_trap_free(module: &zoni_core::Module) -> std::collections::BTreeSet<u3
     // it qualifies (each proved the `requires` at its calls).
     for (i, p) in proofs.iter().enumerate() {
         let f = &module.functions[i];
-        if p.all_proved() && (f.contract.requires.is_empty() || !f.exported) {
+        if p.proved_except_termination() && (f.contract.requires.is_empty() || !f.exported) {
             out.insert(i as u32);
         }
     }
@@ -1257,7 +1257,7 @@ fn prove_details(m: &zoni_core::Module, opts: &zoni_prove::Options) -> (Vec<zoni
         .iter()
         .zip(safe)
         .map(|(p, safe)| {
-            let contract: Vec<_> = p.obligations.iter().filter(|o| !o.kind.is_trap()).collect();
+            let contract: Vec<_> = p.obligations.iter().filter(|o| o.kind.is_contract()).collect();
             zoni_verify::report::ProofSummary {
                 name: p.name.clone(),
                 no_traps: if p.unsupported.is_some() { None } else { Some(safe) },
@@ -1294,6 +1294,7 @@ fn prove_text(src: &SourceFile, p: &zoni_prove::FnProof) -> String {
             // well-definedness obligations is not proved.
             Status::Proved if undefined_somewhere(p, o) => ("proved ", "\n           only where the clause is defined: a well-definedness obligation for it is not proved".to_string()),
             Status::Proved => ("proved ", String::new()),
+            Status::Unknown if zoni_prove::opaque_kind(&o.kind) => ("UNKNOWN", " not encoded".to_string()),
             Status::Unknown => ("UNKNOWN", " solver gave up".to_string()),
             Status::Refuted { args, replay } => {
                 let at = replay.at.map(|s| format!(" (line {})", src.line_col(s.lo).0)).unwrap_or_default();

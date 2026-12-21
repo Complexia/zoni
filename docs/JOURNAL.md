@@ -858,3 +858,76 @@ Smaller fixes: the trusted base names the C compiler that was used. The trap-fre
 - The TypeScript → Core translation is tested, not proved, and the evidence lists it as trusted.
 - On the proved Rattle path, a contract left out of an `.internal` clone does not appear in the evidence: only the Core name is looked up.
 - `strict_builds` returns early, and passes, when Z3 or Clang is missing, as the other tool-dependent tests do. It prints "skipping". Reports from full runs count those lines.
+
+## 2026-12-21 · E29: Termination measures
+
+**Problem.** Build evidence (E27) separated partial correctness from termination, but it could establish termination only for code without loops or recursion. Every loop got "only partial correctness is claimed", even a loop as simple as a countdown. A proved `ensures` on a function that may never return says little.
+
+**Built.**
+- **Syntax.** `.zn` accepts `decreases e1, e2, ..` on `while` loops (next to `invariant`) and on functions. The clauses are integer expressions, under contract semantics (mathematical integers), compared lexicographically. A `for` loop gets the implicit measure `end - i`, which the prover checks like a written one.
+- **Core and checks.** Core carries `While.dec` and `Contract.decreases`, plus `decreases_stated`, which records whether the source wrote any measure (implicit ones do not count). `zoni_core::ir::call_sccs` computes the call graph's cycles (Tarjan). The Core checker requires integer measures, and one length across a recursive cycle.
+- **Proof obligations** (`compiler/prove`). Both kinds are termination obligations, kept apart from trap and partial-correctness obligations:
+  - **`Decreases`** for loops. At each back edge, the measure at the start of the iteration (taken after the invariants are assumed, before the condition is evaluated) is non-negative, and the measure now is lexicographically smaller.
+  - **`DecreasesCall`** for a call within a recursive cycle, inlined or not. The callee's measure on its arguments is smaller than the caller's measure on entry, which is non-negative.
+
+  Well-definedness of a measure is not an obligation. Any total reading of its clauses is a valid measure, and compiled code never evaluates it.
+- **Interpreter.** `zoni run --contracts` checks both kinds at run time and traps with "termination measure did not decrease". A refuted termination obligation is therefore replayed like every other refutation.
+- **What counts as termination** (`strict::terminates`). A function terminates if it, and every function it can reach, are each fine on their own:
+  - every loop has a measure;
+  - a function in a recursive cycle has a measure;
+  - Z3 proved every termination obligation.
+
+  A measure proof may assume loop invariants, callee preconditions and assumed callee contracts. So wherever a measure is involved, here or in any function reachable from here, those must be established too. Loop-free, non-recursive code still terminates structurally.
+- **Strict builds.** A stated measure is a requested guarantee: `--strict` fails unless termination is established, and it names the reason. Termination means every call that meets the `requires` ends, by returning or by trapping, without relying on the call-depth limit. Measures are proved on the source's Core. Number lowering drops them from the lowered code, and Rattle is not asked to prove termination.
+
+**Results.**
+- `tests/strict/terminates.zn` passes strict, with termination "proved" for every function. It covers a countdown, `gcd` by recursion, a lexicographic pair, mutual recursion with one measure, a `for` loop without a written measure, and a loop whose measure relies on a callee's established `ensures`.
+- `tests/strict/terminates_fails.zn` fails with exactly 7 named failures:
+  - `spin`: a measure that does not decrease. It is unproved, not refuted, because without an invariant the loop variable is unconstrained at the head, and the model's input does not fail.
+  - `same`: refuted, and replayed by the interpreter.
+  - `skip`: the measure relies on a refuted invariant.
+  - `uses_grow`: the measure relies on a refuted callee contract.
+  - `ping`: a measured function in a cycle with an unmeasured one.
+  - The remaining two failures are the refuted invariant and the refuted contract themselves.
+- `tests/reject/zn_decreases_bool.zn` rejects a boolean measure (ZN0102).
+
+**Trust.** Unchanged in kind: termination is proved on Core by Z3, under the same encoding as the other proofs (TRUST.md). It says nothing about resource exhaustion, and the call-depth trap is a trap, not non-termination.
+
+**Open.**
+- TypeScript has no `decreases` syntax yet. Its loops get "not established" unless they are loop-free.
+- Measures over `number` (exact-integer `f64`) are not supported.
+- A loop measure could often be inferred from the loop's condition and the range analysis's facts (`n - i` for `i < n` with `i` increasing).
+
+**Review (ninth adversarial review).** Fix first. Three confirmed defects, each with a regression test:
+- **The loop measure was taken after the condition.** A condition with side effects (a call that changes an in-out argument) could move the measure, so a loop that never ends was "proved" to terminate. The prover and the interpreter now take the measure before the condition. `tests/strict/terminates_review.zn` `cond` is refuted.
+- **Relied obligations were checked only for direct callees.** A measured function whose callee's callee had a refuted precondition still counted as terminating. The check is now transitive. Also, a function with no contract at all had unproved callee preconditions ignored by `--strict`; it now fails with "precondition N of `h` is refuted". `f` in the same file.
+- **A call in a contract clause assumed the callee's `ensures`.** This defect is older than measures. In an invariant, measure or `ensures`, a call to a function that never returns made its vacuous `ensures` available, so the invariant became `false` and every obligation after it was "proved". The C build then omitted a bounds check that can fail. `tests/soundness/contract_call_vacuity.zn` segfaulted before the fix. A call in a contract clause is now inlined only if the callee is loop-free and not recursive (`zoni_core::ir::loop_free`), which means it returns or traps. Otherwise it is an unknown value. Its preconditions are obligations either way. The executable now traps with "index out of bounds", and a conformance test checks that. `vac` in `terminates_review.zn` is "unproved".
+
+**Re-review (tenth adversarial review).** No false termination claim and no false trap proof. Three regressions from the contract-call change were confirmed. Each let an `ensures` be reported proved while `zoni run --contracts` fails it. Each has a case in `tests/soundness/contract_call_callees.zn`:
+- **A callee that is not followed** (loops, recursion, depth) skipped its own `requires`. Now its preconditions are obligations, except where evaluating them would recurse.
+- **Traps inside such a callee were no longer checked.** A clause call that is not followed now carries an obligation "the call to `g` returns without failing". It is never sent to Z3 and stays unknown ("not encoded"). So a clause calling a function with a loop is never proved well-defined, and its `ensures` reads "only where the clause is defined". That is weaker than before the change, whose proofs for such calls could be vacuous.
+- **The interpreter ran a callee called from a clause with contract arithmetic,** while the prover assumed its machine-typed result. Callees now run with machine arithmetic in the interpreter too, as the prover inlines them.
+
+The review also found older crashes, now fixed:
+- A `requires` that calls its own function (directly or through another) overflowed the prover's stack. A callee's preconditions are now evaluated with the callee on the prover's stack, so the nested call is opaque.
+- Replaying a counterexample that recurses to the call-depth limit overflowed a prover thread's 2 MiB stack (`zoni verify`, `build --strict`). Prover threads now get 1 GiB, as the main thread does.
+
+A check of those fixes found two more defects, both older than E29:
+- **A clause call past the inlining depth got a value in its type's range.** Clause arithmetic is mathematical, so `h(x + 1)` with `fn h(y: u8) -> u8 { y }` is 256. Five frames down, a callee's assumed `ensures h(x + 1) > 255` therefore became false, the rest of the caller was "proved", and the C build segfaulted on an omitted bounds check. A value standing in for a call in a clause is no longer assumed to fit its type.
+- **A constant right shift in a clause wrapped its operand.** It went through bit-vectors, which wrap an out-of-range value: `(x + 1) >> 1` was 0 for `x == 255`, where the interpreter computes 128. In clauses, and in callees inlined from them, right shifts (`>>` and `wrapping_shr`) are now floor division. Left shifts and bitwise operators keep the bit-vector form, because their low bits depend only on the operands' low bits, as in the interpreter.
+
+Both are cases in `tests/soundness/contract_call_callees.zn`.
+
+A third check found the same kind of mismatch in three more operations, also older than E29. The first again ended in a false trap-freedom claim:
+- **`as f64` trusted the integer's type.** For types up to 32 bits, the prover encodes the conversion as an exact integer with the type's bounds. In a clause the value can be out of range, for example 2^60 + 1 as a `u32`, and the interpreter rounds it. Past the inlining depth, the same clause read a fresh float instead, and both bounds rounded to one double. The callee's `ensures` became contradictory in the caller. `zoni verify` and `--strict` then claimed `panics never` for a function that always traps (`tests/strict/clause_numbers.zn`). In clauses, and in callees inlined from them, the exact form now carries an `Exact` obligation (|v| ≤ 2^53), and its bounds are ±2^53 rather than the type's. So the callee's contract is no longer established. One exception: a converted element read (`xs[i]`, `js_index`) keeps its type's bounds. Every read already assumes its element is in range, and Core has no way to store an out-of-range element. Without the exception, `tests/soundness/ts_loops.ts` `indexOf` lost its proof.
+- **A negative `wrapping_shl` amount** (possible only in a clause): the interpreter used `%`, the prover a Euclidean remainder. Both use the Euclidean remainder now.
+- **A sub-slice's start** was not required to be non-negative. Below zero is possible only in a clause, and the interpreter traps there.
+
+Each is a case in `tests/soundness/contract_call_callees.zn`. The reviewer also checked these against the interpreter, on out-of-range values, and found them to agree:
+- arithmetic, division and remainder;
+- bitwise operators and `<<`;
+- wrapping and saturating arithmetic;
+- integer casts and `f64` → integer;
+- indexing, `unwrap` and comparisons.
+
+Also changed: an interpreter measure whose evaluation traps is skipped rather than reported, matching the prover (well-definedness is not an obligation). `FnProof::all_proved` now includes termination obligations. Trap proofs use `proved_except_termination`, because a trap proof does not depend on termination.

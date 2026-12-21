@@ -52,11 +52,45 @@ pub enum ObKind {
     /// A `number` the proof tracks as an integer stays exact (|v| <= 2^53).
     /// Not a run-time failure: a precondition of the encoding.
     Exact,
+    /// A loop's `decreases` measure is non-negative and gets smaller on
+    /// every iteration (termination, not partial correctness).
+    Decreases,
+    /// A call within a recursive cycle makes the callee's `decreases`
+    /// measure smaller than the caller's (termination).
+    DecreasesCall(String),
+    /// A contract clause calls a function whose body has a loop or
+    /// recursion (or lies past the inlining depth). The prover does not
+    /// follow such a body in a clause, so it cannot show the call returns
+    /// without trapping: never proved, never refuted.
+    Opaque(String),
+}
+
+/// An element read, whose value the encoding assumes is in its type's range
+/// wherever it is read.
+fn elem_read(e: &Expr) -> bool {
+    matches!(e.kind, ExprKind::Index(..) | ExprKind::Get(..) | ExprKind::Intrinsic(Intrinsic::JsIndex, _))
+}
+
+/// Whether the obligation is an `Opaque` call, possibly inside clauses.
+pub fn opaque_kind(k: &ObKind) -> bool {
+    match k {
+        ObKind::Opaque(_) => true,
+        ObKind::WellDefined(k) => opaque_kind(k),
+        _ => false,
+    }
 }
 
 impl ObKind {
     pub fn is_trap(&self) -> bool {
-        !matches!(self, ObKind::CalleeRequires(..) | ObKind::InvariantEntry | ObKind::InvariantPreserved | ObKind::Ensures(_) | ObKind::Implied(_) | ObKind::WellDefined(_) | ObKind::Exact)
+        !matches!(self, ObKind::CalleeRequires(..) | ObKind::Opaque(_) | ObKind::InvariantEntry | ObKind::InvariantPreserved | ObKind::Ensures(_) | ObKind::Implied(_) | ObKind::WellDefined(_) | ObKind::Exact) && !self.is_termination()
+    }
+    /// An obligation of a termination proof.
+    pub fn is_termination(&self) -> bool {
+        matches!(self, ObKind::Decreases | ObKind::DecreasesCall(_))
+    }
+    /// An obligation of partial correctness: neither a trap nor termination.
+    pub fn is_contract(&self) -> bool {
+        !self.is_trap() && !self.is_termination()
     }
     pub fn describe(&self) -> String {
         match self {
@@ -74,6 +108,9 @@ impl ObKind {
             ObKind::Implied(what) => format!("{what} (implied)"),
             ObKind::WellDefined(k) => format!("the clause is well-defined: {}", k.describe()),
             ObKind::Exact => "the number stays an exact integer (|v| <= 2^53)".into(),
+            ObKind::Decreases => "the loop's `decreases` measure is non-negative and decreases".into(),
+            ObKind::DecreasesCall(g) => format!("the recursive call makes `{g}`'s `decreases` measure smaller"),
+            ObKind::Opaque(g) => format!("the call to `{g}` returns without failing (not followed in a clause: `{g}` has a loop, recursion, or lies past the inlining depth)"),
         }
     }
 }
@@ -118,13 +155,22 @@ impl FnProof {
     /// No trap is reachable. Trap proofs assume loop invariants and callee
     /// postconditions, so those (and callee preconditions) must hold too.
     pub fn traps_proved(&self) -> bool {
-        self.unsupported.is_none() && self.obligations.iter().filter(|o| !matches!(o.kind, ObKind::Ensures(_) | ObKind::Implied(_))).all(|o| o.status == Status::Proved)
+        self.unsupported.is_none() && self.obligations.iter().filter(|o| !matches!(o.kind, ObKind::Ensures(_) | ObKind::Implied(_)) && !o.kind.is_termination()).all(|o| o.status == Status::Proved)
     }
     pub fn ensures_proved(&self) -> bool {
-        self.unsupported.is_none() && self.obligations.iter().filter(|o| !o.kind.is_trap()).all(|o| o.status == Status::Proved)
+        self.unsupported.is_none() && self.obligations.iter().filter(|o| o.kind.is_contract()).all(|o| o.status == Status::Proved)
     }
     pub fn all_proved(&self) -> bool {
         self.unsupported.is_none() && !self.vacuous && self.obligations.iter().all(|o| o.status == Status::Proved)
+    }
+    /// Every obligation except termination: what a trap proof that removes
+    /// run-time checks relies on.
+    pub fn proved_except_termination(&self) -> bool {
+        self.unsupported.is_none() && !self.vacuous && self.obligations.iter().filter(|o| !o.kind.is_termination()).all(|o| o.status == Status::Proved)
+    }
+    /// Every termination obligation (loop and recursion measures).
+    pub fn termination_proved(&self) -> bool {
+        self.unsupported.is_none() && !self.vacuous && self.obligations.iter().filter(|o| o.kind.is_termination()).all(|o| o.status == Status::Proved)
     }
 }
 
@@ -160,14 +206,16 @@ pub fn prove_module(m: &Module, opts: &Options) -> Vec<FnProof> {
     let done: std::sync::Mutex<Vec<Option<FnProof>>> = std::sync::Mutex::new((0..n).map(|_| None).collect());
     std::thread::scope(|sc| {
         for _ in 0..workers {
-            sc.spawn(|| loop {
+            // Replaying a counterexample runs the interpreter, which can
+            // recurse to the call-depth limit: give it the main thread's stack.
+            std::thread::Builder::new().stack_size(1 << 30).spawn_scoped(sc, || loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if i >= n {
                     return;
                 }
                 let p = prove_function(m, i as FnId, opts);
                 done.lock().unwrap()[i] = Some(p);
-            });
+            }).expect("start a prover thread");
         }
     });
     done.into_inner().unwrap().into_iter().map(|p| p.expect("every function proved")).collect()
@@ -177,7 +225,9 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
     let f = &m.functions[fid as usize];
     SHAPE_ERROR.with(|s| s.set(false));
     let mut proof = FnProof { name: f.name.clone(), span: f.span, unsupported: None, vacuous: false, obligations: vec![], assumed: vec![] };
-    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new(), float_exact: false };
+    let sccs = zoni_core::ir::call_sccs(m).0;
+    let loop_free = zoni_core::ir::loop_free(m);
+    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new(), float_exact: false, sccs, loop_free, contract_depth: 0 };
     // Parameters.
     let mut env: Env = vec![None; f.locals.len()];
     let mut param_vals = vec![];
@@ -261,6 +311,10 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
     let mut stop_at = None;
     for (i, ob) in obs.iter_mut().enumerate() {
         if opts.early_exit.as_ref().is_some_and(|known| known.iter().any(|(k, s, v)| *k == ob.kind && *s == ob.span && *v == ob.via)) {
+            continue;
+        }
+        if !proof.vacuous && opaque_kind(&ob.kind) {
+            // Never sent to Z3: the clause's call is not encoded.
             continue;
         }
         if proof.vacuous || slicer.conjunct_of(&ob.cond, &ob.reach) {
@@ -683,9 +737,45 @@ struct Cx<'m> {
     /// 2^53 is computed in floating point there: its exactness obligation
     /// would otherwise be dropped with the clause's other obligations.
     float_exact: bool,
+    /// Call-graph components (`zoni_core::ir::call_sccs`), for `decreases`.
+    sccs: Vec<usize>,
+    /// `zoni_core::ir::loop_free`: calls that always return or trap.
+    loop_free: Vec<bool>,
+    /// Above zero while a contract clause, invariant or measure is
+    /// evaluated. Those are never executed, so a call in one cannot assume
+    /// the callee's `ensures`: for a callee that never returns (or always
+    /// traps) it holds vacuously, and assuming it would make everything
+    /// after it vacuous too.
+    contract_depth: u32,
+}
+
+/// `after <lex before`, with `before` non-negative: a termination measure
+/// got smaller in a well-founded order.
+fn measure_lt(before: &[String], after: &[String]) -> String {
+    if before.is_empty() || before.len() != after.len() {
+        return "false".into();
+    }
+    let mut lt = "false".to_string();
+    for k in (0..before.len()).rev() {
+        lt = format!("(or (< {a} {b}) (and (= {a} {b}) {lt}))", a = after[k], b = before[k]);
+    }
+    let nonneg: Vec<String> = before.iter().map(|b| format!("(>= {b} 0)")).collect();
+    format!("(and {} {lt})", nonneg.join(" "))
 }
 
 impl<'m> Cx<'m> {
+    /// A termination measure's value: each clause as an integer term. Its
+    /// well-definedness is not an obligation: any total reading of the
+    /// clauses is a valid measure, and the compiled code never evaluates it.
+    fn measure(&mut self, fr: &mut Frame, dec: &[Expr], reach: &str) -> Vec<String> {
+        let mut out = vec![];
+        for d in dec {
+            let v = self.contract_expr(fr, d, reach, false).int();
+            out.push(self.define("Int", &v, "measure"));
+        }
+        out
+    }
+
     fn unsupported(&mut self, why: impl Into<String>) {
         if self.unsupported.is_none() {
             self.unsupported = Some(why.into());
@@ -709,6 +799,28 @@ impl<'m> Cx<'m> {
     }
 
     /// A shift by a constant `k < bits`, wrapping like the interpreter.
+    /// An integer converted to `f64`. Exact (no rounding) when the type's
+    /// range is within 2^53. In a clause, or a callee inlined from one, the
+    /// value can be out of its type's range, where the interpreter rounds:
+    /// there the exact form needs an `Exact` obligation, and the value's
+    /// bounds are not the type's. An element read (`in_type`) keeps the
+    /// type's bounds: every read already assumes its element is in range.
+    #[allow(clippy::too_many_arguments)]
+    fn int_to_num_at(&mut self, fr: &Frame, sp: Span, reach: &str, math: bool, in_type: bool, nan: &str, x: &str, t: IntTy) -> SVal {
+        let v = int_to_num(nan, x, t);
+        if in_type || !(math || self.contract_depth > 0) {
+            return v;
+        }
+        match v {
+            SVal::Num { nan, int, .. } => {
+                let exact = format!("(and (<= {} {int}) (<= {int} {EXACT}))", -EXACT);
+                self.ob(fr, ObKind::Exact, sp, reach, or(&nan, &exact));
+                SVal::Num { nan, int, lo: -EXACT, hi: EXACT }
+            }
+            v => v,
+        }
+    }
+
     fn shift_bv(&mut self, t: IntTy, left: bool, x: &str, k: i128) -> SVal {
         let b = self.bv_of(t, x);
         let n = t.bits();
@@ -763,22 +875,32 @@ impl<'m> Cx<'m> {
 
     /// A fresh value of type `t` with its type's facts.
     fn fresh(&mut self, t: &Ty, hint: &str) -> SVal {
+        self.fresh_with(t, hint, true)
+    }
+
+    /// A fresh value of type `t`. Without `ranged`, integers are not
+    /// assumed to fit their type: a call in a contract clause can pass
+    /// mathematical (out-of-range) arguments, and the callee's result can
+    /// be out of range too (`fn h(y: u8) -> u8 { y }` with `h(x + 1)`).
+    fn fresh_with(&mut self, t: &Ty, hint: &str, ranged: bool) -> SVal {
         match t {
             Ty::Unit => SVal::Unit,
             Ty::Bool => SVal::Bool(self.sym("Bool", hint)),
             Ty::Int(it) => {
                 let x = self.sym("Int", hint);
-                self.assert(&in_range(*it, &x));
+                if ranged {
+                    self.assert(&in_range(*it, &x));
+                }
                 SVal::Int(x)
             }
             Ty::F64 => SVal::F64(self.sym(fp::SORT, hint)),
             Ty::Struct(id) => {
                 let fields = self.m.structs[*id as usize].fields.clone();
-                SVal::Struct(fields.iter().map(|(n, ft)| self.fresh(ft, &format!("{hint}.{n}"))).collect())
+                SVal::Struct(fields.iter().map(|(n, ft)| self.fresh_with(ft, &format!("{hint}.{n}"), ranged)).collect())
             }
             Ty::Option(inner) => {
                 let s = self.sym("Bool", &format!("{hint}.some"));
-                let v = self.fresh(inner, hint);
+                let v = self.fresh_with(inner, hint, ranged);
                 SVal::Opt(s, Box::new(v))
             }
             Ty::Slice(e) | Ty::Vec(e) => {
@@ -900,7 +1022,7 @@ impl<'m> Cx<'m> {
                     fr.env = n.env.clone();
                 }
             }
-            StmtKind::While { cond, body, step, inv } => {
+            StmtKind::While { cond, body, step, inv, dec } => {
                 // Entry: the invariant holds.
                 for i in inv {
                     let t = self.contract_expr(fr, i, &reach, true).bool();
@@ -934,6 +1056,9 @@ impl<'m> Cx<'m> {
                     head = and(&head, &t);
                 }
                 let head = self.define("Bool", &head, "head");
+                // The measure at the head, before the condition runs: a
+                // condition with side effects is part of the iteration.
+                let m0 = if dec.is_empty() { vec![] } else { self.measure(fr, dec, &head) };
                 let c = self.expr(fr, cond, &head).bool();
                 let c = self.define("Bool", &c, "loop");
                 let head_env = fr.env.clone();
@@ -967,6 +1092,10 @@ impl<'m> Cx<'m> {
                             let t = self.contract_expr(fr, i, &a.reach, true).bool();
                             self.ob(fr, ObKind::InvariantPreserved, i.span, &a.reach, t);
                         }
+                        if !dec.is_empty() {
+                            let m1 = self.measure(fr, dec, &a.reach);
+                            self.ob(fr, ObKind::Decreases, dec[0].span, &a.reach, measure_lt(&m0, &m1));
+                        }
                     }
                     out.ret.extend(after.ret);
                 }
@@ -993,7 +1122,9 @@ impl<'m> Cx<'m> {
     /// the clause is checked.
     fn contract_expr(&mut self, fr: &mut Frame, e: &Expr, reach: &str, check: bool) -> SVal {
         let before = self.obs.len();
+        self.contract_depth += 1;
         let v = self.expr_m(fr, e, reach, true);
+        self.contract_depth -= 1;
         if check {
             for o in &mut self.obs[before..] {
                 let k = std::mem::replace(&mut o.kind, ObKind::Bounds);
@@ -1125,7 +1256,7 @@ impl<'m> Cx<'m> {
                     }
                     // Lengths are below 2^53, so exact.
                     (Ty::Int(_), Ty::F64) if matches!(a.kind, ExprKind::Len(_)) => SVal::Num { nan: "false".into(), int: x.int(), lo: 0, hi: MAX_SLICE },
-                    (Ty::Int(it), Ty::F64) => int_to_num("false", &x.int(), *it),
+                    (Ty::Int(it), Ty::F64) => self.int_to_num_at(fr, sp, reach, math, elem_read(a), "false", &x.int(), *it),
                     (Ty::F64, Ty::Int(t)) if matches!(x, SVal::Num { .. }) => {
                         let SVal::Num { nan, int, .. } = x else { unreachable!() };
                         self.ob(fr, ObKind::Cast, sp, reach, and(&not(&nan), &in_range(*t, &int)));
@@ -1266,8 +1397,16 @@ impl<'m> Cx<'m> {
                 { // also in contracts: well-definedness
                     self.ob(fr, ObKind::Shift, sp, reach, format!("(and (<= 0 {y}) (< {y} {}))", t.bits()));
                 }
+                // In a clause, and in a callee inlined from one, `x` can be
+                // out of its type's range (clause arithmetic is
+                // mathematical), and the interpreter shifts it right by
+                // floor division. The bit-vector form wraps `x` first, so it
+                // is used there only for left shifts, whose low bits depend
+                // only on the low bits of `x`.
                 if let Some(k) = z3::parse_int(&y).filter(|k| (0..t.bits() as i128).contains(k)) {
-                    return self.shift_bv(t, op == BinOp::Shl, &x, k);
+                    if !((math || self.contract_depth > 0) && op == BinOp::Shr) {
+                        return self.shift_bv(t, op == BinOp::Shl, &x, k);
+                    }
                 }
                 let p = pow2(&y, t.bits());
                 return SVal::Int(if op == BinOp::Shl { wrap(t, &format!("(* {x} {p})")) } else { format!("(div {x} {p})") });
@@ -1298,7 +1437,9 @@ impl<'m> Cx<'m> {
             }
             WrappingShl | WrappingShr => {
                 let t = it.unwrap();
-                if let Some(k) = z3::parse_int(&vals[1].int()) {
+                // As for `>>`: no bit-vector right shift of a value that may
+                // be out of range.
+                if let Some(k) = z3::parse_int(&vals[1].int()).filter(|_| !((math || self.contract_depth > 0) && i == WrappingShr)) {
                     return self.shift_bv(t, i == WrappingShl, &vals[0].int(), k.rem_euclid(t.bits() as i128));
                 }
                 let amt = format!("(mod {} {})", vals[1].int(), t.bits());
@@ -1343,7 +1484,7 @@ impl<'m> Cx<'m> {
                 };
                 let (lo, hi) = (vals[1].int(), vals[2].int());
                 { // also in contracts: well-definedness
-                    self.ob(fr, ObKind::SubSlice, sp, reach, format!("(and (<= {lo} {hi}) (<= {hi} {len}))"));
+                    self.ob(fr, ObKind::SubSlice, sp, reach, format!("(and (<= 0 {lo}) (<= {lo} {hi}) (<= {hi} {len}))"));
                 }
                 SVal::Slice { arr: arr.clone(), off: format!("(+ {off} {lo})"), len: format!("(- {hi} {lo})") }
             }
@@ -1375,7 +1516,7 @@ impl<'m> Cx<'m> {
             }
             JsToNumber => match &vals[0] {
                 SVal::Opt(s, v) => match args[0].ty.clone() {
-                    Ty::Option(t) if matches!(*t, Ty::Int(_)) => int_to_num(&not(s), &v.int(), t.as_int().unwrap()),
+                    Ty::Option(t) if matches!(*t, Ty::Int(_)) => self.int_to_num_at(fr, sp, reach, math, elem_read(&args[0]), &not(s), &v.int(), t.as_int().unwrap()),
                     _ => SVal::F64(format!("(ite {s} {} {})", fp::from_int(&v.int()), fp::nan())),
                 },
                 _ => {
@@ -1447,6 +1588,44 @@ impl<'m> Cx<'m> {
         }
     }
 
+    /// A call inside a contract clause: the callee's exact meaning when it is
+    /// loop-free (inlined, with its `requires` as obligations), otherwise an
+    /// unconstrained value. Its `ensures` is never assumed (see
+    /// `contract_depth`).
+    #[allow(clippy::too_many_arguments)]
+    fn contract_call(&mut self, fr: &Frame, fid: FnId, args: Vec<SVal>, genv: Env, sp: Span, reach: &str, recursive: bool) -> (SVal, Vec<SVal>) {
+        let g = &self.m.functions[fid as usize];
+        let opaque = !self.loop_free[fid as usize] || recursive || self.stack.len() as u32 > self.inline_depth;
+        // A recursive callee's preconditions are not evaluated again (a
+        // clause that calls its own function would never stop unfolding);
+        // the call is opaque, so its obligation stays unproved.
+        if !(recursive || self.stack.len() as u32 > self.inline_depth) {
+            let mut gf = Frame { f: g, env: genv.clone(), entry: genv.clone(), result: None, via: fr.via.clone(), ret_ty: g.ret.clone() };
+            let mut pre = reach.to_string();
+            self.stack.push(fid);
+            for (k, r) in g.contract.requires.iter().enumerate() {
+                let t = self.contract_expr(&mut gf, r, &pre.clone(), true).bool();
+                self.ob(fr, ObKind::CalleeRequires(g.name.clone(), k), sp, &pre.clone(), t.clone());
+                pre = and(&pre, &t);
+            }
+            self.stack.pop();
+        }
+        if opaque {
+            self.ob(fr, ObKind::Opaque(g.name.clone()), sp, reach, "false".into());
+            let result = self.fresh_with(&g.ret, &format!("{}.opaque", g.name), false);
+            let mut finals = args.clone();
+            for (i, &p) in g.params.iter().enumerate() {
+                if g.mode(i) == ParamMode::InOut {
+                    finals[i] = self.fresh_with(&g.locals[p as usize].ty.clone(), &g.locals[p as usize].name, false);
+                }
+            }
+            return (result, finals);
+        }
+        // The body runs with machine semantics, as the interpreter runs it;
+        // calls inside it stay contract calls (`contract_depth` is kept).
+        self.inline(fr, fid, args, genv, reach)
+    }
+
     /// A call: modular when the callee has a contract, inlined otherwise.
     fn call(&mut self, fr: &Frame, fid: FnId, args: Vec<SVal>, sp: Span, reach: &str) -> (SVal, Vec<SVal>) {
         let g = &self.m.functions[fid as usize];
@@ -1456,6 +1635,20 @@ impl<'m> Cx<'m> {
             genv[p as usize] = args.get(i).cloned();
         }
         let recursive = self.stack.contains(&fid);
+        if self.contract_depth > 0 {
+            return self.contract_call(fr, fid, args, genv, sp, reach, recursive);
+        }
+        // Within a recursive cycle, every call must make the measure smaller.
+        let me = self.m.functions.iter().position(|h| std::ptr::eq(h, fr.f));
+        if let Some(me) = me {
+            if self.sccs[me] == self.sccs[fid as usize] && !g.contract.decreases.is_empty() && !fr.f.contract.decreases.is_empty() {
+                let mut at_entry = Frame { f: fr.f, env: fr.entry.clone(), entry: fr.entry.clone(), result: None, via: fr.via.clone(), ret_ty: fr.ret_ty.clone() };
+                let before = self.measure(&mut at_entry, &fr.f.contract.decreases, reach);
+                let mut gm = Frame { f: g, env: genv.clone(), entry: genv.clone(), result: None, via: fr.via.clone(), ret_ty: g.ret.clone() };
+                let after = self.measure(&mut gm, &g.contract.decreases, reach);
+                self.ob(fr, ObKind::DecreasesCall(g.name.clone()), sp, reach, measure_lt(&before, &after));
+            }
+        }
         if has_contract || recursive || self.stack.len() as u32 > self.inline_depth {
             if has_contract {
                 self.assumed.insert(g.name.clone());
@@ -1488,7 +1681,12 @@ impl<'m> Cx<'m> {
             self.float_exact = saved;
             return (result, finals);
         }
-        // Inline.
+        self.inline(fr, fid, args, genv, reach)
+    }
+
+    /// Symbolic execution of the callee's body at the call.
+    fn inline(&mut self, fr: &Frame, fid: FnId, args: Vec<SVal>, genv: Env, reach: &str) -> (SVal, Vec<SVal>) {
+        let g = &self.m.functions[fid as usize];
         self.stack.push(fid);
         let mut gf = Frame { f: g, env: genv.clone(), entry: genv, result: None, via: Some(fr.via.clone().unwrap_or_else(|| g.name.clone())), ret_ty: g.ret.clone() };
         let flows = self.block(&mut gf, &g.body, reach.to_string());
@@ -1815,7 +2013,8 @@ impl Replay {
             ObKind::Ensures(_) => trap(T::EnsuresViolated) && func == fname,
             ObKind::Implied(_) => *t == T::EnsuresViolated && func == fname,
             ObKind::WellDefined(k) => self.kind_matches(k, span, fname),
-            ObKind::Exact => false,
+            ObKind::Exact | ObKind::Opaque(_) => false,
+            ObKind::Decreases | ObKind::DecreasesCall(_) => trap(T::DecreasesViolated),
         }
     }
 }

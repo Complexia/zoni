@@ -12,7 +12,7 @@ pub struct Parser {
 
 pub type PResult<T> = Result<T, (Span, String)>;
 
-const CLAUSE_WORDS: &[&str] = &["requires", "ensures", "effects", "allocations", "panics", "invariant"];
+const CLAUSE_WORDS: &[&str] = &["requires", "ensures", "effects", "allocations", "panics", "invariant", "decreases"];
 
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Parser {
@@ -225,6 +225,9 @@ impl Parser {
                     return Err((self.span(), "expected `never` after `panics`".into()));
                 }
                 clauses.push(Clause::PanicsNever(s.to(self.prev_span())));
+            } else if self.is_word("decreases") {
+                let dec = self.measure()?;
+                clauses.push(Clause::Decreases(dec, s.to(self.prev_span())));
             } else {
                 break;
             }
@@ -287,6 +290,18 @@ impl Parser {
         Ok(inv)
     }
 
+    /// `decreases e1, e2, ..` (lexicographic), or nothing.
+    fn measure(&mut self) -> PResult<Vec<Expr>> {
+        let mut dec = vec![];
+        if self.eat_word("decreases") {
+            dec.push(self.expr_ns()?);
+            while self.eat(&Tok::Comma) {
+                dec.push(self.expr_ns()?);
+            }
+        }
+        Ok(dec)
+    }
+
     fn stmt(&mut self) -> PResult<Stmt> {
         let s = self.span();
         let kind = if self.eat_word("let") {
@@ -300,9 +315,11 @@ impl Parser {
             return self.if_stmt();
         } else if self.eat_word("while") {
             let cond = self.expr_ns()?;
-            let inv = self.invariants()?;
+            let mut inv = self.invariants()?;
+            let dec = self.measure()?;
+            inv.extend(self.invariants()?);
             let body = self.block()?;
-            StmtKind::While { cond, inv, body }
+            StmtKind::While { cond, inv, dec, body }
         } else if self.eat_word("for") {
             let (var, _) = self.ident("a loop variable")?;
             if !self.eat_word("in") {

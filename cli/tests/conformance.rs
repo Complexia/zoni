@@ -226,6 +226,24 @@ fn trap_proofs_omit_checks() {
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("sniff");
     let exe_s = exe.to_str().unwrap();
+    // A call in an invariant to a function that never returns once made the
+    // trap proof vacuous: the bounds check was omitted and the program
+    // segfaulted (review 9). It must trap.
+    let (ok, text) = zoni(&["build", "tests/soundness/contract_call_vacuity.zn", "-o", exe_s]);
+    assert!(ok, "{text}");
+    for f in ["spin", "spin2"] {
+        assert!(!text.contains(&format!("`{f}`: Z3 proved")), "{text}");
+        let out = Command::new(&exe).args([f, "5", "hex:00"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{f}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "trap: index out of bounds", "{f}");
+    }
+    // A negative wrapping shift amount in a clause is reduced modulo the
+    // width, as the prover reduces it (review 10).
+    let (ok, text) = zoni(&["run", "--contracts", "tests/soundness/contract_call_callees.zn", "wshl_neg", "1"]);
+    assert!(ok && text.trim() == "1", "{text}");
+    // A callee called from a clause runs with machine arithmetic (review 10).
+    let (ok, text) = zoni(&["run", "--contracts", "tests/soundness/contract_call_callees.zn", "big_f", "255"]);
+    assert!(!ok && text.contains("arithmetic overflow in `big`"), "{text}");
     let (ok, text) = zoni(&["build", "--emit-c", "examples/binary/sniff.ts", "-o", exe_s]);
     assert!(ok, "{text}");
     for f in ["looksBinary", "highShare"] {
@@ -342,7 +360,7 @@ fn strict_builds() {
     assert_eq!(doc["output"]["sha256"].as_str().map(str::len), Some(64), "{doc}");
     let f = |name: &str| doc["functions"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("no `{name}`")).clone();
     assert_eq!(f("clamp")["termination"]["status"], "proved");
-    assert_eq!(f("sum_to")["termination"]["status"], "not established", "a loop: partial correctness only");
+    assert_eq!(f("sum_to")["termination"]["status"], "not established", "a loop without a measure: partial correctness only");
     for n in ["clamp", "sum_to"] {
         assert_eq!(f(n)["partial_correctness"]["status"], "proved", "{n}");
         assert_eq!(f(n)["compiled_code_contract"]["status"], "not proved", "the C backend is trusted, not proved: {n}");
@@ -372,6 +390,44 @@ fn strict_builds() {
         "`pick`: `panics never` is not established",
         "`count`: contract refuted: the loop invariant holds on entry",
         "5 requested guarantee(s) not established",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    // Termination (journal E29): proved measures pass; every way a stated
+    // measure can fail to establish termination is named.
+    let (ok, text) = zoni(&["build", "--strict", "--evidence", ev.to_str().unwrap(), "tests/strict/terminates.zn", "-o", exe.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ev).unwrap()).unwrap();
+    for f in doc["functions"].as_array().unwrap() {
+        assert_eq!(f["termination"]["status"], "proved", "{f}");
+    }
+    let (ok, text) = zoni(&["build", "--strict", "tests/strict/terminates_fails.zn", "-o", exe.to_str().unwrap()]);
+    assert!(!ok && !exe.exists(), "{text}");
+    for want in [
+        "`spin`: termination not established: unproved: the loop's `decreases` measure",
+        "`same`: termination not established: refuted: the recursive call makes `same`'s `decreases` measure smaller",
+        "`skip`: termination not established: it relies on what is not established (refuted: the loop invariant is preserved)",
+        "`uses_grow`: termination not established: it relies on the contract of `grow`, which is not established",
+        "`ping`: termination not established: it can call `pong`, which is not shown to terminate",
+        "7 requested guarantee(s) not established",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    // A contract made contradictory by rounding past the inlining depth
+    // must not establish `panics never` for its caller (review 10).
+    let (ok, text) = zoni(&["build", "--strict", "tests/strict/clause_numbers.zn", "-o", exe.to_str().unwrap()]);
+    assert!(!ok && !exe.exists(), "{text}");
+    assert!(text.contains("`g`: contract unproved") && text.contains("`f`: `panics never` is not established"), "{text}");
+    // The review's regressions: a measure taken after a condition with side
+    // effects, a callee `requires` violated two calls up, a measure calling
+    // a function that never returns.
+    let (ok, text) = zoni(&["build", "--strict", "tests/strict/terminates_review.zn", "-o", exe.to_str().unwrap()]);
+    assert!(!ok && !exe.exists(), "{text}");
+    for want in [
+        "`cond`: termination not established: refuted",
+        "`f`: precondition 1 of `h` is refuted",
+        "`vac`: termination not established",
+        "3 requested guarantee(s) not established",
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
     }
