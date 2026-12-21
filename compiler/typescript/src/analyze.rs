@@ -322,14 +322,14 @@ pub fn analyze_file(file: &SourceFile) -> FileAnalysis {
         return FileAnalysis { syntax_error: Some(diag), ..Default::default() };
     }
     // An early error rejects the whole module, as a syntax error does.
-    if let Some(diag) = module_early_errors(&ret, loading).into_iter().next() {
+    if let Some(diag) = module_early_errors(&ret, &loading).into_iter().next() {
         return FileAnalysis { syntax_error: Some(diag), ..Default::default() };
     }
     let c = collect(&ret.program, file);
     let mut lw = Lowerer::new(file, vec![]);
     lw.consts = module_constants(&ret.program);
     lw.module_names = module_value_names(&ret.program);
-    lw.set_loading(&ret.program, loading);
+    lw.set_loading(&ret.program, &loading);
     lw.collect = true;
     lw.type_decls = c.names.types.clone();
     let mut ranges = vec![];
@@ -389,7 +389,7 @@ pub fn lower_selected(file: &SourceFile, selected: &BTreeSet<String>) -> Lowered
     let mut lw = Lowerer::new(file, vec![]);
     lw.consts = module_constants(&ret.program);
     lw.module_names = module_value_names(&ret.program);
-    lw.set_loading(&ret.program, loading);
+    lw.set_loading(&ret.program, &loading);
     let mut native = vec![];
     let mut skipped = vec![];
     for cand in c.cands {
