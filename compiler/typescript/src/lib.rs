@@ -226,6 +226,20 @@ fn lower_functions(mut lw: Lowerer, mut module: Module, native: &[FnLike], skipp
         if let Some(func) = lw.function(f) {
             module.functions.push(func);
         }
+        // An argument that may be `undefined` has no command-line form, so
+        // an executable cannot call this function directly.
+        let maybe_undefined = lw.sigs.get(&f.name).is_some_and(|s| s.params.contains(&TsTy::NumberOrUndefined));
+        if f.exported && maybe_undefined {
+            lw.diags.push(
+                Diagnostic::warning(
+                    codes::NO_ENTRY,
+                    sp(f.span),
+                    format!("`{}` has a parameter that can be `undefined`, so it is not an entry point of an executable", f.name),
+                )
+                .with_note("`zoni build`, `zoni run` and `zoni diff` pass only numbers, booleans and byte arrays")
+                .with_help("call it from another exported native function"),
+            );
+        }
     }
     let ok = !lw.diags.iter().any(|d| d.is_error());
     if ok {
@@ -333,7 +347,12 @@ fn module_constants(program: &ast::Program) -> HashMap<String, ModuleConst> {
             _ => None,
         };
         if let Some(d) = decl.filter(|d| d.kind == ast::VariableDeclarationKind::Const && !d.declare) {
+            // Declarators run in order: in `const Y = f(1), X = 3`, `f`
+            // runs before `X` is initialized.
+            let mut quiet_here = quiet;
             for v in &d.declarations {
+                let before = quiet_here;
+                quiet_here &= inert_declarator(v);
                 let ast::BindingPattern::BindingIdentifier(id) = &v.id else { continue };
                 let Some(value) = v.init.as_ref().and_then(literal_value) else { continue };
                 let annotated = v.type_annotation.as_ref().map(|a| &a.type_annotation);
@@ -346,7 +365,7 @@ fn module_constants(program: &ast::Program) -> HashMap<String, ModuleConst> {
                 // TypeScript rejects declarations of these names.
                 let name = id.name.as_str();
                 if fits && !matches!(name, "undefined" | "NaN" | "Infinity") {
-                    out.insert(name.to_string(), ModuleConst { value, order, initialized_first: quiet });
+                    out.insert(name.to_string(), ModuleConst { value, order, initialized_first: before });
                 }
             }
         }
@@ -413,31 +432,39 @@ fn literal_value(e: &Expression) -> Option<ConstValue> {
     }
 }
 
+/// A declarator whose evaluation runs no code: it binds a name (a
+/// destructuring pattern can run defaults) to nothing or to an inert value.
+fn inert_declarator(v: &ast::VariableDeclarator) -> bool {
+    matches!(v.id, ast::BindingPattern::BindingIdentifier(_)) && v.init.as_ref().is_none_or(inert)
+}
+
+/// An expression whose evaluation runs no code: a literal or a function value.
+fn inert(e: &Expression) -> bool {
+    match e.without_parentheses() {
+        Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::FunctionExpression(_) => true,
+        Expression::UnaryExpression(u) => {
+            matches!(u.operator, ast::UnaryOperator::UnaryNegation | ast::UnaryOperator::UnaryPlus)
+                && matches!(u.argument.without_parentheses(), Expression::NumericLiteral(_))
+        }
+        Expression::TSAsExpression(a) => inert(&a.expression),
+        Expression::TSSatisfiesExpression(a) => inert(&a.expression),
+        _ => false,
+    }
+}
+
 /// A top-level statement whose evaluation runs no code: it only declares
 /// functions and types, imports, or binds literals and function values.
 fn declares_only(s: &Statement) -> bool {
-    fn inert(e: &Expression) -> bool {
-        match e.without_parentheses() {
-            Expression::NumericLiteral(_)
-            | Expression::BooleanLiteral(_)
-            | Expression::StringLiteral(_)
-            | Expression::NullLiteral(_)
-            | Expression::ArrowFunctionExpression(_)
-            | Expression::FunctionExpression(_) => true,
-            Expression::UnaryExpression(u) => {
-                matches!(u.operator, ast::UnaryOperator::UnaryNegation | ast::UnaryOperator::UnaryPlus)
-                    && matches!(u.argument.without_parentheses(), Expression::NumericLiteral(_))
-            }
-            Expression::TSAsExpression(a) => inert(&a.expression),
-            Expression::TSSatisfiesExpression(a) => inert(&a.expression),
-            _ => false,
-        }
-    }
     fn declaration(d: &ast::Declaration) -> bool {
         use ast::Declaration as D;
         match d {
             D::FunctionDeclaration(_) | D::TSTypeAliasDeclaration(_) | D::TSInterfaceDeclaration(_) => true,
-            D::VariableDeclaration(v) => v.declare || v.declarations.iter().all(|x| x.init.as_ref().is_none_or(inert)),
+            D::VariableDeclaration(v) => v.declare || v.declarations.iter().all(inert_declarator),
             D::TSEnumDeclaration(e) => e.declare,
             D::TSNamespaceDeclaration(n) => n.declare,
             D::TSExternalModuleDeclaration(m) => m.declare,
@@ -1220,18 +1247,31 @@ impl<'s> Lowerer<'s> {
 
     fn block(&mut self, cx: &mut FnCx, stmts: &[Statement]) -> Option<Block> {
         let mut scope = Scope::default();
+        // The function body itself: a `let` or `const` there may not reuse
+        // a parameter's name (a SyntaxError in JavaScript).
+        let body = cx.scopes.len() == 1;
+        let mut redeclared = false;
         for s in stmts {
             if let Statement::VariableDeclaration(d) = s {
                 for decl in &d.declarations {
                     for name in self.declared_names(&decl.id) {
+                        let params = &cx.scopes[0];
+                        if body && (params.names.contains_key(&name) || params.pending.contains(&name) || params.poisoned.contains(&name)) {
+                            self.err(codes::PARSE, decl.span, format!("`{name}` is already declared as a parameter (a SyntaxError in JavaScript)"));
+                            self.key("a local that redeclares a parameter", "");
+                            redeclared = true;
+                        }
                         scope.pending.insert(name);
                     }
                 }
             }
         }
+        if redeclared && !self.collect {
+            return None;
+        }
         cx.scopes.push(scope);
         let mut out = vec![];
-        let mut ok = true;
+        let mut ok = !redeclared;
         let mark = cx.narrowed.len();
         for s in stmts {
             let r = self.stmt(cx, s);
@@ -1303,7 +1343,7 @@ impl<'s> Lowerer<'s> {
             _ => return None,
         };
         // The global `undefined`, unless a local shadows it.
-        let shadowed = cx.scopes.iter().any(|s| s.names.contains_key("undefined") || s.pending.contains("undefined")) || self.module_names.contains("undefined");
+        let shadowed = !self.is_global(cx, "undefined");
         let is_undef = |x: &Expression| !shadowed && matches!(x.without_parentheses(), Expression::Identifier(id) if id.name == "undefined");
         let other = if is_undef(&b.right) {
             &b.left
@@ -1831,7 +1871,7 @@ impl<'s> Lowerer<'s> {
                 let shadowed = cx.scopes.iter().any(|s| s.names.contains_key(name) || s.pending.contains(name));
                 // A top-level declaration of `undefined`, `NaN` or
                 // `Infinity` hides the global one.
-                let global = !shadowed && !self.module_names.contains(name);
+                let global = self.is_global(cx, name);
                 if !shadowed {
                     if let (Some(t), "result") = (cx.result_ty, name) {
                         let r = Expr::new(ExprKind::Result, t.core(), span);
@@ -1918,7 +1958,7 @@ impl<'s> Lowerer<'s> {
             Expression::StaticMemberExpression(m) => {
                 let prop = m.property.name.as_str();
                 if let Expression::Identifier(obj) = &m.object {
-                    let shadowed = cx.scopes.iter().any(|s| s.names.contains_key(obj.name.as_str())) || self.module_names.contains(obj.name.as_str());
+                    let shadowed = !self.is_global(cx, obj.name.as_str());
                     if !shadowed {
                         if let Some(v) = global_constant(obj.name.as_str(), prop) {
                             return Some((Expr::lit_f64(v, span), TsTy::Number));
@@ -2010,6 +2050,14 @@ impl<'s> Lowerer<'s> {
                 None
             }
         }
+    }
+
+    /// `name` means the global of that name: no local, parameter or
+    /// top-level declaration hides it, including one whose declaration
+    /// has not run yet (its temporal dead zone) or was rejected.
+    fn is_global(&self, cx: &FnCx, name: &str) -> bool {
+        !self.module_names.contains(name)
+            && !cx.scopes.iter().any(|s| s.names.contains_key(name) || s.pending.contains(name) || s.poisoned.contains(name))
     }
 
     /// A read of the module-level constant `name`, as its literal. It must
@@ -2259,6 +2307,14 @@ impl<'s> Lowerer<'s> {
                     self.hidden += 1;
                     return None;
                 }
+                // A local or parameter of this name hides the function, and
+                // calling a number, boolean or view throws a TypeError.
+                if cx.scopes.iter().any(|s| s.names.contains_key(name) || s.pending.contains(name)) {
+                    let b = self.lookup(cx, name, id.span)?;
+                    self.unsupported(c.span, &format!("calling the local `{name}`, a {},", b.ty.describe()));
+                    self.key("calling a value that is not a function name", "a local variable");
+                    return None;
+                }
                 if self.pending.contains_key(name) && !self.sigs.contains_key(name) {
                     // Its return type is not inferred yet.
                     self.blocked_on_pending = true;
@@ -2304,7 +2360,7 @@ impl<'s> Lowerer<'s> {
             Expression::StaticMemberExpression(m) => {
                 let method = m.property.name.as_str();
                 if let Expression::Identifier(obj) = &m.object {
-                    if obj.name.as_str() == "Math" && !cx.scopes.iter().any(|s| s.names.contains_key("Math")) && !self.module_names.contains("Math") {
+                    if obj.name.as_str() == "Math" && self.is_global(cx, "Math") {
                         return self.math(cx, method, args, c.span);
                     }
                 }

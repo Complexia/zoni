@@ -334,6 +334,10 @@ fn real_main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
             let cs = diff::generate_cases(&out.module, &src, cases, seed);
+            if let Err(e) = diff::check_cases(&out.module, &cs) {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
             let mut engines: Vec<Box<dyn diff::Engine>> = vec![];
             if !no_node && !src.name.ends_with(".zn") {
                 engines.push(Box::new(diff::node_engine(&file)));

@@ -13,6 +13,9 @@ const HEX = 0xff
 const DEBUG = false
 const STRICT: boolean = true
 const MINUS_ONE = -1
+// Several declarators: each earlier initializer is a literal or a function
+// value, which runs no code.
+const LOW = 1, WIDTH = (): number => 2, HIGH = 2
 
 // hono's `parseIPv6HexCode`, as a function declaration.
 export function hexDigit(code: number): number {
@@ -32,6 +35,11 @@ export function signOfZero(x: number): number {
 export function tenths(x: number): number {
   "use native"
   return x * TENTH + HUGE / HUGE
+}
+
+export function between(x: number): boolean {
+  "use native"
+  return LOW <= x && x <= HIGH
 }
 
 export function masked(x: number): number {

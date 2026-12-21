@@ -65,14 +65,14 @@ An element read is `number | undefined` even though TypeScript types it `number`
 A top-level `const X = <literal>`, where the literal is a number (possibly negated, as in `-0`) or a boolean, with no type annotation or the matching `number`/`boolean`, is read by native functions as that literal. Nothing else at the top level is: not `let`, not computed initializers (`const K = 1 << 4`), not enums, and not imported names, since a file is analyzed alone.
 
 Reading a `const` before its declaration has run throws a `ReferenceError`, so Zoni accepts a read only when the constant is always initialized by the time the function can run:
-- a function declaration is hoisted, so it can be called before the rest of the module runs. It may read `X` only if the module evaluates no imports (an import cycle could call it first; `import type` is fine) and every top-level statement before `X`'s declaration only declares things (functions, types, literals, function values);
+- a function declaration is hoisted, so it can be called before the rest of the module runs. It may read `X` only if the module evaluates no imports (an import cycle could call it first; `import type` is fine) and everything that runs before `X`'s declarator only declares things: every earlier top-level statement, and every earlier declarator of the same `const` (in `const Y = f(1), X = 3`, `f` runs first). Declaring things means functions, types, and names bound to literals or function values; a destructuring pattern does not count, since its defaults run code;
 - an arrow function or function expression bound to a `const` (`zoni analyze`) exists only once its own statement has run, so it may read constants declared in earlier statements.
 
 Otherwise the read is rejected (`ZT0201`).
 
 ## Optional and default parameters
 
-`x?: number` (also `x?: number | undefined`) is a `number | undefined` parameter. `x = d` or `x: number = d` takes `d`, which must be a `number`, whenever the argument is `undefined`, whether it was left out or passed explicitly. Defaults are evaluated left to right on entry, only when needed, with the earlier parameters in scope; reading a later parameter is a temporal dead zone error (`ZT0203`). A native caller may leave out trailing optional and default arguments; each missing one is `undefined`. Defaults of other types are rejected, and so are `requires`/`ensures` clauses on a function with a default parameter, since a clause speaks of the arguments before the defaults apply. A `number | undefined` parameter has no command-line form, so exported entry points of executables cannot have one.
+`x?: number` (also `x?: number | undefined`) is a `number | undefined` parameter. `x = d` or `x: number = d` takes `d`, which must be a `number`, whenever the argument is `undefined`, whether it was left out or passed explicitly. Defaults are evaluated left to right on entry, only when needed, with the earlier parameters in scope; reading a later parameter is a temporal dead zone error (`ZT0203`). A native caller may leave out trailing optional and default arguments; each missing one is `undefined`. Defaults of other types are rejected, and so are `requires`/`ensures` clauses on a function with a default parameter, since a clause speaks of the arguments before the defaults apply. A `number | undefined` parameter has no command-line form, so an exported function with one is not an entry point of an executable: `zoni check` warns (`ZT0106`), `zoni build` leaves it out, and `zoni diff` tests it only through other exported functions (a `// @case` line for it is an error).
 
 ## Proofs
 
@@ -80,9 +80,11 @@ Otherwise the read is rejected (`ZT0201`).
 
 The encoding keeps a value that is provably an exact integer (|v| ≤ 2^53, never `-0`, possibly NaN behind a flag) in linear integer arithmetic. Byte arithmetic and comparisons, such as the four-byte reader, therefore prove in milliseconds. A loop-carried `number` that enters a loop as an exact integer stays one at the loop head. That is not assumed: every sum, difference or product that could pass 2^53, and every back edge that brings a non-integer, adds an obligation "the number stays an exact integer". FNV-1a written with `*` instead of `Math.imul` fails it, correctly: the product reaches 2^56, and JavaScript rounds it. Floating-point division and products of arbitrary doubles are bit-blasted and can time out. They are reported as unknown, never as proved. `tests/soundness/ts_numbers.ts` collects the edges.
 
-## Temporal dead zone
+## Temporal dead zone and shadowing
 
-Using a `let`/`const` before its declaration in the same block is a `ReferenceError` in JavaScript. Zoni rejects it statically (`ZT0203`) instead of resolving the name to an outer binding.
+Using a `let`/`const` before its declaration in the same block is a `ReferenceError` in JavaScript. Zoni rejects it statically (`ZT0203`) instead of resolving the name to an outer binding. The same holds for a parameter read by an earlier parameter's default.
+
+Any local, parameter or top-level declaration hides the global of the same name, including while it is in its temporal dead zone: with `const Math = 5` later in the block, or a parameter `Math` after the default being evaluated, `Math.abs(x)` is a TDZ error, never the builtin. Likewise a local or parameter hides a native function of the same name, so `g(g)` with a parameter `g` is a call of a number, which is rejected. A `let` or `const` in the function body that reuses a parameter's name is a JavaScript `SyntaxError`, and is rejected (`ZT0001`).
 
 ## Boundary
 
