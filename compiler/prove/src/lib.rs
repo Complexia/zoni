@@ -52,11 +52,25 @@ pub enum ObKind {
     /// A `number` the proof tracks as an integer stays exact (|v| <= 2^53).
     /// Not a run-time failure: a precondition of the encoding.
     Exact,
+    /// A loop's `decreases` measure is non-negative and gets smaller on
+    /// every iteration (termination, not partial correctness).
+    Decreases,
+    /// A call within a recursive cycle makes the callee's `decreases`
+    /// measure smaller than the caller's (termination).
+    DecreasesCall(String),
 }
 
 impl ObKind {
     pub fn is_trap(&self) -> bool {
-        !matches!(self, ObKind::CalleeRequires(..) | ObKind::InvariantEntry | ObKind::InvariantPreserved | ObKind::Ensures(_) | ObKind::Implied(_) | ObKind::WellDefined(_) | ObKind::Exact)
+        !matches!(self, ObKind::CalleeRequires(..) | ObKind::InvariantEntry | ObKind::InvariantPreserved | ObKind::Ensures(_) | ObKind::Implied(_) | ObKind::WellDefined(_) | ObKind::Exact) && !self.is_termination()
+    }
+    /// An obligation of a termination proof.
+    pub fn is_termination(&self) -> bool {
+        matches!(self, ObKind::Decreases | ObKind::DecreasesCall(_))
+    }
+    /// An obligation of partial correctness: neither a trap nor termination.
+    pub fn is_contract(&self) -> bool {
+        !self.is_trap() && !self.is_termination()
     }
     pub fn describe(&self) -> String {
         match self {
@@ -74,6 +88,8 @@ impl ObKind {
             ObKind::Implied(what) => format!("{what} (implied)"),
             ObKind::WellDefined(k) => format!("the clause is well-defined: {}", k.describe()),
             ObKind::Exact => "the number stays an exact integer (|v| <= 2^53)".into(),
+            ObKind::Decreases => "the loop's `decreases` measure is non-negative and decreases".into(),
+            ObKind::DecreasesCall(g) => format!("the recursive call makes `{g}`'s `decreases` measure smaller"),
         }
     }
 }
@@ -118,13 +134,22 @@ impl FnProof {
     /// No trap is reachable. Trap proofs assume loop invariants and callee
     /// postconditions, so those (and callee preconditions) must hold too.
     pub fn traps_proved(&self) -> bool {
-        self.unsupported.is_none() && self.obligations.iter().filter(|o| !matches!(o.kind, ObKind::Ensures(_) | ObKind::Implied(_))).all(|o| o.status == Status::Proved)
+        self.unsupported.is_none() && self.obligations.iter().filter(|o| !matches!(o.kind, ObKind::Ensures(_) | ObKind::Implied(_)) && !o.kind.is_termination()).all(|o| o.status == Status::Proved)
     }
     pub fn ensures_proved(&self) -> bool {
-        self.unsupported.is_none() && self.obligations.iter().filter(|o| !o.kind.is_trap()).all(|o| o.status == Status::Proved)
+        self.unsupported.is_none() && self.obligations.iter().filter(|o| o.kind.is_contract()).all(|o| o.status == Status::Proved)
     }
     pub fn all_proved(&self) -> bool {
         self.unsupported.is_none() && !self.vacuous && self.obligations.iter().all(|o| o.status == Status::Proved)
+    }
+    /// Every obligation except termination: what a trap proof that removes
+    /// run-time checks relies on.
+    pub fn proved_except_termination(&self) -> bool {
+        self.unsupported.is_none() && !self.vacuous && self.obligations.iter().filter(|o| !o.kind.is_termination()).all(|o| o.status == Status::Proved)
+    }
+    /// Every termination obligation (loop and recursion measures).
+    pub fn termination_proved(&self) -> bool {
+        self.unsupported.is_none() && !self.vacuous && self.obligations.iter().filter(|o| o.kind.is_termination()).all(|o| o.status == Status::Proved)
     }
 }
 
@@ -177,7 +202,8 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
     let f = &m.functions[fid as usize];
     SHAPE_ERROR.with(|s| s.set(false));
     let mut proof = FnProof { name: f.name.clone(), span: f.span, unsupported: None, vacuous: false, obligations: vec![], assumed: vec![] };
-    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new(), float_exact: false };
+    let sccs = zoni_core::ir::call_sccs(m).0;
+    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new(), float_exact: false, sccs };
     // Parameters.
     let mut env: Env = vec![None; f.locals.len()];
     let mut param_vals = vec![];
@@ -683,9 +709,37 @@ struct Cx<'m> {
     /// 2^53 is computed in floating point there: its exactness obligation
     /// would otherwise be dropped with the clause's other obligations.
     float_exact: bool,
+    /// Call-graph components (`zoni_core::ir::call_sccs`), for `decreases`.
+    sccs: Vec<usize>,
+}
+
+/// `after <lex before`, with `before` non-negative: a termination measure
+/// got smaller in a well-founded order.
+fn measure_lt(before: &[String], after: &[String]) -> String {
+    if before.is_empty() || before.len() != after.len() {
+        return "false".into();
+    }
+    let mut lt = "false".to_string();
+    for k in (0..before.len()).rev() {
+        lt = format!("(or (< {a} {b}) (and (= {a} {b}) {lt}))", a = after[k], b = before[k]);
+    }
+    let nonneg: Vec<String> = before.iter().map(|b| format!("(>= {b} 0)")).collect();
+    format!("(and {} {lt})", nonneg.join(" "))
 }
 
 impl<'m> Cx<'m> {
+    /// A termination measure's value: each clause as an integer term. Its
+    /// well-definedness is not an obligation: any total reading of the
+    /// clauses is a valid measure, and the compiled code never evaluates it.
+    fn measure(&mut self, fr: &mut Frame, dec: &[Expr], reach: &str) -> Vec<String> {
+        let mut out = vec![];
+        for d in dec {
+            let v = self.contract_expr(fr, d, reach, false).int();
+            out.push(self.define("Int", &v, "measure"));
+        }
+        out
+    }
+
     fn unsupported(&mut self, why: impl Into<String>) {
         if self.unsupported.is_none() {
             self.unsupported = Some(why.into());
@@ -900,7 +954,7 @@ impl<'m> Cx<'m> {
                     fr.env = n.env.clone();
                 }
             }
-            StmtKind::While { cond, body, step, inv } => {
+            StmtKind::While { cond, body, step, inv, dec } => {
                 // Entry: the invariant holds.
                 for i in inv {
                     let t = self.contract_expr(fr, i, &reach, true).bool();
@@ -936,6 +990,7 @@ impl<'m> Cx<'m> {
                 let head = self.define("Bool", &head, "head");
                 let c = self.expr(fr, cond, &head).bool();
                 let c = self.define("Bool", &c, "loop");
+                let m0 = if dec.is_empty() { vec![] } else { self.measure(fr, dec, &and(&head, &c)) };
                 let head_env = fr.env.clone();
                 let mut b = self.block(fr, body, and(&head, &c));
                 let mut to_step: Vec<St> = b.normal.take().into_iter().collect();
@@ -966,6 +1021,10 @@ impl<'m> Cx<'m> {
                         for i in inv {
                             let t = self.contract_expr(fr, i, &a.reach, true).bool();
                             self.ob(fr, ObKind::InvariantPreserved, i.span, &a.reach, t);
+                        }
+                        if !dec.is_empty() {
+                            let m1 = self.measure(fr, dec, &a.reach);
+                            self.ob(fr, ObKind::Decreases, dec[0].span, &a.reach, measure_lt(&m0, &m1));
                         }
                     }
                     out.ret.extend(after.ret);
@@ -1456,6 +1515,17 @@ impl<'m> Cx<'m> {
             genv[p as usize] = args.get(i).cloned();
         }
         let recursive = self.stack.contains(&fid);
+        // Within a recursive cycle, every call must make the measure smaller.
+        let me = self.m.functions.iter().position(|h| std::ptr::eq(h, fr.f));
+        if let Some(me) = me {
+            if self.sccs[me] == self.sccs[fid as usize] && !g.contract.decreases.is_empty() && !fr.f.contract.decreases.is_empty() {
+                let mut at_entry = Frame { f: fr.f, env: fr.entry.clone(), entry: fr.entry.clone(), result: None, via: fr.via.clone(), ret_ty: fr.ret_ty.clone() };
+                let before = self.measure(&mut at_entry, &fr.f.contract.decreases, reach);
+                let mut gm = Frame { f: g, env: genv.clone(), entry: genv.clone(), result: None, via: fr.via.clone(), ret_ty: g.ret.clone() };
+                let after = self.measure(&mut gm, &g.contract.decreases, reach);
+                self.ob(fr, ObKind::DecreasesCall(g.name.clone()), sp, reach, measure_lt(&before, &after));
+            }
+        }
         if has_contract || recursive || self.stack.len() as u32 > self.inline_depth {
             if has_contract {
                 self.assumed.insert(g.name.clone());
@@ -1816,6 +1886,7 @@ impl Replay {
             ObKind::Implied(_) => *t == T::EnsuresViolated && func == fname,
             ObKind::WellDefined(k) => self.kind_matches(k, span, fname),
             ObKind::Exact => false,
+            ObKind::Decreases | ObKind::DecreasesCall(_) => trap(T::DecreasesViolated),
         }
     }
 }

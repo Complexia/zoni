@@ -107,6 +107,10 @@ pub enum TrapKind {
     /// A loop invariant was false at the loop head after an iteration
     /// (contract checking only).
     InvariantViolated,
+    /// A termination measure (`decreases`) did not get smaller, or was
+    /// negative, at a loop's back edge or a recursive call (contract
+    /// checking only).
+    DecreasesViolated,
 }
 
 impl TrapKind {
@@ -125,6 +129,7 @@ impl TrapKind {
             TrapKind::ContractTooLarge => "contract arithmetic beyond 128 bits (not checked)",
             TrapKind::InvariantEntryViolated => "loop invariant false on entry",
             TrapKind::InvariantViolated => "loop invariant not preserved",
+            TrapKind::DecreasesViolated => "termination measure did not decrease",
         }
     }
 }
@@ -157,6 +162,9 @@ pub struct Interpreter<'m> {
     depth: u32,
     /// Contract clauses use mathematical integers.
     math: bool,
+    /// The call graph's components (`zoni_core::ir::call_sccs`), computed
+    /// when contracts are checked.
+    sccs: Option<Vec<usize>>,
 }
 
 enum Flow {
@@ -178,6 +186,7 @@ impl<'m> Interpreter<'m> {
             check_contracts: false,
             depth: 0,
             math: false,
+            sccs: None,
         }
     }
 
@@ -230,6 +239,51 @@ impl<'m> Interpreter<'m> {
         Ok((v, finals))
     }
 
+    /// A termination measure: each clause as a mathematical integer.
+    fn measure(&mut self, frame: &mut Frame, dec: &[Expr]) -> R<Vec<i128>> {
+        let was = self.math;
+        self.math = true;
+        let mut out = vec![];
+        for d in dec {
+            match self.expr(frame, d) {
+                Ok(v) => out.push(v.as_int()),
+                Err(t) => {
+                    self.math = was;
+                    return Err(t);
+                }
+            }
+        }
+        self.math = was;
+        Ok(out)
+    }
+
+    /// A recursive call must make the callee's measure, on its arguments,
+    /// smaller than the caller's on entry, which must not be negative.
+    fn check_recursive_call(&mut self, frame: &Frame, fid: FnId, args: &[Value], span: Span) -> R<()> {
+        let callee = &self.module.functions[fid as usize];
+        let caller = frame.f;
+        if callee.contract.decreases.is_empty() || caller.contract.decreases.is_empty() {
+            return Ok(());
+        }
+        let sccs = self.sccs.get_or_insert_with(|| zoni_core::ir::call_sccs(self.module).0);
+        let me = self.module.functions.iter().position(|g| std::ptr::eq(g, caller)).expect("caller in module");
+        if sccs[me] != sccs[fid as usize] {
+            return Ok(());
+        }
+        let mut at_entry = Frame { f: caller, locals: frame.old.clone(), result: None, old: frame.old.clone() };
+        let before = self.measure(&mut at_entry, &caller.contract.decreases)?;
+        let mut locals = vec![None; callee.locals.len()];
+        for (&p, a) in callee.params.iter().zip(args) {
+            locals[p as usize] = Some(a.clone());
+        }
+        let mut cf = Frame { f: callee, old: locals.clone(), locals, result: None };
+        let after = self.measure(&mut cf, &callee.contract.decreases)?;
+        if !zoni_core::ir::measure_decreases(&before, &after) {
+            return Err(Trap { kind: TrapKind::DecreasesViolated, span, function: caller.name.clone() });
+        }
+        Ok(())
+    }
+
     fn contract_clause(&mut self, frame: &mut Frame, e: &Expr) -> R<bool> {
         let was = self.math;
         self.math = true;
@@ -277,8 +331,9 @@ impl<'m> Interpreter<'m> {
                     self.block(frame, else_)
                 }
             }
-            StmtKind::While { cond, body, step, inv } => {
+            StmtKind::While { cond, body, step, inv, dec } => {
                 let mut entry = true;
+                let measured = self.check_contracts && !dec.is_empty();
                 loop {
                     self.tick(frame, s.span)?;
                     if self.check_contracts {
@@ -293,6 +348,7 @@ impl<'m> Interpreter<'m> {
                     if !self.expr(frame, cond)?.as_bool() {
                         break;
                     }
+                    let before = if measured { self.measure(frame, dec)? } else { vec![] };
                     match self.block(frame, body)? {
                         Flow::Break => break,
                         Flow::Return(v) => return Ok(Flow::Return(v)),
@@ -302,6 +358,10 @@ impl<'m> Interpreter<'m> {
                         Flow::Return(v) => return Ok(Flow::Return(v)),
                         Flow::Break => break,
                         _ => {}
+                    }
+                    // The back edge: the measure got smaller.
+                    if measured && !zoni_core::ir::measure_decreases(&before, &self.measure(frame, dec)?) {
+                        return Err(Trap { kind: TrapKind::DecreasesViolated, span: dec[0].span, function: frame.f.name.clone() });
                     }
                 }
                 Ok(Flow::Normal)
@@ -390,6 +450,9 @@ impl<'m> Interpreter<'m> {
                     vals.push(self.expr(frame, a)?);
                 }
                 let callee = &self.module.functions[*fid as usize];
+                if self.check_contracts {
+                    self.check_recursive_call(frame, *fid, &vals, e.span)?;
+                }
                 let (v, finals) = self.call_full(*fid, vals, e.span)?;
                 for (i, a) in args.iter().enumerate() {
                     if callee.mode(i) == ParamMode::InOut {

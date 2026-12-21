@@ -70,6 +70,15 @@ pub struct Contract {
     pub allocations: Option<u64>,
     /// The function promises that no trap is reachable.
     pub panics_never: bool,
+    /// A termination measure for recursion: integer expressions over the
+    /// parameters (contract semantics), compared lexicographically. Every
+    /// call to a function in the same call-graph cycle must make it smaller,
+    /// and it is never negative where such a call happens.
+    pub decreases: Vec<Expr>,
+    /// The source states a termination measure (on the function or a loop),
+    /// so termination is a requested guarantee. Implicit measures, such as a
+    /// `.zn` `for` loop's, do not count.
+    pub decreases_stated: bool,
     /// The last `implied` clauses of `ensures` were added by the frontend
     /// (for example "an error tag is a variant of its enum"), not written.
     pub implied: usize,
@@ -137,8 +146,10 @@ pub enum StmtKind {
     /// the loop. A `for (init; cond; update)` loop lowers to this form.
     /// `inv` are loop invariants: boolean clauses that hold each time the
     /// condition is about to be evaluated (contract semantics: mathematical
-    /// integers).
-    While { cond: Expr, body: Block, step: Block, inv: Vec<Expr> },
+    /// integers). `dec` is a termination measure: integer clauses, compared
+    /// lexicographically, that every iteration makes smaller and that are
+    /// never negative when the body runs. Empty: termination is not claimed.
+    While { cond: Expr, body: Block, step: Block, inv: Vec<Expr>, dec: Vec<Expr> },
     Break,
     Continue,
     Return(Option<Expr>),
@@ -408,6 +419,25 @@ impl Expr {
     }
 }
 
+/// Visit every statement in a block, nested ones included (before their
+/// children).
+pub fn walk_block_stmts<'a>(block: &'a Block, f: &mut dyn FnMut(&'a Stmt)) {
+    for s in block {
+        f(s);
+        match &s.kind {
+            StmtKind::If { then_, else_, .. } => {
+                walk_block_stmts(then_, f);
+                walk_block_stmts(else_, f);
+            }
+            StmtKind::While { body, step, .. } => {
+                walk_block_stmts(body, f);
+                walk_block_stmts(step, f);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Walk every expression in a block, in evaluation order.
 pub fn walk_block_exprs<'a>(block: &'a Block, f: &mut dyn FnMut(&'a Expr)) {
     for s in block {
@@ -440,5 +470,137 @@ pub fn walk_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
     f(e);
     for c in e.children() {
         walk_expr(c, f);
+    }
+}
+
+/// Termination measures: `after` is lexicographically smaller than
+/// `before`, and every component of `before` is non-negative (so the
+/// measures form a well-founded order). Measures of different lengths are
+/// never comparable.
+pub fn measure_decreases(before: &[i128], after: &[i128]) -> bool {
+    if before.len() != after.len() || before.is_empty() || before.iter().any(|&b| b < 0) {
+        return false;
+    }
+    for (a, b) in after.iter().zip(before) {
+        if a != b {
+            return a < b;
+        }
+    }
+    false
+}
+
+/// The call graph's strongly connected components: for each function, the
+/// id of its component, and whether that component is a cycle (a function
+/// that calls itself, or several that call one another). Calls inside
+/// contract clauses and invariants are not part of execution and are not
+/// counted.
+pub fn call_sccs(m: &Module) -> (Vec<usize>, Vec<bool>) {
+    let n = m.functions.len();
+    let callees: Vec<Vec<usize>> = m
+        .functions
+        .iter()
+        .map(|f| {
+            let mut out = vec![];
+            walk_block_exprs(&f.body, &mut |e| {
+                if let ExprKind::Call(g, _) = e.kind {
+                    out.push(g as usize);
+                }
+            });
+            out
+        })
+        .collect();
+    // Tarjan's algorithm, iteratively.
+    let mut index = vec![usize::MAX; n];
+    let mut low = vec![0; n];
+    let mut on = vec![false; n];
+    let mut stack = vec![];
+    let mut comp = vec![usize::MAX; n];
+    let mut ncomp = 0;
+    let mut next = 0;
+    for root in 0..n {
+        if index[root] != usize::MAX {
+            continue;
+        }
+        let mut work: Vec<(usize, usize)> = vec![(root, 0)];
+        index[root] = next;
+        low[root] = next;
+        next += 1;
+        stack.push(root);
+        on[root] = true;
+        while let Some(&mut (v, ref mut k)) = work.last_mut() {
+            if *k < callees[v].len() {
+                let w = callees[v][*k];
+                *k += 1;
+                if index[w] == usize::MAX {
+                    index[w] = next;
+                    low[w] = next;
+                    next += 1;
+                    stack.push(w);
+                    on[w] = true;
+                    work.push((w, 0));
+                } else if on[w] {
+                    low[v] = low[v].min(index[w]);
+                }
+            } else {
+                work.pop();
+                if let Some(&(u, _)) = work.last() {
+                    low[u] = low[u].min(low[v]);
+                }
+                if low[v] == index[v] {
+                    loop {
+                        let w = stack.pop().unwrap();
+                        on[w] = false;
+                        comp[w] = ncomp;
+                        if w == v {
+                            break;
+                        }
+                    }
+                    ncomp += 1;
+                }
+            }
+        }
+    }
+    let mut size = vec![0; ncomp];
+    for &c in &comp {
+        size[c] += 1;
+    }
+    let cyclic = (0..n).map(|i| size[comp[i]] > 1 || callees[i].contains(&i)).collect();
+    (comp, cyclic)
+}
+
+#[cfg(test)]
+mod scc_tests {
+    use super::*;
+
+    fn module(calls: &[&[u32]]) -> Module {
+        let span = crate::Span::default();
+        let functions = calls
+            .iter()
+            .enumerate()
+            .map(|(i, cs)| Function {
+                name: format!("f{i}"),
+                params: vec![],
+                modes: vec![],
+                ret: crate::Ty::Unit,
+                locals: vec![],
+                body: cs.iter().map(|&g| Stmt { kind: StmtKind::Expr(Expr::new(ExprKind::Call(g, vec![]), crate::Ty::Unit, span)), span }).collect(),
+                contract: Contract::default(),
+                origin: Origin::Zoni,
+                exported: false,
+                span,
+            })
+            .collect();
+        Module { functions, ..Default::default() }
+    }
+
+    #[test]
+    fn components_and_cycles() {
+        // 0 -> 1 -> 2 -> 1, 3 -> 3, 4 -> 0
+        let m = module(&[&[1], &[2], &[1], &[3], &[0]]);
+        let (comp, cyclic) = call_sccs(&m);
+        assert_eq!(comp[1], comp[2]);
+        assert_ne!(comp[0], comp[1]);
+        assert_ne!(comp[4], comp[0]);
+        assert_eq!(cyclic, vec![false, true, true, true, false]);
     }
 }

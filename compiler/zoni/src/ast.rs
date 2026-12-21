@@ -79,6 +79,8 @@ pub enum Clause {
     Effects(Vec<(String, Option<Expr>, Span)>, Span),
     Allocations(u64, Span),
     PanicsNever(Span),
+    /// `decreases e1, e2, ..`: a termination measure for recursion.
+    Decreases(Vec<Expr>, Span),
 }
 
 #[derive(Clone, Debug)]
@@ -105,7 +107,7 @@ pub enum StmtKind {
     Let { name: String, mutable: bool, ty: Option<TypeExpr>, init: Expr },
     Assign { target: Expr, op: Option<BinOp>, value: Expr },
     If { cond: Expr, then_: Block, else_: Block },
-    While { cond: Expr, inv: Vec<Expr>, body: Block },
+    While { cond: Expr, inv: Vec<Expr>, dec: Vec<Expr>, body: Block },
     For { var: String, lo: Expr, hi: Expr, inv: Vec<Expr>, body: Block },
     Return(Option<Expr>),
     Break,

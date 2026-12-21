@@ -856,3 +856,42 @@ Smaller fixes: the trusted base names the C compiler that was used. The trap-fre
 - The TypeScript → Core translation is tested, not proved, and the evidence lists it as trusted.
 - On the proved Rattle path, a contract left out of an `.internal` clone does not appear in the evidence: only the Core name is looked up.
 - `strict_builds` returns early, and passes, when Z3 or Clang is missing, as the other tool-dependent tests do. It prints "skipping". Reports from full runs count those lines.
+
+## 2026-12-21 · E29: Termination measures
+
+**Problem.** Build evidence (E27) separated partial correctness from termination, but it could establish termination only for code without loops or recursion. Every loop got "only partial correctness is claimed", even a loop as simple as a countdown. A proved `ensures` on a function that may never return says little.
+
+**Built.**
+- **Syntax.** `.zn` accepts `decreases e1, e2, ..` on `while` loops (next to `invariant`) and on functions. The clauses are integer expressions, under contract semantics (mathematical integers), compared lexicographically. A `for` loop gets the implicit measure `end - i`, which the prover checks like a written one.
+- **Core and checks.** Core carries `While.dec` and `Contract.decreases`, plus `decreases_stated`, which records whether the source wrote any measure (implicit ones do not count). `zoni_core::ir::call_sccs` computes the call graph's cycles (Tarjan). The Core checker requires integer measures, and one length across a recursive cycle.
+- **Proof obligations** (`compiler/prove`). Both kinds are termination obligations, kept apart from trap and partial-correctness obligations:
+  - **`Decreases`** for loops. At each back edge, the measure at the start of the iteration (taken after the invariants and the condition) is non-negative, and the measure now is lexicographically smaller.
+  - **`DecreasesCall`** for a call within a recursive cycle, inlined or not. The callee's measure on its arguments is smaller than the caller's measure on entry, which is non-negative.
+
+  Well-definedness of a measure is not an obligation. Any total reading of its clauses is a valid measure, and compiled code never evaluates it.
+- **Interpreter.** `zoni run --contracts` checks both kinds at run time and traps with "termination measure did not decrease". A refuted termination obligation is therefore replayed like every other refutation.
+- **What counts as termination** (`strict::terminates`). A function terminates if it, and every function it can reach, are each fine on their own:
+  - every loop has a measure;
+  - a function in a recursive cycle has a measure;
+  - Z3 proved every termination obligation.
+
+  A measure proof may assume loop invariants, callee preconditions and assumed callee contracts. So wherever a measure is involved, here or in a direct callee, those must be established too. Loop-free, non-recursive code still terminates structurally.
+- **Strict builds.** A stated measure is a requested guarantee: `--strict` fails unless termination is established, and it names the reason. Termination means every call that meets the `requires` ends, by returning or by trapping, without relying on the call-depth limit. Measures are proved on the source's Core. Number lowering drops them from the lowered code, and Rattle is not asked to prove termination.
+
+**Results.**
+- `tests/strict/terminates.zn` passes strict, with termination "proved" for every function. It covers a countdown, `gcd` by recursion, a lexicographic pair, mutual recursion with one measure, a `for` loop without a written measure, and a loop whose measure relies on a callee's established `ensures`.
+- `tests/strict/terminates_fails.zn` fails with exactly 7 named failures:
+  - `spin`: a measure that does not decrease. It is unproved, not refuted, because without an invariant the loop variable is unconstrained at the head, and the model's input does not fail.
+  - `same`: refuted, and replayed by the interpreter.
+  - `skip`: the measure relies on a refuted invariant.
+  - `uses_grow`: the measure relies on a refuted callee contract.
+  - `ping`: a measured function in a cycle with an unmeasured one.
+  - The remaining two failures are the refuted invariant and the refuted contract themselves.
+- `tests/reject/zn_decreases_bool.zn` rejects a boolean measure (ZN0102).
+
+**Trust.** Unchanged in kind: termination is proved on Core by Z3, under the same encoding as the other proofs (TRUST.md). It says nothing about resource exhaustion, and the call-depth trap is a trap, not non-termination.
+
+**Open.**
+- TypeScript has no `decreases` syntax yet. Its loops get "not established" unless they are loop-free.
+- Measures over `number` (exact-integer `f64`) are not supported.
+- A loop measure could often be inferred from the loop's condition and the range analysis's facts (`n - i` for `i < n` with `i` increasing).

@@ -68,17 +68,38 @@ fn z3_version() -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Does `f` provably terminate? Only structurally: no loops, no recursion,
-/// and every callee terminates.
-fn terminates(m: &Module) -> Vec<bool> {
-    fn has_loop(b: &Block) -> bool {
-        b.iter().any(|s| match &s.kind {
-            StmtKind::While { .. } => true,
-            StmtKind::If { then_, else_, .. } => has_loop(then_) || has_loop(else_),
-            _ => false,
-        })
+/// Termination per function: `Ok(how)` when every execution of a call
+/// that meets the `requires` ends (returns or traps, without relying on the
+/// call-depth limit), or `Err(why not)`. A function terminates when it and
+/// everything it can call are each fine on their own: every loop has a
+/// `decreases` measure, a function in a recursive cycle has one too, and Z3
+/// proved every measure (journal E29). Loop-free, non-recursive code needs
+/// no measure.
+///
+/// A measure proof may rely on loop invariants, callee preconditions and
+/// assumed callee contracts, so those must be established too wherever a
+/// measure is involved (here or in a direct callee, whose measure assumed
+/// its own `requires`).
+fn terminates(m: &Module, proofs: &[zoni_prove::FnProof], established: &BTreeMap<String, bool>) -> Vec<Result<&'static str, String>> {
+    fn loops(b: &Block, all: &mut usize, measured: &mut usize) {
+        for s in b {
+            match &s.kind {
+                StmtKind::While { body, step, dec, .. } => {
+                    *all += 1;
+                    *measured += !dec.is_empty() as usize;
+                    loops(body, all, measured);
+                    loops(step, all, measured);
+                }
+                StmtKind::If { then_, else_, .. } => {
+                    loops(then_, all, measured);
+                    loops(else_, all, measured);
+                }
+                _ => {}
+            }
+        }
     }
     let n = m.functions.len();
+    let (_, cyclic) = zoni_core::ir::call_sccs(m);
     let callees: Vec<BTreeSet<usize>> = m
         .functions
         .iter()
@@ -92,20 +113,71 @@ fn terminates(m: &Module) -> Vec<bool> {
             out
         })
         .collect();
-    // Least fixpoint: a function terminates once all its callees are known to.
-    let mut ok = vec![false; n];
-    loop {
-        let mut changed = false;
-        for i in 0..n {
-            if !ok[i] && !has_loop(&m.functions[i].body) && callees[i].iter().all(|&g| ok[g]) {
-                ok[i] = true;
-                changed = true;
+    let measured_any: Vec<bool> = m
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let (mut all, mut measured) = (0, 0);
+            loops(&f.body, &mut all, &mut measured);
+            measured > 0 || cyclic[i]
+        })
+        .collect();
+    let local: Vec<Result<(), String>> = m
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let (mut all, mut measured) = (0, 0);
+            loops(&f.body, &mut all, &mut measured);
+            if measured < all {
+                return Err(format!("{} of its {all} loop(s) have no `decreases` measure", all - measured));
             }
-        }
-        if !changed {
-            return ok;
-        }
-    }
+            if cyclic[i] && f.contract.decreases.is_empty() {
+                return Err("it is recursive and has no `decreases` measure".into());
+            }
+            if measured_any[i] || callees[i].iter().any(|&g| measured_any[g]) {
+                let Some(p) = proofs.iter().find(|p| p.name == f.name) else { return Err("Z3 is not available".into()) };
+                if p.unsupported.is_some() || p.vacuous {
+                    return Err("its proof is unsupported or vacuous".into());
+                }
+                if let Some(o) = p.obligations.iter().find(|o| o.kind.is_termination() && o.status != Ob::Proved) {
+                    return Err(format!("{}: {}", ob_status(&o.status), o.kind.describe()));
+                }
+                let relied = |k: &zoni_prove::ObKind| k.is_contract() && !matches!(k, zoni_prove::ObKind::Ensures(_) | zoni_prove::ObKind::Implied(_));
+                if let Some(o) = p.obligations.iter().find(|o| relied(&o.kind) && o.status != Ob::Proved) {
+                    return Err(format!("it relies on what is not established ({}: {})", ob_status(&o.status), o.kind.describe()));
+                }
+                if let Some(g) = p.assumed.iter().find(|g| !established.get(g.as_str()).copied().unwrap_or(false)) {
+                    return Err(format!("it relies on the contract of `{g}`, which is not established"));
+                }
+            }
+            Ok(())
+        })
+        .collect();
+    (0..n)
+        .map(|i| {
+            if let Err(e) = &local[i] {
+                return Err(e.clone());
+            }
+            // Everything reachable must be fine on its own.
+            let mut seen = BTreeSet::from([i]);
+            let mut work = vec![i];
+            let mut measures = measured_any[i];
+            while let Some(g) = work.pop() {
+                for &h in &callees[g] {
+                    if seen.insert(h) {
+                        if local[h].is_err() {
+                            return Err(format!("it can call `{}`, which is not shown to terminate", m.functions[h].name));
+                        }
+                        measures |= measured_any[h];
+                        work.push(h);
+                    }
+                }
+            }
+            Ok(if measures { "Z3 proved every `decreases` measure it relies on, and every callee terminates" } else { "structural: no loops or recursion, and every callee terminates" })
+        })
+        .collect()
 }
 
 /// Which functions' contracts are established: the function's own proof
@@ -118,7 +190,7 @@ pub fn contracts_established(m: &Module, proofs: &[zoni_prove::FnProof]) -> BTre
         .functions
         .iter()
         .map(|f| {
-            let own = proof_of(&f.name).is_some_and(|p| p.unsupported.is_none() && !p.vacuous && p.obligations.iter().filter(|o| !o.kind.is_trap()).all(|o| o.status == Ob::Proved));
+            let own = proof_of(&f.name).is_some_and(|p| p.unsupported.is_none() && !p.vacuous && p.obligations.iter().filter(|o| o.kind.is_contract()).all(|o| o.status == Ob::Proved));
             (f.name.clone(), own)
         })
         .collect();
@@ -169,10 +241,10 @@ pub fn assemble(src: &SourceFile, path: &std::path::Path, m: &Module, v: &Verify
         failures.push("Z3 is not available (set ZONI_Z3), so no contract or trap proof can be established".into());
     }
     let fps: BTreeMap<String, zoni_verify::evidence::Fingerprint> = zoni_verify::evidence::fingerprints(m).into_iter().map(|f| (f.name.clone(), f)).collect();
-    let term = terminates(m);
     let proof_of = |name: &str| v.proofs.iter().find(|p| p.name == name);
 
     let contract_ok = contracts_established(m, &v.proofs);
+    let term = terminates(m, &v.proofs, &contract_ok);
 
     let mut fns = vec![];
     for (i, f) in m.functions.iter().enumerate() {
@@ -191,7 +263,7 @@ pub fn assemble(src: &SourceFile, path: &std::path::Path, m: &Module, v: &Verify
             Some(p) if p.unsupported.is_some() => ("unsupported", p.unsupported.clone().unwrap_or_default()),
             Some(p) if p.vacuous => ("vacuous", "the `requires` clauses can never hold together".to_string()),
             Some(p) => {
-                let bad: Vec<&zoni_prove::Obligation> = p.obligations.iter().filter(|o| !o.kind.is_trap() && o.status != Ob::Proved).collect();
+                let bad: Vec<&zoni_prove::Obligation> = p.obligations.iter().filter(|o| o.kind.is_contract() && o.status != Ob::Proved).collect();
                 if let Some(o) = bad.iter().find(|o| matches!(o.status, Ob::Refuted { .. })) {
                     ("refuted", format!("{} (line {})", o.kind.describe(), src.line_col(o.span.lo).0))
                 } else if let Some(o) = bad.first() {
@@ -216,6 +288,11 @@ pub fn assemble(src: &SourceFile, path: &std::path::Path, m: &Module, v: &Verify
                     .collect()
             })
             .unwrap_or_default();
+
+        // Termination, when the source states a measure.
+        if let (true, Err(why)) = (f.contract.decreases_stated, &term[i]) {
+            failures.push(format!("`{}`: termination not established: {why}", f.name));
+        }
 
         // Trap freedom (on Core).
         let traps = claim("reachable traps");
@@ -299,10 +376,9 @@ pub fn assemble(src: &SourceFile, path: &std::path::Path, m: &Module, v: &Verify
                 "assumes": proof.map(|p| p.assumed.clone()).unwrap_or_default(),
                 "obligations": obligations,
             },
-            "termination": if term[i] {
-                json!({"status": "proved", "by": "structural: no loops or recursion, and every callee terminates"})
-            } else {
-                json!({"status": "not established", "by": "it has loops or recursion; only partial correctness is claimed"})
+            "termination": match &term[i] {
+                Ok(by) => json!({"status": "proved", "by": by, "stated": f.contract.decreases_stated}),
+                Err(why) => json!({"status": "not established", "by": format!("{why}; only partial correctness is claimed"), "stated": f.contract.decreases_stated}),
             },
             "trap_freedom": traps.map(|c| json!({"status": if traps_none { "proved" } else { "not established" }, "reachable_traps": c.value, "analysis": c.status.name(), "by": c.by})),
             "memory_safety": {"status": mem, "by": mem_by, "checks_omitted_in": omitted},

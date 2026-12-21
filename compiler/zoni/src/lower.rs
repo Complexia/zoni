@@ -180,6 +180,17 @@ pub fn lower_file(file: &ast::File) -> (Module, Vec<Diagnostic>) {
     (module, lw.diags)
 }
 
+/// Whether a `while` in `b` states a `decreases` measure (a `for` loop's
+/// measure is implicit, not stated).
+fn ast_states_decreases(b: &ast::Block) -> bool {
+    b.iter().any(|s| match &s.kind {
+        ast::StmtKind::While { dec, body, .. } => !dec.is_empty() || ast_states_decreases(body),
+        ast::StmtKind::For { body, .. } => ast_states_decreases(body),
+        ast::StmtKind::If { then_, else_, .. } => ast_states_decreases(then_) || ast_states_decreases(else_),
+        _ => false,
+    })
+}
+
 struct FnCx {
     locals: Vec<Local>,
     scopes: Vec<Vec<(String, VarId)>>,
@@ -433,6 +444,10 @@ impl Lowerer {
                     }
                 }
                 Clause::Allocations(n, _) => contract.allocations = Some(*n),
+                Clause::Decreases(dec, _) => {
+                    contract.decreases = self.measure(&mut cx, dec, Mode::Requires);
+                    contract.decreases_stated = true;
+                }
                 Clause::PanicsNever(_) => contract.panics_never = true,
                 Clause::Effects(list, _) => {
                     declared_effects = true;
@@ -480,6 +495,7 @@ impl Lowerer {
         }
         // Body.
         let mut body = self.block(&mut cx, &f.body, true);
+        contract.decreases_stated |= ast_states_decreases(&f.body);
         let errors_now = self.diags.iter().filter(|d| d.is_error()).count();
         if ret != Ty::Unit && !ir_block_diverges(&body) && errors_now == errors_before {
             let mut d = Diagnostic::error("ZN0304", f.span, format!("`{}` may reach the end of its body without returning a value", f.name));
@@ -562,11 +578,12 @@ impl Lowerer {
                 cx.moved.extend(after_t);
                 one(SK::If { cond: c, then_: t, else_: e })
             }
-            StmtKind::While { cond, inv, body } => {
+            StmtKind::While { cond, inv, dec, body } => {
                 let c = self.bool_expr(cx, cond, Mode::Body)?;
                 let inv = self.invariants(cx, inv);
+                let dec = self.measure(cx, dec, Mode::Invariant);
                 let b = self.loop_body(cx, body);
-                one(SK::While { cond: c, body: b, step: vec![], inv })
+                one(SK::While { cond: c, body: b, step: vec![], inv, dec })
             }
             StmtKind::For { var, lo, hi, inv, body } => {
                 let (lo_e, hi_e) = if is_untyped_lit(lo) {
@@ -606,12 +623,16 @@ impl Lowerer {
                 let cond = ir::Expr::binary(CB::Lt, ivar.clone(), ir::Expr::var(end, t.clone(), sp), Ty::Bool, sp);
                 // `i < end <= MAX` holds whenever the step runs, so the
                 // increment cannot wrap.
-                let step = ir::Expr::intrinsic(Intrinsic::WrappingAdd, vec![ivar, ir::Expr::lit_int(1, it, sp)], t.clone(), sp);
+                let step = ir::Expr::intrinsic(Intrinsic::WrappingAdd, vec![ivar.clone(), ir::Expr::lit_int(1, it, sp)], t.clone(), sp);
+                // Every `for` loop terminates: `end - i` (contract arithmetic,
+                // so it cannot wrap) shrinks by one per iteration. The prover
+                // checks it like a written measure.
+                let dec = vec![ir::Expr::binary(CB::Sub, ir::Expr::var(end, t.clone(), sp), ivar, t.clone(), sp)];
                 Ok(vec![
                     CStmt { kind: SK::Let { var: end, init: hi_e }, span: sp },
                     CStmt { kind: SK::Let { var: start, init: lo_e }, span: sp },
                     CStmt { kind: SK::Let { var: iv, init: ir::Expr::var(start, t.clone(), sp) }, span: sp },
-                    CStmt { kind: SK::While { cond, body: b, step: vec![CStmt { kind: SK::Assign { var: iv, value: step }, span: sp }], inv: invs }, span: sp },
+                    CStmt { kind: SK::While { cond, body: b, step: vec![CStmt { kind: SK::Assign { var: iv, value: step }, span: sp }], inv: invs, dec }, span: sp },
                 ])
             }
             StmtKind::Return(e) => {
@@ -672,6 +693,22 @@ impl Lowerer {
             cx.result_locals.insert(v);
         }
         Ok(vec![CStmt { kind: SK::Let { var: v, init: e }, span: sp }])
+    }
+
+    /// A termination measure: integer clauses (contract semantics).
+    fn measure(&mut self, cx: &mut FnCx, dec: &[ast::Expr], mode: Mode) -> Vec<ir::Expr> {
+        let mut out = vec![];
+        for e in dec {
+            if let Ok(x) = self.expr(cx, e, None, mode) {
+                if x.ty.is_int() {
+                    out.push(x);
+                } else {
+                    let d = Diagnostic::error("ZN0102", x.span, format!("a `decreases` measure must be an integer, not {}", x.ty));
+                    self.push(d);
+                }
+            }
+        }
+        out
     }
 
     fn invariants(&mut self, cx: &mut FnCx, inv: &[ast::Expr]) -> Vec<ir::Expr> {
