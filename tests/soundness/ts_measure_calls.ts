@@ -46,10 +46,13 @@ export function cycleMeasure(n: number): number {
 }
 
 // A measure that calls a function of its own cycle; the call's value is
-// ignored, so the measure is `n`.
+// ignored, so the measure is `n`. The trivial `ensures` keeps the calls
+// between the two modular (a callee without one is inlined), which halves
+// the obligations.
 export function isEven(n: number): boolean {
   "use native"
   "requires n >= 0 && n <= 1000 && Math.floor(n) === n"
+  "ensures result || !result"
   "decreases n + (isOdd(n) ? 0 : 0)"
   if (n === 0) return true
   return isOdd(n - 1)
@@ -58,6 +61,7 @@ export function isEven(n: number): boolean {
 export function isOdd(n: number): boolean {
   "use native"
   "requires n >= 0 && n <= 1000 && Math.floor(n) === n"
+  "ensures result || !result"
   "decreases n"
   if (n === 0) return false
   return isEven(n - 1)
