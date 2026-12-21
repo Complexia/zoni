@@ -1294,6 +1294,7 @@ fn prove_text(src: &SourceFile, p: &zoni_prove::FnProof) -> String {
             // well-definedness obligations is not proved.
             Status::Proved if undefined_somewhere(p, o) => ("proved ", "\n           only where the clause is defined: a well-definedness obligation for it is not proved".to_string()),
             Status::Proved => ("proved ", String::new()),
+            Status::Unknown if zoni_prove::opaque_kind(&o.kind) => ("UNKNOWN", " not encoded".to_string()),
             Status::Unknown => ("UNKNOWN", " solver gave up".to_string()),
             Status::Refuted { args, replay } => {
                 let at = replay.at.map(|s| format!(" (line {})", src.line_col(s.lo).0)).unwrap_or_default();

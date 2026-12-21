@@ -221,7 +221,11 @@ impl<'m> Interpreter<'m> {
                 }
             }
         }
+        // A callee runs with machine arithmetic even when a contract clause
+        // calls it, as the prover inlines it (journal E29).
+        let was = std::mem::replace(&mut self.math, false);
         let flow = self.block(&mut frame, &f.body);
+        self.math = was;
         self.depth -= 1;
         let v = match flow? {
             Flow::Return(v) => v,

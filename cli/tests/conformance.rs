@@ -237,6 +237,9 @@ fn trap_proofs_omit_checks() {
         assert_eq!(out.status.code(), Some(3), "{f}: {out:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "trap: index out of bounds", "{f}");
     }
+    // A callee called from a clause runs with machine arithmetic (review 10).
+    let (ok, text) = zoni(&["run", "--contracts", "tests/soundness/contract_call_callees.zn", "big_f", "255"]);
+    assert!(!ok && text.contains("arithmetic overflow in `big`"), "{text}");
     let (ok, text) = zoni(&["build", "--emit-c", "examples/binary/sniff.ts", "-o", exe_s]);
     assert!(ok, "{text}");
     for f in ["looksBinary", "highShare"] {

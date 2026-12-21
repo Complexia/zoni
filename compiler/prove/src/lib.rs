@@ -58,11 +58,25 @@ pub enum ObKind {
     /// A call within a recursive cycle makes the callee's `decreases`
     /// measure smaller than the caller's (termination).
     DecreasesCall(String),
+    /// A contract clause calls a function whose body has a loop or
+    /// recursion (or lies past the inlining depth). The prover does not
+    /// follow such a body in a clause, so it cannot show the call returns
+    /// without trapping: never proved, never refuted.
+    Opaque(String),
+}
+
+/// Whether the obligation is an `Opaque` call, possibly inside clauses.
+pub fn opaque_kind(k: &ObKind) -> bool {
+    match k {
+        ObKind::Opaque(_) => true,
+        ObKind::WellDefined(k) => opaque_kind(k),
+        _ => false,
+    }
 }
 
 impl ObKind {
     pub fn is_trap(&self) -> bool {
-        !matches!(self, ObKind::CalleeRequires(..) | ObKind::InvariantEntry | ObKind::InvariantPreserved | ObKind::Ensures(_) | ObKind::Implied(_) | ObKind::WellDefined(_) | ObKind::Exact) && !self.is_termination()
+        !matches!(self, ObKind::CalleeRequires(..) | ObKind::Opaque(_) | ObKind::InvariantEntry | ObKind::InvariantPreserved | ObKind::Ensures(_) | ObKind::Implied(_) | ObKind::WellDefined(_) | ObKind::Exact) && !self.is_termination()
     }
     /// An obligation of a termination proof.
     pub fn is_termination(&self) -> bool {
@@ -90,6 +104,7 @@ impl ObKind {
             ObKind::Exact => "the number stays an exact integer (|v| <= 2^53)".into(),
             ObKind::Decreases => "the loop's `decreases` measure is non-negative and decreases".into(),
             ObKind::DecreasesCall(g) => format!("the recursive call makes `{g}`'s `decreases` measure smaller"),
+            ObKind::Opaque(g) => format!("the call to `{g}` returns without failing (not followed in a clause: `{g}` has a loop or recursion)"),
         }
     }
 }
@@ -185,14 +200,16 @@ pub fn prove_module(m: &Module, opts: &Options) -> Vec<FnProof> {
     let done: std::sync::Mutex<Vec<Option<FnProof>>> = std::sync::Mutex::new((0..n).map(|_| None).collect());
     std::thread::scope(|sc| {
         for _ in 0..workers {
-            sc.spawn(|| loop {
+            // Replaying a counterexample runs the interpreter, which can
+            // recurse to the call-depth limit: give it the main thread's stack.
+            std::thread::Builder::new().stack_size(1 << 30).spawn_scoped(sc, || loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if i >= n {
                     return;
                 }
                 let p = prove_function(m, i as FnId, opts);
                 done.lock().unwrap()[i] = Some(p);
-            });
+            }).expect("start a prover thread");
         }
     });
     done.into_inner().unwrap().into_iter().map(|p| p.expect("every function proved")).collect()
@@ -288,6 +305,10 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
     let mut stop_at = None;
     for (i, ob) in obs.iter_mut().enumerate() {
         if opts.early_exit.as_ref().is_some_and(|known| known.iter().any(|(k, s, v)| *k == ob.kind && *s == ob.span && *v == ob.via)) {
+            continue;
+        }
+        if !proof.vacuous && opaque_kind(&ob.kind) {
+            // Never sent to Z3: the clause's call is not encoded.
             continue;
         }
         if proof.vacuous || slicer.conjunct_of(&ob.cond, &ob.reach) {
@@ -1526,7 +1547,23 @@ impl<'m> Cx<'m> {
     #[allow(clippy::too_many_arguments)]
     fn contract_call(&mut self, fr: &Frame, fid: FnId, args: Vec<SVal>, genv: Env, sp: Span, reach: &str, recursive: bool) -> (SVal, Vec<SVal>) {
         let g = &self.m.functions[fid as usize];
-        if !self.loop_free[fid as usize] || recursive || self.stack.len() as u32 > self.inline_depth {
+        let opaque = !self.loop_free[fid as usize] || recursive || self.stack.len() as u32 > self.inline_depth;
+        // A recursive callee's preconditions are not evaluated again (a
+        // clause that calls its own function would never stop unfolding);
+        // the call is opaque, so its obligation stays unproved.
+        if !(recursive || self.stack.len() as u32 > self.inline_depth) {
+            let mut gf = Frame { f: g, env: genv.clone(), entry: genv.clone(), result: None, via: fr.via.clone(), ret_ty: g.ret.clone() };
+            let mut pre = reach.to_string();
+            self.stack.push(fid);
+            for (k, r) in g.contract.requires.iter().enumerate() {
+                let t = self.contract_expr(&mut gf, r, &pre.clone(), true).bool();
+                self.ob(fr, ObKind::CalleeRequires(g.name.clone(), k), sp, &pre.clone(), t.clone());
+                pre = and(&pre, &t);
+            }
+            self.stack.pop();
+        }
+        if opaque {
+            self.ob(fr, ObKind::Opaque(g.name.clone()), sp, reach, "false".into());
             let result = self.fresh(&g.ret, &format!("{}.opaque", g.name));
             let mut finals = args.clone();
             for (i, &p) in g.params.iter().enumerate() {
@@ -1535,13 +1572,6 @@ impl<'m> Cx<'m> {
                 }
             }
             return (result, finals);
-        }
-        let mut gf = Frame { f: g, env: genv.clone(), entry: genv.clone(), result: None, via: fr.via.clone(), ret_ty: g.ret.clone() };
-        let mut pre = reach.to_string();
-        for (k, r) in g.contract.requires.iter().enumerate() {
-            let t = self.contract_expr(&mut gf, r, &pre.clone(), true).bool();
-            self.ob(fr, ObKind::CalleeRequires(g.name.clone(), k), sp, &pre.clone(), t.clone());
-            pre = and(&pre, &t);
         }
         // The body runs with machine semantics, as the interpreter runs it;
         // calls inside it stay contract calls (`contract_depth` is kept).
@@ -1935,7 +1965,7 @@ impl Replay {
             ObKind::Ensures(_) => trap(T::EnsuresViolated) && func == fname,
             ObKind::Implied(_) => *t == T::EnsuresViolated && func == fname,
             ObKind::WellDefined(k) => self.kind_matches(k, span, fname),
-            ObKind::Exact => false,
+            ObKind::Exact | ObKind::Opaque(_) => false,
             ObKind::Decreases | ObKind::DecreasesCall(_) => trap(T::DecreasesViolated),
         }
     }
