@@ -339,21 +339,31 @@ fn real_main() -> ExitCode {
             if strict || evidence.is_some() {
                 let out = frontend(&src);
                 let v = verify_module(&src, &out.module, prove_options_build());
-                let settings = strict::Settings { backend: &backend, proved, lowered: !no_lower, trap_proofs: trap_proofs && backend == "c", output: &output, strict };
-                let (doc, failures) = strict::assemble(&src, &file, &out.module, &v, &info, &settings);
+                let settings = strict::Settings { backend: &backend, proved, lowered: !no_lower, trap_proofs: trap_proofs && backend == "c", output: &output, strict, cc: &cc };
+                let (mut doc, failures) = strict::assemble(&src, &file, &out.module, &v, &info, &settings);
+                // A failed strict build leaves nothing behind that could be
+                // mistaken for its output: not the executable, not the C.
+                let failed = strict && !failures.is_empty();
+                if failed {
+                    let _ = std::fs::remove_file(&output);
+                    let _ = std::fs::remove_file(output.with_extension("c"));
+                    doc["output"]["removed"] = serde_json::json!(true);
+                }
                 if let Some(p) = &evidence {
                     if let Err(e) = std::fs::write(p, serde_json::to_string_pretty(&doc).unwrap() + "\n") {
                         eprintln!("error: cannot write {}: {e}", p.display());
+                        if strict {
+                            let _ = std::fs::remove_file(&output);
+                        }
                         return ExitCode::from(2);
                     }
                     eprintln!("wrote the build's evidence to {}", p.display());
                 }
-                if strict && !failures.is_empty() {
+                if failed {
                     eprintln!("error: strict build failed: {} requested guarantee(s) not established", failures.len());
                     for f in &failures {
                         eprintln!("  {f}");
                     }
-                    let _ = std::fs::remove_file(&output);
                     return ExitCode::FAILURE;
                 }
                 if strict {
@@ -1151,8 +1161,17 @@ fn prove_details(m: &zoni_core::Module, opts: &zoni_prove::Options) -> (Vec<zoni
     let proofs = zoni_prove::prove_module(m, opts);
     // No trap is reachable from `f` if its own obligations (including
     // inlined callees) are proved and every callee is trap-free too.
+    // A proof assumes the contracts of the callees it does not inline, so
+    // it only counts when those contracts are established; and no proof
+    // covers the call-depth limit, which recursion can reach.
     let n = m.functions.len();
-    let mut safe: Vec<bool> = proofs.iter().map(|p| p.traps_proved() && !p.vacuous).collect();
+    let established = strict::contracts_established(m, &proofs);
+    let depth = zoni_verify::effects::depth_can_trap(m);
+    let mut safe: Vec<bool> = proofs
+        .iter()
+        .enumerate()
+        .map(|(i, p)| p.traps_proved() && !p.vacuous && !depth[i] && p.assumed.iter().all(|g| established.get(g).copied().unwrap_or(false)))
+        .collect();
     loop {
         let mut changed = false;
         for i in 0..n {

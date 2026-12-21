@@ -840,7 +840,19 @@ The contract proofs in a build use a fixed Z3 resource budget (50,000,000 per ob
 
 **Regression test.** `strict_builds` in `cli/tests/conformance.rs`.
 
+**Adversarial review.** An independent review confirmed that no unproved, unsupported, vacuous or assumed contract got through, and that `zoni verify` was unchanged on 105 files. It also found these defects, now fixed and covered by tests:
+1. **`panics never` and `effects {}` passed on recursion that always traps on the call-depth limit.** Strict passed, the evidence said "no traps", and the executable exited with "call depth limit exceeded". The effect analysis and the proof fixpoint both ignored that trap. Now a call that can recur, or a call chain as long as the limit, is a panic site with the reason (`zoni_verify::effects::depth_can_trap`), and no trap proof covers it. This changes `zoni verify` too: recursive functions no longer claim to have no reachable traps.
+2. **Trap freedom was reported as proved when the proof assumed a refuted callee contract** (`b[small(x)]` with `small`'s `ensures result < 4` refuted). The C build was not affected, because its check omission already required every assumed callee to be fully proved. Now every report requires the assumed contracts to be established (`strict::contracts_established`, the same greatest fixpoint the contracts use).
+3. **The source hash was read from disk after the build,** so an edit during the build was recorded instead of the compiled text. Now the loaded text is hashed.
+4. **A failed strict build left the executable behind when the evidence could not be written.** Now the executable and the C file are removed before the evidence is written, and the evidence records `"removed": true`.
+5. **A refuted loop invariant passed strict when the function had no contract.** Invariants now count as stated guarantees.
+6. **A contract with only `requires` could never pass a strict proved Rattle build.** Without an `ensures`, the compiled code has nothing left to prove, so it now reports "nothing to prove".
+
+Smaller fixes: the trusted base names the C compiler that was used. The trap-freedom entry says "proved" or "not established", with the analysis's reachable traps listed separately. Tests: `tests/strict/review.zn` and `tests/strict/requires_only.zn` in `strict_builds`.
+
 **Open.**
 - Termination beyond loop-free code needs `decreases` clauses.
 - `zoni verify --save` and build evidence use two schemas. `zoni evidence` should also check build evidence against the executable's hash.
 - The TypeScript → Core translation is tested, not proved, and the evidence lists it as trusted.
+- On the proved Rattle path, a contract left out of an `.internal` clone does not appear in the evidence: only the Core name is looked up.
+- `strict_builds` returns early, and passes, when Z3 or Clang is missing, as the other tool-dependent tests do. It prints "skipping". Reports from full runs count those lines.

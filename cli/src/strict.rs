@@ -47,12 +47,19 @@ pub struct Settings<'a> {
     pub trap_proofs: bool,
     pub output: &'a std::path::Path,
     pub strict: bool,
+    /// The C compiler, for the trusted base.
+    pub cc: &'a str,
 }
 
 fn sha256_file(p: &std::path::Path) -> Option<String> {
+    Some(sha256_bytes(&std::fs::read(p).ok()?))
+}
+
+/// The source's hash is of the text that was compiled, not of the file
+/// afterwards (it may have changed during the build).
+fn sha256_bytes(b: &[u8]) -> String {
     use sha2::Digest;
-    let bytes = std::fs::read(p).ok()?;
-    Some(format!("{:x}", sha2::Sha256::digest(&bytes)))
+    format!("{:x}", sha2::Sha256::digest(b))
 }
 
 fn z3_version() -> Option<String> {
@@ -101,6 +108,49 @@ fn terminates(m: &Module) -> Vec<bool> {
     }
 }
 
+/// Which functions' contracts are established: the function's own proof
+/// is complete (every non-trap obligation proved, supported, not vacuous)
+/// and every callee contract it assumed is established too (greatest
+/// fixpoint, so recursion through assumed contracts is partial correctness).
+pub fn contracts_established(m: &Module, proofs: &[zoni_prove::FnProof]) -> BTreeMap<String, bool> {
+    let proof_of = |name: &str| proofs.iter().find(|p| p.name == name);
+    let mut ok: BTreeMap<String, bool> = m
+        .functions
+        .iter()
+        .map(|f| {
+            let own = proof_of(&f.name).is_some_and(|p| p.unsupported.is_none() && !p.vacuous && p.obligations.iter().filter(|o| !o.kind.is_trap()).all(|o| o.status == Ob::Proved));
+            (f.name.clone(), own)
+        })
+        .collect();
+    loop {
+        let mut changed = false;
+        for f in &m.functions {
+            if ok[&f.name] {
+                if let Some(p) = proof_of(&f.name) {
+                    if p.assumed.iter().any(|g| !ok.get(g).copied().unwrap_or(false)) {
+                        ok.insert(f.name.clone(), false);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return ok;
+        }
+    }
+}
+
+/// Loop invariants a function states (each is an obligation to prove).
+fn count_invariants(b: &Block) -> usize {
+    b.iter()
+        .map(|s| match &s.kind {
+            StmtKind::While { body, step, inv, .. } => inv.len() + count_invariants(body) + count_invariants(step),
+            StmtKind::If { then_, else_, .. } => count_invariants(then_) + count_invariants(else_),
+            _ => 0,
+        })
+        .sum()
+}
+
 fn ob_status(s: &Ob) -> &'static str {
     match s {
         Ob::Proved => "proved",
@@ -122,33 +172,7 @@ pub fn assemble(src: &SourceFile, path: &std::path::Path, m: &Module, v: &Verify
     let term = terminates(m);
     let proof_of = |name: &str| v.proofs.iter().find(|p| p.name == name);
 
-    // A contract is established when its own proof is complete and every
-    // callee contract it assumed is established too (greatest fixpoint).
-    let own_ok: BTreeMap<&str, bool> = m
-        .functions
-        .iter()
-        .map(|f| {
-            let ok = proof_of(&f.name).is_some_and(|p| p.unsupported.is_none() && !p.vacuous && p.obligations.iter().filter(|o| !o.kind.is_trap()).all(|o| o.status == Ob::Proved));
-            (f.name.as_str(), ok)
-        })
-        .collect();
-    let mut contract_ok = own_ok.clone();
-    loop {
-        let mut changed = false;
-        for f in &m.functions {
-            if contract_ok[f.name.as_str()] {
-                if let Some(p) = proof_of(&f.name) {
-                    if p.assumed.iter().any(|g| !contract_ok.get(g.as_str()).copied().unwrap_or(false)) {
-                        contract_ok.insert(&f.name, false);
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    let contract_ok = contracts_established(m, &v.proofs);
 
     let mut fns = vec![];
     for (i, f) in m.functions.iter().enumerate() {
@@ -156,7 +180,8 @@ pub fn assemble(src: &SourceFile, path: &std::path::Path, m: &Module, v: &Verify
         let claim = |prop: &str| claims.iter().find(|c| c.property == prop || c.property.starts_with(prop));
         let n_req = f.contract.requires.len();
         let n_ens = f.contract.ensures.len();
-        let requested = n_req + n_ens > 0;
+        let n_inv = count_invariants(&f.body);
+        let requested = n_req + n_ens + n_inv > 0;
         let proof = proof_of(&f.name);
 
         // Partial correctness.
@@ -171,7 +196,7 @@ pub fn assemble(src: &SourceFile, path: &std::path::Path, m: &Module, v: &Verify
                     ("refuted", format!("{} (line {})", o.kind.describe(), src.line_col(o.span.lo).0))
                 } else if let Some(o) = bad.first() {
                     (ob_status(&o.status), format!("{} (line {})", o.kind.describe(), src.line_col(o.span.lo).0))
-                } else if !contract_ok[f.name.as_str()] {
+                } else if !contract_ok[&f.name] {
                     let weak: Vec<&String> = p.assumed.iter().filter(|g| !contract_ok.get(g.as_str()).copied().unwrap_or(false)).collect();
                     ("unproved", format!("assumes the contract of `{}`, which is not established", weak.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("`, `")))
                 } else {
@@ -234,6 +259,7 @@ pub fn assemble(src: &SourceFile, path: &std::path::Path, m: &Module, v: &Verify
         let compiled = if s.backend == "rattle" && s.proved {
             match built.rattle.as_ref().and_then(|o| o.iter().find(|o| o.name == f.name)) {
                 _ if !requested => json!({"status": "none requested"}),
+                None if n_ens == 0 => json!({"status": "nothing to prove", "by": "no `ensures`: the `requires` and invariants are proved on Core, and Rattle proves the compiled code never panics"}),
                 None => {
                     failures.push(format!("`{}`: its contract was not stated to Rattle", f.name));
                     json!({"status": "not proved", "by": "not stated to Rattle"})
@@ -278,17 +304,18 @@ pub fn assemble(src: &SourceFile, path: &std::path::Path, m: &Module, v: &Verify
             } else {
                 json!({"status": "not established", "by": "it has loops or recursion; only partial correctness is claimed"})
             },
-            "trap_freedom": traps.map(|c| json!({"status": c.status.name(), "value": c.value, "by": c.by})),
+            "trap_freedom": traps.map(|c| json!({"status": if traps_none { "proved" } else { "not established" }, "reachable_traps": c.value, "analysis": c.status.name(), "by": c.by})),
             "memory_safety": {"status": mem, "by": mem_by, "checks_omitted_in": omitted},
             "compiled_code_contract": compiled,
             "claims": serde_json::from_str::<Value>(&zoni_verify::report::to_json(&[zoni_verify::report::FunctionEvidence { name: f.name.clone(), claims: claims.clone() }])).ok().and_then(|v| v[0].get("claims").cloned()),
         }));
     }
+    let cc_trust = format!("the C backend's translation, and the C compiler (`{}`)", s.cc);
     let trusted: Vec<&str> = {
         let mut t = vec!["the TypeScript or .zn frontend's translation to Core (differentially tested against Node)", "Z3 and zoni's SMT encoding of Core (TRUST.md)"];
         match (s.backend, s.proved) {
             ("rattle", true) => t.push("Rattle's proof checker and code generator"),
-            ("c", _) => t.push("the C backend's translation, and Clang"),
+            ("c", _) => t.push(cc_trust.as_str()),
             ("rust", _) => t.push("the Rattle backend's translation, and rustc"),
             _ => t.push("the Rattle backend's translation"),
         }
@@ -301,7 +328,7 @@ pub fn assemble(src: &SourceFile, path: &std::path::Path, m: &Module, v: &Verify
     let doc = json!({
         "zoni_build_evidence": 1,
         "zoni_version": env!("CARGO_PKG_VERSION"),
-        "source": {"path": path.display().to_string(), "sha256": sha256_file(path)},
+        "source": {"path": path.display().to_string(), "sha256": sha256_bytes(src.text.as_bytes())},
         "output": {"path": s.output.display().to_string(), "sha256": sha256_file(s.output)},
         "backend": if s.backend == "rattle" && s.proved { "rattle-proved" } else { s.backend },
         "number_lowering": s.lowered,

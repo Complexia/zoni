@@ -360,6 +360,25 @@ fn strict_builds() {
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
     }
+    // Review regressions: recursion can reach the call-depth trap; a trap
+    // proof resting on a refuted callee contract proves nothing; a loop
+    // invariant is a stated guarantee.
+    let (ok, text) = zoni(&["build", "--strict", "tests/strict/review.zn", "-o", exe.to_str().unwrap()]);
+    assert!(!ok && !exe.exists(), "{text}");
+    for want in [
+        "`deep`: `panics never` is not established",
+        "`even`: `panics never` is not established",
+        "`small`: contract refuted",
+        "`pick`: `panics never` is not established",
+        "`count`: contract refuted: the loop invariant holds on entry",
+        "5 requested guarantee(s) not established",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    // A failed strict build leaves no executable, even when the evidence
+    // cannot be written.
+    let (ok, text) = zoni(&["build", "--strict", "--evidence", "/nonexistent/evidence.json", "tests/strict/fails.zn", "-o", exe.to_str().unwrap()]);
+    assert!(!ok && !exe.exists(), "{text}");
     // Without --strict the same file builds, and its evidence says what failed.
     let (ok, text) = zoni(&["build", "--evidence", ev.to_str().unwrap(), "tests/strict/fails.zn", "-o", exe.to_str().unwrap()]);
     assert!(ok && exe.exists(), "{text}");
@@ -384,6 +403,9 @@ fn strict_builds() {
         assert!(!ok && text.contains("`next_line`: contract weakened in the compiled code") && !exe.exists(), "{text}");
         let (ok, text) = zoni(&["build", "--strict", "bench/http/headers.zn", "-o", exe.to_str().unwrap()]);
         assert!(ok, "the same contracts pass a strict C build, proved on Core: {text}");
+        // Only `requires`: nothing to prove about the compiled code.
+        let (ok, text) = zoni(&["build", "--backend", "rattle", "--proved", "--strict", "tests/strict/requires_only.zn", "-o", exe.to_str().unwrap()]);
+        assert!(ok, "{text}");
     } else {
         eprintln!("skipping the Rattle part: needs ZONI_RATTLE and ZONI_BAZEL");
     }
