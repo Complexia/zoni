@@ -1,0 +1,18 @@
+# serde_json's own validator-like path: deserialize into `IgnoredAny`, which
+# checks the syntax and builds nothing. Built offline from the local cargo
+# registry by bench/json/run.py. Its own workspace, outside Zoni's.
+[package]
+name = "bench-json-serde"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+serde = "1"
+serde_json = { version = "1", features = ["unbounded_depth"] }
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+
+[workspace]

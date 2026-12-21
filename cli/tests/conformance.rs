@@ -11,7 +11,7 @@ fn root() -> PathBuf {
 
 fn programs() -> Vec<PathBuf> {
     let mut out = vec![];
-    for dir in ["tests/conformance", "examples/packet", "examples/http", "examples/http/tasks", "examples/ledger", "examples/ledger/mistakes", "examples/binary"] {
+    for dir in ["tests/conformance", "examples/packet", "examples/http", "examples/http/tasks", "examples/ledger", "examples/ledger/mistakes", "examples/binary", "examples/json"] {
         for e in std::fs::read_dir(root().join(dir)).unwrap() {
             let p = e.unwrap().path();
             if p.extension().is_some_and(|x| x == "ts" || x == "zn") {
@@ -522,4 +522,115 @@ fn challenge_finds_weak_specifications() {
     }
     let (ok, _) = zoni(&["challenge", "examples/packet/packet.ts", "--function", "readLength"]);
     assert!(ok, "no survivors: exit 0");
+}
+
+/// The JSON validator (`examples/json`) on its fixed corpus: every case's
+/// expected answer was computed by `JSON.parse` behind a fatal `TextDecoder`
+/// (`examples/json/corpus.mjs`, which `examples/json/difftest.py` also checks
+/// against the committed file). Core and lowered Core always run; the C build
+/// (with its trap proofs, when Z3 is available) and the TypeScript under Node
+/// run when Clang and Node are installed.
+#[test]
+fn json_validator_corpus() {
+    use zoni_interp::{Interpreter, Value, display_js};
+    let text = std::fs::read_to_string(root().join("examples/json/corpus.tsv")).unwrap();
+    let cases: Vec<(&str, &str, &str)> = text
+        .lines()
+        .map(|l| {
+            let mut it = l.split('\t');
+            (it.next().unwrap(), it.next().unwrap(), it.next().unwrap())
+        })
+        .collect();
+    assert!(cases.len() > 5000, "{} cases", cases.len());
+    let unhex = |h: &str| -> Vec<u8> {
+        let h = h.strip_prefix("hex:").unwrap();
+        (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()
+    };
+    let path = root().join("examples/json/json.ts");
+    let src = zoni_core::SourceFile::new("examples/json/json.ts", std::fs::read_to_string(&path).unwrap());
+    let out = zoni_ts::lower(&src);
+    assert!(!out.diagnostics.iter().any(|d| d.is_error()), "json.ts does not translate");
+    let (lowered, _) = zoni_codegen::numbers::lower_numbers(&out.module);
+    let check = |label: &str, got: &[String]| {
+        assert_eq!(got.len(), cases.len(), "{label}: {} results", got.len());
+        let wrong: Vec<String> = cases
+            .iter()
+            .zip(got)
+            .filter(|((_, _, want), g)| g.as_str() != *want)
+            .take(10)
+            .map(|((f, h, want), g)| format!("{f} {h}: expected {want}, got {g}"))
+            .collect();
+        assert!(wrong.is_empty(), "{label} disagrees with JSON.parse:\n{}", wrong.join("\n"));
+    };
+    for (label, m) in [("Core", &out.module), ("lowered Core", &lowered)] {
+        let got: Vec<String> = cases
+            .iter()
+            .map(|(f, h, _)| match Interpreter::new(m).call_by_name(f, vec![Value::bytes(&unhex(h))]) {
+                Ok(v) => display_js(&v),
+                Err(t) => format!("trap: {}", t.kind.describe()),
+            })
+            .collect();
+        check(label, &got);
+    }
+    let input: String = cases.iter().map(|(f, h, _)| format!("{f}\t{h}\n")).collect();
+    let batch = |cmd: &mut Command| -> Vec<String> {
+        use std::io::Write;
+        let mut child = cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let data = input.clone();
+        let writer = std::thread::spawn(move || stdin.write_all(data.as_bytes()));
+        let out = child.wait_with_output().unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(out.status.success(), "{cmd:?} failed");
+        String::from_utf8_lossy(&out.stdout).lines().map(|s| s.to_string()).collect()
+    };
+    if have("clang") {
+        let dir = std::env::temp_dir().join(format!("zoni-json-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("json");
+        let (ok, text) = zoni(&["build", "examples/json/json.ts", "-o", exe.to_str().unwrap()]);
+        assert!(ok, "{text}");
+        if z3().is_some() {
+            assert!(text.contains("`scan`: Z3 proved the lowered code free of traps"), "{text}");
+        }
+        check("the C build", &batch(&mut Command::new(&exe)));
+        let _ = std::fs::remove_dir_all(&dir);
+    } else {
+        eprintln!("skipping the C build: needs clang");
+    }
+    if have("node") {
+        let runner = root().join("tools/node-runner.mjs");
+        check("Node", &batch(Command::new("node").arg(runner).arg(&path)));
+    } else {
+        eprintln!("skipping Node: not installed");
+    }
+}
+
+/// The C executable's batch protocol reads lines of any length. A fixed
+/// 1 MiB buffer used to split a longer line into several cases, each
+/// answered, so the outputs no longer lined up with the inputs (found with
+/// the JSON corpus, whose deepest case is a 2.4 MB line).
+#[test]
+fn native_batch_lines_of_any_length() {
+    if !have("clang") {
+        eprintln!("skipping: needs clang");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zoni-batch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("sniff");
+    let (ok, text) = zoni(&["build", "examples/binary/sniff.ts", "-o", exe.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    // 700,000 bytes of text, then the same with a NUL at the end: 1.4 MB lines.
+    let long = "61".repeat(700_000);
+    let input = format!("looksBinary\thex:{long}\nlooksBinary\thex:{long}00\nlooksBinary\thex:00\n");
+    use std::io::Write;
+    let mut child = Command::new(&exe).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let out = child.wait_with_output().unwrap();
+    writer.join().unwrap().unwrap();
+    // Only the first 8000 bytes are scanned, so the trailing NUL is not seen.
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "false\nfalse\ntrue\n");
+    let _ = std::fs::remove_dir_all(&dir);
 }

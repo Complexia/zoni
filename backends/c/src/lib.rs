@@ -693,9 +693,12 @@ const MAIN: &str = r#"int main(int argc, char **argv) {
     if (getenv("ZONI_STATS")) fprintf(stderr, "allocations: %llu\n", zn_allocations);
     return rc == 3 ? 3 : 0;
   }
-  /* Batch protocol: one `function<TAB>arg...` per line. */
-  static char line[1 << 20];
-  while (fgets(line, sizeof line, stdin)) {
+  /* Batch protocol: one `function<TAB>arg...` per line, of any length (a
+   * fixed buffer split long lines into several cases). */
+  char *line = NULL;
+  size_t cap = 0;
+  ssize_t got;
+  while ((got = getline(&line, &cap, stdin)) != -1) {
     size_t n = strlen(line);
     while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
     if (!n) continue;

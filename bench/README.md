@@ -1,0 +1,9 @@
+# Benchmarks
+
+Each benchmark compares Zoni-compiled native code with hand-written Rust (and C++ where there is one), Node and Bun, on one machine, with a reproducible script. Results with checks that Z3 proved unreachable are reported separately from builds that keep every check, and from builds Rattle proves memory safe.
+
+| Benchmark | Workload | Source | Script | Headline (see its README for the table, load and caveats) |
+| --- | --- | --- | --- | --- |
+| [http](http/README.md) | Find `Content-Length` in a 334-byte request head | TypeScript and `.zn` | `python3 bench/http/run.py 2000000 5` | `.zn` → native 0.75× Rust's time; TypeScript → native 1.23× |
+| [sniff](sniff/README.md) | Binary-content heuristic over 8,000 bytes | TypeScript | `python3 bench/sniff/run.py 200000 9` | 0.80× Rust's time with checks proved away, 1.69× with every check kept (machine loaded) |
+| [json](json/README.md) | Strict RFC 8259 validation of 1–4 MB documents | TypeScript (`examples/json`) | `python3 bench/json/run.py 40 7` | See [bench/json](json/README.md) |
