@@ -889,6 +889,9 @@ pub(crate) struct RattleOutcome {
     /// Rattle proved every stated clause (else they were left out).
     pub proved: bool,
     pub rejected: bool,
+    /// Left out after a build error that named no function (the build was
+    /// retried first): not a verdict about this contract.
+    pub unexplained: bool,
 }
 
 fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, quiet: bool) -> Result<Vec<RattleOutcome>, String> {
@@ -938,6 +941,10 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
     // Functions left out because Rattle rejected (not just failed to prove)
     // what was stated.
     let mut rejected = std::collections::BTreeSet::new();
+    // Left out after an error that named no function, which may come from
+    // Bazel or the machine rather than from the contracts.
+    let mut unexplained = std::collections::BTreeSet::new();
+    let mut retried = false;
     let (rt, invariants) = loop {
         let (rt, invariants) = zoni_backend_rattle::emit_proved(&module, &skip, &no_invariants).map_err(|e| format!("error: {}", e.0))?;
         // Bazel builds every source and proof file in the module, so only
@@ -997,15 +1004,31 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
             rejected.insert(f.clone());
             skip.insert(f);
         }
+        if progress {
+            // A new build: a later unexplained error gets its own retry.
+            retried = false;
+        }
         if !progress {
-            // An error that points nowhere useful: build once more with no
-            // contracts at all.
+            // An error that points nowhere useful may be transient (a busy
+            // machine, the Bazel server): build the same thing once more
+            // before giving anything up.
+            if !retried {
+                retried = true;
+                continue;
+            }
+            retried = false;
+            // Still failing: build once more with no contracts at all, and
+            // say so, with the error.
             let open: Vec<String> = open.iter().map(|f| f.name.clone()).collect();
             if open.is_empty() {
                 eprint!("{err}");
                 return Err(format!("the proved Rattle build failed (see above; the crate is {})", dir.join("src/main.rt").display()));
             }
-            rejected.extend(open.iter().cloned());
+            eprintln!("warning: the proved Rattle build failed twice with an error that names no function; building without the contracts of {}:", open.join(", "));
+            for l in err.lines().filter(|l| !l.trim().is_empty()).take(8) {
+                eprintln!("  | {l}");
+            }
+            unexplained.extend(open.iter().cloned());
             skip.extend(open);
         }
     };
@@ -1028,6 +1051,7 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
                 why_none: t.why_none.clone(),
                 proved: !t.clauses.is_empty() && !skip.contains(&f.name),
                 rejected: rejected.contains(&f.name),
+                unexplained: unexplained.contains(&f.name),
             });
             if quiet {
                 continue;
@@ -1056,7 +1080,13 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
                 rest += &format!("; {} clause(s) have no exact integer restatement after number lowering", t.unrestated);
             }
             if skip.contains(&f.name) {
-                let why = if rejected.contains(&f.name) { "Rattle rejected what was stated" } else { "Rattle could not prove all of them" };
+                let why = if unexplained.contains(&f.name) {
+                    "the Rattle build failed with an error that names no function (see the warning)"
+                } else if rejected.contains(&f.name) {
+                    "Rattle rejected what was stated"
+                } else {
+                    "Rattle could not prove all of them"
+                };
                 eprintln!("  `{}`: {what} left out, since {why} (`zoni prove` checks the contract on Core){rest}", f.name);
             } else {
                 eprintln!("  `{}`: Rattle proved {what} about the compiled code, for every call that returns{rest}", f.name);

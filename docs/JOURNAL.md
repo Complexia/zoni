@@ -848,6 +848,8 @@ The contract proofs in a build use a fixed Z3 resource budget (50,000,000 per ob
 5. **A refuted loop invariant passed strict when the function had no contract.** Invariants now count as stated guarantees.
 6. **A contract with only `requires` could never pass a strict proved Rattle build.** Without an `ensures`, the compiled code has nothing left to prove, so it now reports "nothing to prove".
 
+A full test run then exposed a pre-existing reporting defect on the proved Rattle path. When Bazel failed with an error that named no function (here, most likely contention between two parallel proved builds on a loaded machine), every contract was left out and labelled "Rattle rejected what was stated". Strict builds still failed, so nothing was overstated, but an ordinary build lost its proved contracts to noise, under a false reason. Such a build is now retried once. If it fails again, it prints the error, and the evidence says the contracts were left out after "an error that names no function".
+
 Smaller fixes: the trusted base names the C compiler that was used. The trap-freedom entry says "proved" or "not established", with the analysis's reachable traps listed separately. Tests: `tests/strict/review.zn` and `tests/strict/requires_only.zn` in `strict_builds`.
 
 **Open.**
