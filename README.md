@@ -31,6 +31,9 @@ zoni prove examples/packet/packet.ts         # needs z3 (or ZONI_Z3=/path/to/z3)
                                              # the signed variant refuted with bytes bf 43 23 e7 → -1086118937
 zoni prove examples/ledger/transfer.zn
 zoni challenge examples/packet/packet.ts     # plants mistakes in readLength: the contract rejects all 44
+zoni build --strict --evidence ev.json examples/ledger/transfer.zn -o transfer
+                                             # fails unless every stated guarantee is proved; ev.json says
+                                             # what was established about each function, and by what
 
 # With a bootstrapped Rattle checkout (ZONI_RATTLE) and Bazel (ZONI_BAZEL):
 zoni build --backend rattle --proved examples/packet/packet.ts -o packet   # Rattle proves it free of undefined behavior

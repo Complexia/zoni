@@ -320,6 +320,98 @@ fn check_soundness_file(p: &Path) -> usize {
     checked
 }
 
+/// Strict builds and build evidence (journal E27): every requested guarantee
+/// must be established, each failure is named, and the executable is
+/// removed when one is not.
+#[test]
+fn strict_builds() {
+    if z3().is_none() || !have("clang") {
+        eprintln!("skipping: needs z3 and clang");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zoni-strict-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("prog");
+    let ev = dir.join("evidence.json");
+    let (ok, text) = zoni(&["build", "--strict", "--evidence", ev.to_str().unwrap(), "tests/strict/passes.zn", "-o", exe.to_str().unwrap()]);
+    assert!(ok && text.contains("strict: every requested guarantee is established") && exe.exists(), "{text}");
+    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ev).unwrap()).unwrap();
+    assert_eq!(doc["established"], true);
+    assert_eq!(doc["backend"], "c");
+    assert_eq!(doc["source"]["sha256"].as_str().map(str::len), Some(64), "{doc}");
+    assert_eq!(doc["output"]["sha256"].as_str().map(str::len), Some(64), "{doc}");
+    let f = |name: &str| doc["functions"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("no `{name}`")).clone();
+    assert_eq!(f("clamp")["termination"]["status"], "proved");
+    assert_eq!(f("sum_to")["termination"]["status"], "not established", "a loop: partial correctness only");
+    for n in ["clamp", "sum_to"] {
+        assert_eq!(f(n)["partial_correctness"]["status"], "proved", "{n}");
+        assert_eq!(f(n)["compiled_code_contract"]["status"], "not proved", "the C backend is trusted, not proved: {n}");
+    }
+    // Every failure kind, each named; the executable is removed.
+    let (ok, text) = zoni(&["build", "--strict", "tests/strict/fails.zn", "-o", exe.to_str().unwrap()]);
+    assert!(!ok && !exe.exists(), "{text}");
+    for want in [
+        "`refuted`: contract refuted",
+        "`vacuous`: contract vacuous",
+        "`assumes`: contract unproved: assumes the contract of `refuted`",
+        "`panics`: `panics never` is not established",
+        "`allocates`: allocation budget 0 not established",
+        "5 requested guarantee(s) not established",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    // Review regressions: recursion can reach the call-depth trap; a trap
+    // proof resting on a refuted callee contract proves nothing; a loop
+    // invariant is a stated guarantee.
+    let (ok, text) = zoni(&["build", "--strict", "tests/strict/review.zn", "-o", exe.to_str().unwrap()]);
+    assert!(!ok && !exe.exists(), "{text}");
+    for want in [
+        "`deep`: `panics never` is not established",
+        "`even`: `panics never` is not established",
+        "`small`: contract refuted",
+        "`pick`: `panics never` is not established",
+        "`count`: contract refuted: the loop invariant holds on entry",
+        "5 requested guarantee(s) not established",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    // A failed strict build leaves no executable, even when the evidence
+    // cannot be written.
+    let (ok, text) = zoni(&["build", "--strict", "--evidence", "/nonexistent/evidence.json", "tests/strict/fails.zn", "-o", exe.to_str().unwrap()]);
+    assert!(!ok && !exe.exists(), "{text}");
+    // Without --strict the same file builds, and its evidence says what failed.
+    let (ok, text) = zoni(&["build", "--evidence", ev.to_str().unwrap(), "tests/strict/fails.zn", "-o", exe.to_str().unwrap()]);
+    assert!(ok && exe.exists(), "{text}");
+    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ev).unwrap()).unwrap();
+    assert_eq!(doc["established"], false);
+    assert_eq!(doc["not_established"].as_array().map(Vec::len), Some(5), "{doc}");
+    // On the proved Rattle path, a contract that is not proved about the
+    // compiled code fails a strict build (weakened, not retried away).
+    if std::env::var_os("ZONI_RATTLE").is_some() && std::env::var_os("ZONI_BAZEL").is_some() {
+        let (ok, text) = zoni(&["build", "--backend", "rattle", "--proved", "--strict", "--evidence", ev.to_str().unwrap(), "examples/ledger/transfer.zn", "-o", exe.to_str().unwrap()]);
+        assert!(ok, "{text}");
+        let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ev).unwrap()).unwrap();
+        assert_eq!(doc["backend"], "rattle-proved");
+        let t = doc["functions"].as_array().unwrap().iter().find(|f| f["name"] == "transfer").unwrap().clone();
+        assert_eq!(t["compiled_code_contract"]["status"], "proved", "{t}");
+        assert_eq!(t["memory_safety"]["status"], "proved", "{t}");
+        let (ok, text) = zoni(&["build", "--backend", "rattle", "--proved", "--strict", "examples/ledger/mistakes/omitted-credit.zn", "-o", exe.to_str().unwrap()]);
+        assert!(!ok && text.contains("`transfer`: contract") && !exe.exists(), "{text}");
+        // Proved on Core, but clauses about byte contents have no Rattle
+        // translation: weakened in the compiled code.
+        let (ok, text) = zoni(&["build", "--backend", "rattle", "--proved", "--strict", "bench/http/headers.zn", "-o", exe.to_str().unwrap()]);
+        assert!(!ok && text.contains("`next_line`: contract weakened in the compiled code") && !exe.exists(), "{text}");
+        let (ok, text) = zoni(&["build", "--strict", "bench/http/headers.zn", "-o", exe.to_str().unwrap()]);
+        assert!(ok, "the same contracts pass a strict C build, proved on Core: {text}");
+        // Only `requires`: nothing to prove about the compiled code.
+        let (ok, text) = zoni(&["build", "--backend", "rattle", "--proved", "--strict", "tests/strict/requires_only.zn", "-o", exe.to_str().unwrap()]);
+        assert!(ok, "{text}");
+    } else {
+        eprintln!("skipping the Rattle part: needs ZONI_RATTLE and ZONI_BAZEL");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// With Rattle and Bazel: the ledger's contract is proved about the compiled
 /// code, and no planted mistake's is.
 #[test]
