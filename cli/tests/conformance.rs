@@ -736,6 +736,9 @@ fn strict_builds() {
     for f in fns {
         assert_eq!(f["termination"]["status"], "proved", "{f}");
         assert_eq!(f["termination"]["stated"], true, "{f}");
+        // Only for calls that meet the `requires`: `countdownFloor(Infinity)`
+        // runs forever, in Node too.
+        assert!(f["termination"]["means"].as_str().unwrap().starts_with("every call that meets the function's `requires`"), "{f}");
         assert_eq!(f["termination"]["by"], "Z3 proved every `decreases` measure it relies on, and every callee terminates", "{f}");
     }
     let (ok, text) = zoni(&["build", "--strict", "tests/strict/ts_terminates_fails.ts", "-o", exe.to_str().unwrap()]);
@@ -796,6 +799,66 @@ fn strict_builds() {
         assert!(ok, "{text}");
     } else {
         eprintln!("skipping the Rattle part: needs ZONI_RATTLE and ZONI_BAZEL");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Calls in termination measures and contract clauses (journal E32 review):
+/// a measure is evaluated only under `--contracts`, a call made while a
+/// clause or a measure is evaluated checks no measure, and running out of
+/// steps or call depth is reported as that, never as a measure that did not
+/// decrease. Nothing here may hang or overflow the native stack.
+#[test]
+fn measure_calls() {
+    let ts = "tests/soundness/ts_measure_calls.ts";
+    let run = |args: &[&str]| {
+        let (ok, text) = zoni(args);
+        assert!(!text.contains("overflow"), "{args:?}: {text}");
+        (ok, text.trim().to_string())
+    };
+    // Without `--contracts` the measure, which calls a function that never
+    // returns, is not evaluated.
+    let (ok, text) = run(&["run", ts, "h", "1"]);
+    assert!(ok && text == "0", "{text}");
+    let (ok, text) = run(&["run", ts, "deepMeasure", "1"]);
+    assert!(ok && text == "0", "{text}");
+    for (f, arg, want) in [
+        ("isEven", "10", "true"),
+        ("evenEnsures", "12", "true"),
+        ("loopCallsSelf", "3", "0"),
+    ] {
+        let (ok, text) = run(&["run", "--contracts", ts, f, arg]);
+        assert!(ok && text == want, "{f}: {text}");
+    }
+    for (file, f, want) in [
+        (ts, "cycleMeasure", "trap: termination measure did not decrease in `cycleMeasure`"),
+        ("tests/soundness/measure_calls.zn", "r3", "trap: termination measure did not decrease in `r3`"),
+        (ts, "selfEnsures", "trap: call depth limit exceeded in `selfEnsures`"),
+        (ts, "deepMeasure", "trap: call depth limit exceeded in `deep`"),
+    ] {
+        let (ok, text) = run(&["run", "--contracts", file, f, "5"]);
+        assert!(!ok && text.starts_with(want), "{f}: {text}");
+    }
+    if z3().is_none() || !have("clang") {
+        eprintln!("skipping the strict build: needs z3 and clang");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zoni-measure-calls-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("prog");
+    let (ok, text) = run(&["build", "--strict", ts, "-o", exe.to_str().unwrap()]);
+    assert!(!ok && !exe.exists(), "{text}");
+    for want in [
+        "`cycleMeasure`: termination not established: refuted",
+        "`evenEnsures`: contract unknown",
+        "`selfEnsures`: contract unknown",
+        "requested guarantee(s) not established",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    // Failures are listed indented, under the error line.
+    for f in ["`h`", "`isEven`", "`loopCallsSelf`", "`deepMeasure`"] {
+        assert!(!text.lines().any(|l| l.starts_with(&format!("  {f}:"))), "{f} should be established:\n{text}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,0 +1,13 @@
+// A measure that calls its own function (journal E32 review): `r3(n)` is 0
+// for every `n`, so it does not decrease. A call inside a measure checks no
+// measure, so neither `zoni prove`'s replay nor `zoni run --contracts`
+// evaluates measures inside measures without end.
+// expect r3: refuted
+
+pub fn r3(n: u32) -> u32
+    requires n <= 100
+    decreases r3(n)
+{
+    if n == 0 { return 0 }
+    r3(n - 1)
+}

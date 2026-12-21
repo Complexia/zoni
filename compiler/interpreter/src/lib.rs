@@ -165,6 +165,19 @@ pub struct Interpreter<'m> {
     /// The call graph's components (`zoni_core::ir::call_sccs`), computed
     /// when contracts are checked.
     sccs: Option<Vec<usize>>,
+    /// Above zero while a contract clause or a termination measure is
+    /// evaluated, including in the functions it calls (the prover's
+    /// `contract_depth`). A call there is not a call of the program, so it
+    /// checks no measure: neither a recursive call's nor a loop's. Checking
+    /// one would evaluate measures inside measures, without end when a
+    /// measure calls a function of its own cycle (journal E32 review).
+    clause_depth: u32,
+}
+
+/// Running out of steps or call depth: not a property of the clause being
+/// evaluated, so never read as its value or skipped as ill-defined.
+fn exhausted(t: &Trap) -> bool {
+    matches!(t.kind, TrapKind::FuelExhausted | TrapKind::StackExhausted)
 }
 
 enum Flow {
@@ -187,6 +200,7 @@ impl<'m> Interpreter<'m> {
             depth: 0,
             math: false,
             sccs: None,
+            clause_depth: 0,
         }
     }
 
@@ -206,8 +220,18 @@ impl<'m> Interpreter<'m> {
         if self.depth >= self.max_depth {
             return Err(Trap { kind: TrapKind::StackExhausted, span, function: f.name.clone() });
         }
+        // The depth counts the callee's contract clauses too: an `ensures`
+        // that calls its own function nests without end otherwise, below
+        // the limit, until the native stack overflows.
         self.depth += 1;
         self.stats.max_depth = self.stats.max_depth.max(self.depth);
+        let r = self.call_frame(fid, args);
+        self.depth -= 1;
+        r
+    }
+
+    fn call_frame(&mut self, fid: FnId, args: Vec<Value>) -> R<(Value, Vec<Value>)> {
+        let f = &self.module.functions[fid as usize];
         let mut frame = Frame { f, locals: vec![None; f.locals.len()], result: None, old: vec![] };
         for (&p, a) in f.params.iter().zip(args) {
             frame.locals[p as usize] = Some(a);
@@ -216,7 +240,6 @@ impl<'m> Interpreter<'m> {
             frame.old = frame.locals.clone();
             for r in &f.contract.requires {
                 if !self.contract_clause(&mut frame, r)? {
-                    self.depth -= 1;
                     return Err(Trap { kind: TrapKind::RequiresViolated, span: r.span, function: f.name.clone() });
                 }
             }
@@ -226,7 +249,6 @@ impl<'m> Interpreter<'m> {
         let was = std::mem::replace(&mut self.math, false);
         let flow = self.block(&mut frame, &f.body);
         self.math = was;
-        self.depth -= 1;
         let v = match flow? {
             Flow::Return(v) => v,
             _ => Value::Unit,
@@ -244,27 +266,35 @@ impl<'m> Interpreter<'m> {
     }
 
     /// A termination measure: each clause as a mathematical integer, or a
-    /// `number` clause as its IEEE value, or `None` where evaluating it
+    /// `number` clause as its IEEE value, or `Ok(None)` where evaluating it
     /// fails. A measure needs no well-definedness (the prover reads it
     /// totally), so such a point is not checked rather than reported as a
     /// failure. A `number` that is NaN, infinite or fractional is a value,
-    /// not a failure: `measure_decreases` rejects it.
-    fn measure(&mut self, frame: &mut Frame, dec: &[Expr]) -> Option<Vec<zoni_core::ir::MeasureValue>> {
+    /// not a failure: `measure_decreases` rejects it. Running out of steps
+    /// or call depth is neither: it is the run's trap, with its own reason.
+    fn measure(&mut self, frame: &mut Frame, dec: &[Expr]) -> R<Option<Vec<zoni_core::ir::MeasureValue>>> {
         let was = self.math;
         self.math = true;
-        let mut out = vec![];
+        self.clause_depth += 1;
+        let mut out = Some(vec![]);
         for d in dec {
             match self.expr(frame, d) {
-                Ok(Value::F64(v)) => out.push(zoni_core::ir::MeasureValue::F64(v)),
-                Ok(v) => out.push(zoni_core::ir::MeasureValue::Int(v.as_int())),
-                Err(_) => {
+                Ok(Value::F64(v)) => out.as_mut().map(|o| o.push(zoni_core::ir::MeasureValue::F64(v))),
+                Ok(v) => out.as_mut().map(|o| o.push(zoni_core::ir::MeasureValue::Int(v.as_int()))),
+                Err(t) if exhausted(&t) => {
                     self.math = was;
-                    return None;
+                    self.clause_depth -= 1;
+                    return Err(t);
                 }
-            }
+                Err(_) => {
+                    out = None;
+                    break;
+                }
+            };
         }
         self.math = was;
-        Some(out)
+        self.clause_depth -= 1;
+        Ok(out)
     }
 
     /// A recursive call must make the callee's measure, on its arguments,
@@ -281,7 +311,7 @@ impl<'m> Interpreter<'m> {
             return Ok(());
         }
         let mut at_entry = Frame { f: caller, locals: frame.old.clone(), result: None, old: frame.old.clone() };
-        let Some(before) = self.measure(&mut at_entry, &caller.contract.decreases) else { return Ok(()) };
+        let Some(before) = self.measure(&mut at_entry, &caller.contract.decreases)? else { return Ok(()) };
         let mut locals = vec![None; callee.locals.len()];
         for (&p, a) in callee.params.iter().zip(args) {
             locals[p as usize] = Some(a.clone());
@@ -289,11 +319,13 @@ impl<'m> Interpreter<'m> {
         let mut cf = Frame { f: callee, old: locals.clone(), locals, result: None };
         // A call outside the callee's `requires` is reported as that.
         for r in &callee.contract.requires {
-            if !self.contract_clause(&mut cf, r).unwrap_or(false) {
-                return Ok(());
+            match self.contract_clause(&mut cf, r) {
+                Ok(true) => {}
+                Err(t) if exhausted(&t) => return Err(t),
+                _ => return Ok(()),
             }
         }
-        let Some(after) = self.measure(&mut cf, &callee.contract.decreases) else { return Ok(()) };
+        let Some(after) = self.measure(&mut cf, &callee.contract.decreases)? else { return Ok(()) };
         if !zoni_core::ir::measure_decreases(&before, &after) {
             return Err(Trap { kind: TrapKind::DecreasesViolated, span, function: caller.name.clone() });
         }
@@ -303,7 +335,9 @@ impl<'m> Interpreter<'m> {
     fn contract_clause(&mut self, frame: &mut Frame, e: &Expr) -> R<bool> {
         let was = self.math;
         self.math = true;
+        self.clause_depth += 1;
         let r = self.expr(frame, e);
+        self.clause_depth -= 1;
         self.math = was;
         Ok(r?.as_bool())
     }
@@ -349,7 +383,9 @@ impl<'m> Interpreter<'m> {
             }
             StmtKind::While { cond, body, step, inv, dec } => {
                 let mut entry = true;
-                let measured = self.check_contracts && !dec.is_empty();
+                // Measures are checked only under `--contracts`, and only for
+                // the program's own loops, not in a function a clause calls.
+                let measured = self.check_contracts && self.clause_depth == 0 && !dec.is_empty();
                 loop {
                     self.tick(frame, s.span)?;
                     if self.check_contracts {
@@ -363,7 +399,7 @@ impl<'m> Interpreter<'m> {
                     entry = false;
                     // The measure before the condition runs (its side
                     // effects are part of the iteration).
-                    let before = if measured { self.measure(frame, dec) } else { None };
+                    let before = if measured { self.measure(frame, dec)? } else { None };
                     if !self.expr(frame, cond)?.as_bool() {
                         break;
                     }
@@ -377,10 +413,13 @@ impl<'m> Interpreter<'m> {
                         Flow::Break => break,
                         _ => {}
                     }
-                    // The back edge: the measure got smaller.
-                    if let (Some(b), Some(a)) = (&before, self.measure(frame, dec)) {
-                        if !zoni_core::ir::measure_decreases(b, &a) {
-                            return Err(Trap { kind: TrapKind::DecreasesViolated, span: dec[0].span, function: frame.f.name.clone() });
+                    // The back edge: the measure got smaller. Evaluated only
+                    // when it was before: a measure never runs otherwise.
+                    if let Some(b) = &before {
+                        if let Some(a) = self.measure(frame, dec)? {
+                            if !zoni_core::ir::measure_decreases(b, &a) {
+                                return Err(Trap { kind: TrapKind::DecreasesViolated, span: dec[0].span, function: frame.f.name.clone() });
+                            }
                         }
                     }
                 }
@@ -470,7 +509,7 @@ impl<'m> Interpreter<'m> {
                     vals.push(self.expr(frame, a)?);
                 }
                 let callee = &self.module.functions[*fid as usize];
-                if self.check_contracts {
+                if self.check_contracts && self.clause_depth == 0 {
                     self.check_recursive_call(frame, *fid, &vals, e.span)?;
                 }
                 let (v, finals) = self.call_full(*fid, vals, e.span)?;
