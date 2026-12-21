@@ -1,0 +1,33 @@
+// A strict build of this file succeeds: every stated guarantee is proved
+// (journal E27).
+
+// No loops or recursion: termination is structural.
+pub fn clamp(x: u32, hi: u32) -> u32
+    ensures result <= hi
+    ensures x > hi or result == x
+    allocations 0
+    panics never
+{
+    if x > hi {
+        return hi;
+    }
+    x
+}
+
+// A loop: partial correctness only.
+pub fn sum_to(n: u32) -> u64
+    requires n <= 1000
+    ensures result <= 1000000
+    panics never
+{
+    let mut s: u64 = 0;
+    let mut i: u32 = 0;
+    while i < n
+        invariant i <= n
+        invariant s <= (i as u64) * 1000
+    {
+        s = s + (i as u64);
+        i = i + 1;
+    }
+    s
+}

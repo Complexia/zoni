@@ -17,7 +17,7 @@ TypeScript and `.zn` compiled to native code that competes with Rust and C++, wi
 
 | # | Workstream | State |
 | --- | --- | --- |
-| WS1 | Verification integrity: spec challenges, strict builds, evidence | `zoni challenge` (mutants plus Z3, E24) merged; example contracts strengthened (`readLength` 8/8). `--strict` and structured evidence are next |
+| WS1 | Verification integrity: spec challenges, strict builds, evidence | `zoni challenge` (mutants plus Z3, E24); `zoni build --strict` and `--evidence` (E27), with partial correctness, termination, trap freedom and memory safety reported separately. Next: termination proofs (variants), evidence for `zoni verify --save` in the same schema |
 | WS2 | Translation verification gaps | Rattle proves the compiled code, and number-lowering restatements are exact (E19). The open gaps are listed in TRUST.md |
 | WS3 | TypeScript compatibility | `zoni analyze` scoreboard over a pinned corpus. Merged (E25): inferred return types, module-level literal constants, `Uint8Array<…>` type arguments, optional and default `number` parameters; 57 of 3138 corpus functions eligible |
 | WS4 | Performance | Difference bounds, integer `Math.min`/`max`, exact ratio comparisons, checks omitted where Z3 proves them unreachable (E23), guarded integer entries for exported functions (E26). `bench/http` and `bench/sniff` |
@@ -39,8 +39,8 @@ A binary-content heuristic from a private application is used as a read-only wor
 ## Backlog (priority order)
 
 1. `compat` follow-up (in progress): parse-time and strict-mode errors through oxc semantic checks, `@case -` in `zoni diff`, ZT0106 only on accepted functions.
-2. `zoni build --verified --strict`: fail on any omitted, unsupported, unproved, vacuous or weakened obligation. Emit structured evidence (JSON) for every build.
-3. Separate partial correctness, termination, memory safety and functional correctness in reports and evidence.
+2. Termination: `decreases` clauses for loops and recursion, proved by Z3, so termination is established beyond loop-free code (E27 reports it separately but only structurally).
+3. One evidence schema for `zoni verify --save` and `zoni build --evidence`, and `zoni evidence` checking build evidence against the executable's hash.
 4. TS compatibility: work the top blockers from the `zoni analyze` scoreboard (strings, arrays, objects, closures, classes).
 5. Node/Bun native bindings, plus an end-to-end demo importing a compiled function into a TypeScript app.
 6. A broad benchmark suite with distributions, verified and unverified results kept separate, and assembly comparisons.

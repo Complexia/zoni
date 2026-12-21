@@ -815,3 +815,32 @@ Now a fact between two values of one type is stated in that type. Invariant arit
 - Guards are per exported function. Arguments that fail the guard (fractions, huge values, −0) take the double path with no specialization at all.
 - Functions that fail their trap proof spend the whole build budget. Caching proofs by the evidence fingerprint (E7) would make repeated builds cheap.
 - Node's own stack limit is not 2,000 frames, so deep recursion still differs from Node (a documented resource limit, SPEC.md).
+
+## 2026-12-21 · E27: Strict builds and build evidence
+
+**Problem.** Every guarantee Zoni establishes was reported, but only as prose spread over `zoni verify`, `zoni prove` and the build's messages. A build succeeded whatever its proofs said. The proved Rattle build left out a contract it could not prove and retried, which is right for producing an executable but wrong when the user asked for the contract. Nothing told partial correctness from termination, or memory safety from functional correctness.
+
+**Built.** Two options on `zoni build` (`cli/src/strict.rs`):
+- **`--evidence FILE`** writes JSON. At the top level it records the source's and the executable's SHA-256, the backend, whether lowering and trap proofs were on, the Z3 version, and the trusted base for this backend. Per function it records the Core fingerprints (E7) and five separate entries, each with what established it:
+  - **Partial correctness.** Z3 on Core: every call that meets the `requires` and returns satisfies the `ensures`. The contract is established only when every non-trap obligation (clauses, well-definedness, invariants, callee preconditions, exactness) is proved, and every callee contract it assumed is established too, transitively. Each unproved obligation is listed with its line.
+  - **Termination.** Claimed only structurally: no loops or recursion, and every callee terminates. Everything else says "not established; only partial correctness is claimed".
+  - **Trap freedom** on Core, as `zoni verify` reports it.
+  - **Memory safety of the executable.** Proved on the proved Rattle path. In C, "checked at run time", with the functions whose checks a trap proof removed (E23).
+  - **The contract about the compiled code.** Proved only by the proved Rattle path. For the C and Rust backends it is "not proved: the backend's translation is trusted; the contract is proved on Core".
+- **`--strict`** fails the build, and removes the executable, unless every guarantee the source requests is established. Requested means stated: `requires`/`ensures`, `panics never`, declared effects, an allocation budget. The failure kinds are named: refuted, unproved or unknown, unsupported, vacuous, assumed from a callee whose contract is not established, and, on the proved Rattle path, weakened in the compiled code. That covers a clause with no Rattle translation, no exact restatement after lowering, or one Rattle could not prove. A strict build never retries a requested guarantee away. Without Z3, a strict build fails.
+
+The contract proofs in a build use a fixed Z3 resource budget (50,000,000 per obligation, 120 s timeout as a backstop), so the verdict does not depend on machine load. `zoni verify` was refactored so that its report and the build's evidence come from one function.
+
+**Results.**
+- `tests/strict/passes.zn` passes. `clamp` has termination "proved"; `sum_to`, a loop, has "not established".
+- `tests/strict/fails.zn` fails with exactly its five planted problems, each named. Without `--strict` it builds, and its evidence lists the same five.
+- The ledger's `transfer.zn` passes strict on the C and proved Rattle paths. The Rattle evidence says its contract is proved about the compiled code.
+- `bench/http/headers.zn` passes a strict C build, but fails a strict proved Rattle build. Five functions have clauses about byte contents that have no Rattle translation, so they are proved on Core only. That is the intended distinction: a weaker claim is not silently accepted.
+- `examples/packet/packet.ts` fails strict on its deliberately wrong `readLengthSigned`.
+
+**Regression test.** `strict_builds` in `cli/tests/conformance.rs`.
+
+**Open.**
+- Termination beyond loop-free code needs `decreases` clauses.
+- `zoni verify --save` and build evidence use two schemas. `zoni evidence` should also check build evidence against the executable's hash.
+- The TypeScript → Core translation is tested, not proved, and the evidence lists it as trusted.

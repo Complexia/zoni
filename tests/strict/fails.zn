@@ -1,0 +1,41 @@
+// Each function states a guarantee a strict build must not accept
+// (journal E27). The file builds without --strict.
+
+// Refuted: 7 returns 8.
+pub fn refuted(x: u32) -> u32
+    requires x < 100
+    ensures result != 8
+{
+    x + 1
+}
+
+// Vacuous: no argument meets the `requires`.
+pub fn vacuous(x: u32) -> u32
+    requires x > 5 and x < 3
+    ensures result == 0
+{
+    1
+}
+
+// Its own proof is complete, but it assumes `refuted`'s contract.
+pub fn assumes(x: u32) -> u32
+    requires x < 50
+    ensures result != 8
+{
+    refuted(x)
+}
+
+// `panics never`, but it can overflow.
+pub fn panics(x: u32) -> u32
+    panics never
+{
+    x + 1
+}
+
+// An allocation budget it exceeds.
+pub fn allocates(b: &[u8]) -> u64
+    allocations 0
+{
+    let v = b.to_vec();
+    v.len() as u64
+}
