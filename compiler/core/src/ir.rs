@@ -87,6 +87,12 @@ pub struct Contract {
     pub unrestated: usize,
     /// A `requires` had no exact restatement, so the whole contract was left out.
     pub requires_unrestated: bool,
+    /// The first `specialized` clauses of `requires` were added by number
+    /// lowering: the ranges of parameters it specialized to the module's own
+    /// calls (journal E31). A proof under them covers only those calls, and
+    /// every caller's proof checks them at its calls. (A guarded clone's
+    /// range, E26, is an ordinary `requires`.)
+    pub specialized: usize,
     pub span: Span,
 }
 

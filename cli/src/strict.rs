@@ -38,6 +38,10 @@ pub struct Built {
     pub trap_free: Option<Vec<String>>,
     /// Proved Rattle build: the contract outcomes.
     pub rattle: Option<Vec<RattleOutcome>>,
+    /// Proved Rattle build: for each function whose Rattle clauses assume
+    /// parameter ranges number lowering stated, whether Z3 proved that every
+    /// call in the lowered module meets them (`ranges_established`).
+    pub ranges: Option<BTreeMap<String, Result<(), String>>>,
 }
 
 pub struct Settings<'a> {
@@ -376,13 +380,26 @@ pub fn assemble(src: &SourceFile, path: &std::path::Path, m: &Module, v: &Verify
                     json!({"status": "not proved", "by": "not stated to Rattle"})
                 }
                 Some(o) => {
-                    let complete = o.proved && o.untranslated == 0 && o.unrestated == 0 && o.from_core == n_ens && o.why_none.is_none();
+                    // Rattle proved `ranges → clause`. The clause holds for the
+                    // module's calls only where Z3 proved they meet the ranges.
+                    let ranges = if o.specialized > 0 && o.stated > 0 {
+                        Some(built.ranges.as_ref().and_then(|r| r.get(&f.name).cloned()).unwrap_or_else(|| Err("not checked".into())))
+                    } else {
+                        None
+                    };
+                    let ranges_ok = ranges.as_ref().is_none_or(|r| r.is_ok());
+                    let complete = o.proved && o.untranslated == 0 && o.unrestated == 0 && o.from_core == n_ens && o.why_none.is_none() && ranges_ok;
                     let detail = if o.stated == 0 {
                         format!("not stated to Rattle: {}", o.why_none.clone().unwrap_or_default())
                     } else if !o.proved {
                         format!("{} clause(s) left out: Rattle {}", o.stated, if o.unexplained { "failed with an error that names no function" } else if o.rejected { "rejected what was stated" } else { "could not prove all of them" })
                     } else {
-                        format!("Rattle proved {} clause(s); {} have no Rattle translation; {} have no exact restatement after number lowering", o.from_core, o.untranslated, o.unrestated)
+                        let own = match &ranges {
+                            None => String::new(),
+                            Some(Ok(())) => "; assuming the integer ranges number lowering specialized the parameters to, which Z3 proved every call in the module meets, while exported entries meet their own `requires`".into(),
+                            Some(Err(why)) => format!("; assuming the integer ranges number lowering specialized the parameters to (the first {} `requires`), which are not established: {why}", o.specialized),
+                        };
+                        format!("Rattle proved {} clause(s); {} have no Rattle translation; {} have no exact restatement after number lowering{own}", o.from_core, o.untranslated, o.unrestated)
                     };
                     if !complete {
                         failures.push(format!("`{}`: contract weakened in the compiled code: {detail}", f.name));
