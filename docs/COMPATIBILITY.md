@@ -224,6 +224,22 @@ A greedy order: at each step, support the reason that makes the most remaining f
 
 Two functions are blocked only through a function they call: uuid's `md5` (through `uint8ToUint32`) and noble-hashes' `copyBytes` (through `abytes`). Before E25 both also had a missing return type of their own.
 
+## Gaps found by workloads
+
+The scoreboard counts what stops a function from being translated at all. Writing a real workload in the subset also finds what translates but compiles to slow code, cannot be proved, or forces an awkward shape. Each entry has a reduced reproduction (in the journal entry named) and the workaround the workload used.
+
+| Workload | Stage | Gap | Effect | Workaround |
+| --- | --- | --- | --- | --- |
+| JSON validator (E30) | translation (ZT0302) | An element read passed to a `number` parameter is rejected even right after `i < data.length`: `while (i < n && isDigit(data[i]!)) i++` | The natural helper signature `isDigit(c: number)` cannot be called with a byte | `isDigit(c: number \| undefined)` |
+| JSON validator (E30) | translation (ZT0301) | `x !== undefined` narrows a `const`, not a parameter: `c !== undefined && c >= 48` with `c: number \| undefined` is rejected | One extra line per helper | `const v = c`, then narrow `v` |
+| JSON validator (E30) | translation (ZT0101) | No arrays and no element assignment, so no explicit stack | A parser must recurse (limited by the 2,000-frame call depth, and recursion rules out trap-freedom claims) or keep its stack in a fixed set of locals | Eight 32-bit words as a bit stack, and a depth limit of 256 |
+| JSON validator (E30) | number lowering | A function whose result feeds its own argument (`i = skip(data, i + 1)`, with `i` from an earlier `skip`) never reaches the parameter-fact fixpoint: each round narrows a range by one, and after 8 rounds nothing in the module is specialized | Every position stays a double: the helper-based validator ran 4–9× slower than the final one | Keep position-tracking code in one function |
+| JSON validator (E30) | number lowering, proofs | A `requires` on a function whose parameters lowering specializes has no restatement and is dropped from the lowered code. `zoni prove --lowered` then reports REFUTED with a counterexample the `requires` excludes (`i = -1`) | The function cannot be proved trap-free, so the C build keeps its checks | Inline the helper |
+| JSON validator (E30) | number lowering, proofs | A parameter specialized to a range (`what` in `[0, 1]`, from calls with constants) gets that range as an inferred loop invariant, but not as a `requires`. The lowered proof cannot show the invariant on entry (REFUTED with `what = 2`, or UNKNOWN) | The function, and every caller, keeps its checks | No mode parameter |
+| JSON validator (E30) | proofs (source Core) | A slice may hold 2^53 − 1 elements on Core, so `i + 5` for `i < data.length` is not provably exact | `i + 5 >= n` leaves an exactness obligation unproved | Write `i >= n - 5` |
+| JSON validator (E30) | Rust and Rattle backend runtime | A byte argument `@file` (or `-`) is not read: any argument without `hex:` becomes its own UTF-8 bytes, so `validateJson @x.json` validates the five bytes `@x.json`. The C executable and `zoni run` read the file | Silently wrong answers on the command line. **Open** | Pass bytes as `hex:` through the batch protocol |
+| JSON validator (E30) | C backend runtime | The batch protocol read lines into a 1 MiB buffer and split longer ones into several cases | Outputs misaligned with inputs (caught by `zoni diff`'s count check). **Fixed:** lines of any length, test `native_batch_lines_of_any_length` | |
+
 ## Caveats
 
 - **"Only" and the roadmap are upper bounds.** The checker stops at the first problem within one expression, and it does not re-report uses of a rejected binding, such as a parameter of an unsupported type. Supporting a reason can therefore uncover blockers that were never seen. `clean` removes functions with skipped uses. It cannot see problems hidden inside a failed expression: in `s.length + "x"`, only the first is reported.
