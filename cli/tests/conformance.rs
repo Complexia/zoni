@@ -226,6 +226,17 @@ fn trap_proofs_omit_checks() {
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("sniff");
     let exe_s = exe.to_str().unwrap();
+    // A call in an invariant to a function that never returns once made the
+    // trap proof vacuous: the bounds check was omitted and the program
+    // segfaulted (review 9). It must trap.
+    let (ok, text) = zoni(&["build", "tests/soundness/contract_call_vacuity.zn", "-o", exe_s]);
+    assert!(ok, "{text}");
+    for f in ["spin", "spin2"] {
+        assert!(!text.contains(&format!("`{f}`: Z3 proved")), "{text}");
+        let out = Command::new(&exe).args([f, "5", "hex:00"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{f}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "trap: index out of bounds", "{f}");
+    }
     let (ok, text) = zoni(&["build", "--emit-c", "examples/binary/sniff.ts", "-o", exe_s]);
     assert!(ok, "{text}");
     for f in ["looksBinary", "highShare"] {
@@ -392,6 +403,19 @@ fn strict_builds() {
         "`uses_grow`: termination not established: it relies on the contract of `grow`, which is not established",
         "`ping`: termination not established: it can call `pong`, which is not shown to terminate",
         "7 requested guarantee(s) not established",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    // The review's regressions: a measure taken after a condition with side
+    // effects, a callee `requires` violated two calls up, a measure calling
+    // a function that never returns.
+    let (ok, text) = zoni(&["build", "--strict", "tests/strict/terminates_review.zn", "-o", exe.to_str().unwrap()]);
+    assert!(!ok && !exe.exists(), "{text}");
+    for want in [
+        "`cond`: termination not established: refuted",
+        "`f`: precondition 1 of `h` is refuted",
+        "`vac`: termination not established",
+        "3 requested guarantee(s) not established",
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
     }

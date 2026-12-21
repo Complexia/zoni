@@ -867,7 +867,7 @@ Smaller fixes: the trusted base names the C compiler that was used. The trap-fre
 - **Syntax.** `.zn` accepts `decreases e1, e2, ..` on `while` loops (next to `invariant`) and on functions. The clauses are integer expressions, under contract semantics (mathematical integers), compared lexicographically. A `for` loop gets the implicit measure `end - i`, which the prover checks like a written one.
 - **Core and checks.** Core carries `While.dec` and `Contract.decreases`, plus `decreases_stated`, which records whether the source wrote any measure (implicit ones do not count). `zoni_core::ir::call_sccs` computes the call graph's cycles (Tarjan). The Core checker requires integer measures, and one length across a recursive cycle.
 - **Proof obligations** (`compiler/prove`). Both kinds are termination obligations, kept apart from trap and partial-correctness obligations:
-  - **`Decreases`** for loops. At each back edge, the measure at the start of the iteration (taken after the invariants and the condition) is non-negative, and the measure now is lexicographically smaller.
+  - **`Decreases`** for loops. At each back edge, the measure at the start of the iteration (taken after the invariants are assumed, before the condition is evaluated) is non-negative, and the measure now is lexicographically smaller.
   - **`DecreasesCall`** for a call within a recursive cycle, inlined or not. The callee's measure on its arguments is smaller than the caller's measure on entry, which is non-negative.
 
   Well-definedness of a measure is not an obligation. Any total reading of its clauses is a valid measure, and compiled code never evaluates it.
@@ -877,7 +877,7 @@ Smaller fixes: the trusted base names the C compiler that was used. The trap-fre
   - a function in a recursive cycle has a measure;
   - Z3 proved every termination obligation.
 
-  A measure proof may assume loop invariants, callee preconditions and assumed callee contracts. So wherever a measure is involved, here or in a direct callee, those must be established too. Loop-free, non-recursive code still terminates structurally.
+  A measure proof may assume loop invariants, callee preconditions and assumed callee contracts. So wherever a measure is involved, here or in any function reachable from here, those must be established too. Loop-free, non-recursive code still terminates structurally.
 - **Strict builds.** A stated measure is a requested guarantee: `--strict` fails unless termination is established, and it names the reason. Termination means every call that meets the `requires` ends, by returning or by trapping, without relying on the call-depth limit. Measures are proved on the source's Core. Number lowering drops them from the lowered code, and Rattle is not asked to prove termination.
 
 **Results.**
@@ -897,3 +897,10 @@ Smaller fixes: the trusted base names the C compiler that was used. The trap-fre
 - TypeScript has no `decreases` syntax yet. Its loops get "not established" unless they are loop-free.
 - Measures over `number` (exact-integer `f64`) are not supported.
 - A loop measure could often be inferred from the loop's condition and the range analysis's facts (`n - i` for `i < n` with `i` increasing).
+
+**Review (ninth adversarial review).** Fix first. Three confirmed defects, each with a regression test:
+- **The loop measure was taken after the condition.** A condition with side effects (a call that changes an in-out argument) could move the measure, so a loop that never ends was "proved" to terminate. The prover and the interpreter now take the measure before the condition. `tests/strict/terminates_review.zn` `cond` is refuted.
+- **Relied obligations were checked only for direct callees.** A measured function whose callee's callee had a refuted precondition still counted as terminating. The check is now transitive. Also, a function with no contract at all had unproved callee preconditions ignored by `--strict`; it now fails with "precondition N of `h` is refuted". `f` in the same file.
+- **A call in a contract clause assumed the callee's `ensures`.** This defect is older than measures. In an invariant, measure or `ensures`, a call to a function that never returns made its vacuous `ensures` available, so the invariant became `false` and every obligation after it was "proved". The C build then omitted a bounds check that can fail. `tests/soundness/contract_call_vacuity.zn` segfaulted before the fix. A call in a contract clause is now inlined only if the callee is loop-free and not recursive (`zoni_core::ir::loop_free`), which means it returns or traps. Otherwise it is an unknown value. Its preconditions are obligations either way. The executable now traps with "index out of bounds", and a conformance test checks that. `vac` in `terminates_review.zn` is "unproved".
+
+Also changed: an interpreter measure whose evaluation traps is skipped rather than reported, matching the prover (well-definedness is not an obligation). `FnProof::all_proved` now includes termination obligations. Trap proofs use `proved_except_termination`, because a trap proof does not depend on termination.

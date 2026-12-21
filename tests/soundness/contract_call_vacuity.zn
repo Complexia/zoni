@@ -1,0 +1,62 @@
+// A contract clause, invariant or measure is never executed, so a call in
+// one must not assume the callee's `ensures`: for a callee that never
+// returns, or always traps, that clause holds vacuously (partial
+// correctness), and assuming it made every later obligation vacuous. A
+// trap proof then omitted a reachable bounds check and the executable
+// segfaulted (review 9). Calls in clauses now use the callee's exact
+// meaning when it is loop-free, and an unconstrained value otherwise.
+
+// Never returns, so its contradictory `ensures` is "proved".
+fn never(x: u32) -> u32
+    ensures result < x and result > x
+{
+    let mut k: u32 = 0;
+    while true {
+        k = k;
+    }
+    k
+}
+
+// Always traps (division by zero), so its `ensures false` is "proved" too.
+fn traps(x: u32) -> u32
+    ensures false
+{
+    x / (x - x)
+}
+
+// expect spin: not-proved
+pub fn spin(n: u32, xs: &[u8]) -> u8 {
+    let mut i: u32 = n;
+    let mut s: u8 = 0;
+    while i != 0
+        invariant never(i) == 0
+    {
+        s = xs[100000000];
+        i = 0;
+    }
+    s
+}
+
+// expect spin2: not-proved
+pub fn spin2(n: u32, xs: &[u8]) -> u8 {
+    let mut i: u32 = n;
+    let mut s: u8 = 0;
+    while i != 0
+        invariant traps(i) == 0
+    {
+        s = xs[100000000];
+        i = 0;
+    }
+    s
+}
+
+// expect spin3: not-proved
+pub fn spin3(n: u32) -> u32 {
+    let mut i: u32 = n;
+    while i != 0
+        decreases never(i)
+    {
+        i = i + 0;
+    }
+    i
+}

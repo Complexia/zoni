@@ -203,7 +203,8 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
     SHAPE_ERROR.with(|s| s.set(false));
     let mut proof = FnProof { name: f.name.clone(), span: f.span, unsupported: None, vacuous: false, obligations: vec![], assumed: vec![] };
     let sccs = zoni_core::ir::call_sccs(m).0;
-    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new(), float_exact: false, sccs };
+    let loop_free = zoni_core::ir::loop_free(m);
+    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new(), float_exact: false, sccs, loop_free, contract_depth: 0 };
     // Parameters.
     let mut env: Env = vec![None; f.locals.len()];
     let mut param_vals = vec![];
@@ -711,6 +712,14 @@ struct Cx<'m> {
     float_exact: bool,
     /// Call-graph components (`zoni_core::ir::call_sccs`), for `decreases`.
     sccs: Vec<usize>,
+    /// `zoni_core::ir::loop_free`: calls that always return or trap.
+    loop_free: Vec<bool>,
+    /// Above zero while a contract clause, invariant or measure is
+    /// evaluated. Those are never executed, so a call in one cannot assume
+    /// the callee's `ensures`: for a callee that never returns (or always
+    /// traps) it holds vacuously, and assuming it would make everything
+    /// after it vacuous too.
+    contract_depth: u32,
 }
 
 /// `after <lex before`, with `before` non-negative: a termination measure
@@ -988,9 +997,11 @@ impl<'m> Cx<'m> {
                     head = and(&head, &t);
                 }
                 let head = self.define("Bool", &head, "head");
+                // The measure at the head, before the condition runs: a
+                // condition with side effects is part of the iteration.
+                let m0 = if dec.is_empty() { vec![] } else { self.measure(fr, dec, &head) };
                 let c = self.expr(fr, cond, &head).bool();
                 let c = self.define("Bool", &c, "loop");
-                let m0 = if dec.is_empty() { vec![] } else { self.measure(fr, dec, &and(&head, &c)) };
                 let head_env = fr.env.clone();
                 let mut b = self.block(fr, body, and(&head, &c));
                 let mut to_step: Vec<St> = b.normal.take().into_iter().collect();
@@ -1052,7 +1063,9 @@ impl<'m> Cx<'m> {
     /// the clause is checked.
     fn contract_expr(&mut self, fr: &mut Frame, e: &Expr, reach: &str, check: bool) -> SVal {
         let before = self.obs.len();
+        self.contract_depth += 1;
         let v = self.expr_m(fr, e, reach, true);
+        self.contract_depth -= 1;
         if check {
             for o in &mut self.obs[before..] {
                 let k = std::mem::replace(&mut o.kind, ObKind::Bounds);
@@ -1506,6 +1519,35 @@ impl<'m> Cx<'m> {
         }
     }
 
+    /// A call inside a contract clause: the callee's exact meaning when it is
+    /// loop-free (inlined, with its `requires` as obligations), otherwise an
+    /// unconstrained value. Its `ensures` is never assumed (see
+    /// `contract_depth`).
+    #[allow(clippy::too_many_arguments)]
+    fn contract_call(&mut self, fr: &Frame, fid: FnId, args: Vec<SVal>, genv: Env, sp: Span, reach: &str, recursive: bool) -> (SVal, Vec<SVal>) {
+        let g = &self.m.functions[fid as usize];
+        if !self.loop_free[fid as usize] || recursive || self.stack.len() as u32 > self.inline_depth {
+            let result = self.fresh(&g.ret, &format!("{}.opaque", g.name));
+            let mut finals = args.clone();
+            for (i, &p) in g.params.iter().enumerate() {
+                if g.mode(i) == ParamMode::InOut {
+                    finals[i] = self.fresh(&g.locals[p as usize].ty.clone(), &g.locals[p as usize].name);
+                }
+            }
+            return (result, finals);
+        }
+        let mut gf = Frame { f: g, env: genv.clone(), entry: genv.clone(), result: None, via: fr.via.clone(), ret_ty: g.ret.clone() };
+        let mut pre = reach.to_string();
+        for (k, r) in g.contract.requires.iter().enumerate() {
+            let t = self.contract_expr(&mut gf, r, &pre.clone(), true).bool();
+            self.ob(fr, ObKind::CalleeRequires(g.name.clone(), k), sp, &pre.clone(), t.clone());
+            pre = and(&pre, &t);
+        }
+        // The body runs with machine semantics, as the interpreter runs it;
+        // calls inside it stay contract calls (`contract_depth` is kept).
+        self.inline(fr, fid, args, genv, reach)
+    }
+
     /// A call: modular when the callee has a contract, inlined otherwise.
     fn call(&mut self, fr: &Frame, fid: FnId, args: Vec<SVal>, sp: Span, reach: &str) -> (SVal, Vec<SVal>) {
         let g = &self.m.functions[fid as usize];
@@ -1515,6 +1557,9 @@ impl<'m> Cx<'m> {
             genv[p as usize] = args.get(i).cloned();
         }
         let recursive = self.stack.contains(&fid);
+        if self.contract_depth > 0 {
+            return self.contract_call(fr, fid, args, genv, sp, reach, recursive);
+        }
         // Within a recursive cycle, every call must make the measure smaller.
         let me = self.m.functions.iter().position(|h| std::ptr::eq(h, fr.f));
         if let Some(me) = me {
@@ -1558,7 +1603,12 @@ impl<'m> Cx<'m> {
             self.float_exact = saved;
             return (result, finals);
         }
-        // Inline.
+        self.inline(fr, fid, args, genv, reach)
+    }
+
+    /// Symbolic execution of the callee's body at the call.
+    fn inline(&mut self, fr: &Frame, fid: FnId, args: Vec<SVal>, genv: Env, reach: &str) -> (SVal, Vec<SVal>) {
+        let g = &self.m.functions[fid as usize];
         self.stack.push(fid);
         let mut gf = Frame { f: g, env: genv.clone(), entry: genv, result: None, via: Some(fr.via.clone().unwrap_or_else(|| g.name.clone())), ret_ty: g.ret.clone() };
         let flows = self.block(&mut gf, &g.body, reach.to_string());

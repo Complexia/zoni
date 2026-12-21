@@ -239,22 +239,25 @@ impl<'m> Interpreter<'m> {
         Ok((v, finals))
     }
 
-    /// A termination measure: each clause as a mathematical integer.
-    fn measure(&mut self, frame: &mut Frame, dec: &[Expr]) -> R<Vec<i128>> {
+    /// A termination measure: each clause as a mathematical integer, or
+    /// `None` where evaluating it fails. A measure needs no well-definedness
+    /// (the prover reads it totally), so such a point is not checked rather
+    /// than reported as a failure.
+    fn measure(&mut self, frame: &mut Frame, dec: &[Expr]) -> Option<Vec<i128>> {
         let was = self.math;
         self.math = true;
         let mut out = vec![];
         for d in dec {
             match self.expr(frame, d) {
                 Ok(v) => out.push(v.as_int()),
-                Err(t) => {
+                Err(_) => {
                     self.math = was;
-                    return Err(t);
+                    return None;
                 }
             }
         }
         self.math = was;
-        Ok(out)
+        Some(out)
     }
 
     /// A recursive call must make the callee's measure, on its arguments,
@@ -271,13 +274,19 @@ impl<'m> Interpreter<'m> {
             return Ok(());
         }
         let mut at_entry = Frame { f: caller, locals: frame.old.clone(), result: None, old: frame.old.clone() };
-        let before = self.measure(&mut at_entry, &caller.contract.decreases)?;
+        let Some(before) = self.measure(&mut at_entry, &caller.contract.decreases) else { return Ok(()) };
         let mut locals = vec![None; callee.locals.len()];
         for (&p, a) in callee.params.iter().zip(args) {
             locals[p as usize] = Some(a.clone());
         }
         let mut cf = Frame { f: callee, old: locals.clone(), locals, result: None };
-        let after = self.measure(&mut cf, &callee.contract.decreases)?;
+        // A call outside the callee's `requires` is reported as that.
+        for r in &callee.contract.requires {
+            if !self.contract_clause(&mut cf, r).unwrap_or(false) {
+                return Ok(());
+            }
+        }
+        let Some(after) = self.measure(&mut cf, &callee.contract.decreases) else { return Ok(()) };
         if !zoni_core::ir::measure_decreases(&before, &after) {
             return Err(Trap { kind: TrapKind::DecreasesViolated, span, function: caller.name.clone() });
         }
@@ -345,10 +354,12 @@ impl<'m> Interpreter<'m> {
                         }
                     }
                     entry = false;
+                    // The measure before the condition runs (its side
+                    // effects are part of the iteration).
+                    let before = if measured { self.measure(frame, dec) } else { None };
                     if !self.expr(frame, cond)?.as_bool() {
                         break;
                     }
-                    let before = if measured { self.measure(frame, dec)? } else { vec![] };
                     match self.block(frame, body)? {
                         Flow::Break => break,
                         Flow::Return(v) => return Ok(Flow::Return(v)),
@@ -360,8 +371,10 @@ impl<'m> Interpreter<'m> {
                         _ => {}
                     }
                     // The back edge: the measure got smaller.
-                    if measured && !zoni_core::ir::measure_decreases(&before, &self.measure(frame, dec)?) {
-                        return Err(Trap { kind: TrapKind::DecreasesViolated, span: dec[0].span, function: frame.f.name.clone() });
+                    if let (Some(b), Some(a)) = (&before, self.measure(frame, dec)) {
+                        if !zoni_core::ir::measure_decreases(b, &a) {
+                            return Err(Trap { kind: TrapKind::DecreasesViolated, span: dec[0].span, function: frame.f.name.clone() });
+                        }
                     }
                 }
                 Ok(Flow::Normal)

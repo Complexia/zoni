@@ -77,9 +77,10 @@ fn z3_version() -> Option<String> {
 /// no measure.
 ///
 /// A measure proof may rely on loop invariants, callee preconditions and
-/// assumed callee contracts, so those must be established too wherever a
-/// measure is involved (here or in a direct callee, whose measure assumed
-/// its own `requires`).
+/// assumed callee contracts, so those must be established too in every
+/// function from which a measured function can be reached (a measure's
+/// proof assumed its function's `requires`, which each caller on the way
+/// must meet).
 fn terminates(m: &Module, proofs: &[zoni_prove::FnProof], established: &BTreeMap<String, bool>) -> Vec<Result<&'static str, String>> {
     fn loops(b: &Block, all: &mut usize, measured: &mut usize) {
         for s in b {
@@ -123,6 +124,26 @@ fn terminates(m: &Module, proofs: &[zoni_prove::FnProof], established: &BTreeMap
             measured > 0 || cyclic[i]
         })
         .collect();
+    // Functions from which a measured function is reachable (themselves
+    // included): their callee preconditions, invariants and assumed
+    // contracts can decide whether a measure's proof applies.
+    let reaches_measured: Vec<bool> = (0..n)
+        .map(|i| {
+            let mut seen = BTreeSet::from([i]);
+            let mut work = vec![i];
+            while let Some(g) = work.pop() {
+                if measured_any[g] {
+                    return true;
+                }
+                for &h in &callees[g] {
+                    if seen.insert(h) {
+                        work.push(h);
+                    }
+                }
+            }
+            false
+        })
+        .collect();
     let local: Vec<Result<(), String>> = m
         .functions
         .iter()
@@ -136,7 +157,7 @@ fn terminates(m: &Module, proofs: &[zoni_prove::FnProof], established: &BTreeMap
             if cyclic[i] && f.contract.decreases.is_empty() {
                 return Err("it is recursive and has no `decreases` measure".into());
             }
-            if measured_any[i] || callees[i].iter().any(|&g| measured_any[g]) {
+            if reaches_measured[i] {
                 let Some(p) = proofs.iter().find(|p| p.name == f.name) else { return Err("Z3 is not available".into()) };
                 if p.unsupported.is_some() || p.vacuous {
                     return Err("its proof is unsupported or vacuous".into());
@@ -278,6 +299,15 @@ pub fn assemble(src: &SourceFile, path: &std::path::Path, m: &Module, v: &Verify
         };
         if requested && pc_status != "proved" {
             failures.push(format!("`{}`: contract {pc_status}{}", f.name, if pc_detail.is_empty() { String::new() } else { format!(": {pc_detail}") }));
+        }
+        // A callee's `requires` is a stated guarantee too: every call must
+        // meet it, whether or not the caller states a contract of its own.
+        if !requested {
+            if let Some(p) = proof {
+                if let Some(o) = p.obligations.iter().find(|o| matches!(o.kind, zoni_prove::ObKind::CalleeRequires(..)) && o.status != Ob::Proved) {
+                    failures.push(format!("`{}`: {} is {} (line {})", f.name, o.kind.describe().trim_end_matches(" holds"), ob_status(&o.status), src.line_col(o.span.lo).0));
+                }
+            }
         }
         let obligations: Vec<Value> = proof
             .map(|p| {

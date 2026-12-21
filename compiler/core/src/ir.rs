@@ -489,6 +489,49 @@ pub fn measure_decreases(before: &[i128], after: &[i128]) -> bool {
     false
 }
 
+/// Functions whose every call returns or traps without looping: no loops,
+/// no recursion, and the same for every function they call.
+pub fn loop_free(m: &Module) -> Vec<bool> {
+    let (_, cyclic) = call_sccs(m);
+    let n = m.functions.len();
+    let has_loop: Vec<bool> = m
+        .functions
+        .iter()
+        .map(|f| {
+            let mut l = false;
+            walk_block_stmts(&f.body, &mut |s| l |= matches!(s.kind, StmtKind::While { .. }));
+            l
+        })
+        .collect();
+    let callees: Vec<Vec<usize>> = m
+        .functions
+        .iter()
+        .map(|f| {
+            let mut out = vec![];
+            walk_block_exprs(&f.body, &mut |e| {
+                if let ExprKind::Call(g, _) = e.kind {
+                    out.push(g as usize);
+                }
+            });
+            out
+        })
+        .collect();
+    // Least fixpoint.
+    let mut ok = vec![false; n];
+    loop {
+        let mut changed = false;
+        for i in 0..n {
+            if !ok[i] && !has_loop[i] && !cyclic[i] && callees[i].iter().all(|&g| ok[g]) {
+                ok[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return ok;
+        }
+    }
+}
+
 /// The call graph's strongly connected components: for each function, the
 /// id of its component, and whether that component is a cycle (a function
 /// that calls itself, or several that call one another). Calls inside
