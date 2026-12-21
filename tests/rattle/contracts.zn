@@ -5,12 +5,14 @@
 // `unwrap` on `None` has the payload's type.
 pub fn ob(x: Option<bool>) -> bool
     ensures x.is_none() or (x.unwrap() == result)
+    ensures x.is_some() or result == false
 {
     x.unwrap_or(false)
 }
 
 pub fn oi(x: Option<i32>) -> i32
     ensures x.is_none() or (x.unwrap() == result)
+    ensures x.is_some() or result == 0
 {
     x.unwrap_or(0)
 }

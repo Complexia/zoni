@@ -303,24 +303,31 @@ fn rattle_proves_contracts() {
     let out_dir = std::env::temp_dir().join(format!("zoni-rattle-contracts-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&out_dir);
     let cases = [
-        ("examples/ledger/transfer.zn", "`transfer`: Rattle proved 6 ensures clause(s) (1 implied by the declaration)"),
+        ("examples/ledger/transfer.zn", "`transfer`: Rattle proved 9 ensures clause(s) (1 implied by the declaration)"),
+        ("examples/ledger/transfer.zn", "`outcome`: Rattle proved 4 ensures clause(s)"),
         ("examples/ledger/mistakes/omitted-credit.zn", "`transfer`: 6 ensures clause(s) (1 implied by the declaration) left out"),
         ("examples/ledger/mistakes/rejects-all.zn", "`transfer`: 6 ensures clause(s) (1 implied by the declaration) left out"),
         ("examples/ledger/mistakes/allocating-helper.zn", "`transfer`: 6 ensures clause(s) (1 implied by the declaration) left out"),
         // `result.unwrap() == 0` on `None` and a narrowing cast are not defined.
         ("tests/soundness/contract_well_defined.zn", "`f`: 1 ensures clause(s) left out"),
-        ("tests/rattle/contracts.zn", "`ob`: Rattle proved 1 ensures clause(s)"),
-        ("tests/rattle/contracts.zn", "`oi`: Rattle proved 1 ensures clause(s)"),
+        ("tests/rattle/contracts.zn", "`ob`: Rattle proved 2 ensures clause(s)"),
+        ("tests/rattle/contracts.zn", "`oi`: Rattle proved 2 ensures clause(s)"),
         ("tests/rattle/contracts.zn", "`wrong`: 1 ensures clause(s) and `result == body` left out"),
         // Loops, from their Core invariants (journal E17).
-        ("tests/rattle/loops.zn", "`total`: Rattle proved 1 ensures clause(s)"),
+        // Clauses on the bytes have no Rattle translation (journal E24).
+        ("tests/rattle/loops.zn", "`total`: Rattle proved 2 ensures clause(s)"),
         ("tests/rattle/loops.zn", "`total_wrong`: 1 ensures clause(s) left out"),
         ("tests/rattle/loops.zn", "`count_to`: Rattle proved 1 ensures clause(s)"),
         ("tests/rattle/loops.zn", "`bump_by`: Rattle proved 1 ensures clause(s)"),
+        ("tests/rattle/loops.zn", "`bumped`: Rattle proved 1 ensures clause(s)"),
         ("tests/rattle/loops.zn", "`grid`: Rattle proved 1 ensures clause(s)"),
         ("tests/rattle/loops.zn", "`no_invariant`: 1 ensures clause(s) left out"),
         ("tests/conformance/zn_loops.zn", "`isqrt`: Rattle proved 2 ensures clause(s)"),
-        ("bench/http/headers.zn", "`parse_uint`: Rattle proved 1 ensures clause(s)"),
+        ("tests/conformance/zn_loops.zn", "`clamp_add`: Rattle proved 4 ensures clause(s)"),
+        ("bench/http/headers.zn", "`parse_uint`: Rattle proved 2 ensures clause(s)"),
+        ("bench/http/headers.zn", "`next_line`: Rattle proved 3 ensures clause(s)"),
+        ("bench/http/headers.zn", "`value_start`: Rattle proved 2 ensures clause(s)"),
+        ("bench/http/headers.zn", "`content_length_of`: Rattle proved 2 ensures clause(s)"),
         // One function's broken invariants cost only its contract (E20).
         ("tests/rattle/recovery.zn", "`first`: Rattle proved 1 ensures clause(s)"),
         ("tests/rattle/recovery.zn", "`dead`: Rattle proved 1 ensures clause(s)"),
@@ -349,4 +356,51 @@ fn rattle_proves_contracts() {
         });
         assert!(*ok && text.contains(want), "{file}: want `{want}` in\n{text}");
     }
+}
+
+/// `zoni challenge` (journal E24). The contract `readLength` had before E24
+/// only bounds the result, so a constant-zero implementation (and a wrong
+/// byte order) satisfies every obligation. The strengthened contract in
+/// `examples/packet/packet.ts` kills every mutant.
+#[test]
+fn challenge_finds_weak_specifications() {
+    if z3().is_none() {
+        eprintln!("skipping: z3 not available (set ZONI_Z3)");
+        return;
+    }
+    let report = |file: &str| -> serde_json::Value {
+        let (_, text) = zoni(&["challenge", "--json", "--function", "readLength", file]);
+        let line = text.lines().find(|l| l.starts_with("{\"zoni_challenge\"")).unwrap_or_else(|| panic!("no report in {text}"));
+        let doc: serde_json::Value = serde_json::from_str(line).unwrap();
+        doc["functions"][0].clone()
+    };
+    let survivors = |f: &serde_json::Value| -> Vec<serde_json::Value> {
+        f["mutants"].as_array().unwrap().iter().filter(|m| m["outcome"] == "survived").cloned().collect()
+    };
+
+    // The old, weak contract.
+    let weak = report("tests/challenge/weak_read_length.ts");
+    assert!(weak["skipped"].is_null(), "{weak}");
+    let s = survivors(&weak);
+    let zero = s
+        .iter()
+        .find(|m| m["family"] == "constant-return" && m["description"].as_str().unwrap().ends_with("returns Some(0)"))
+        .unwrap_or_else(|| panic!("no constant-zero survivor in {weak}"));
+    // A concrete input on which the wrong implementation differs.
+    assert!(zero["input"].as_str().unwrap().starts_with("bytes = hex:") && zero["mutant"] == "returns 0", "{zero}");
+    assert!(s.iter().any(|m| m["family"] == "byte-order"), "{weak}");
+    // Running it twice gives the same report.
+    assert_eq!(weak, report("tests/challenge/weak_read_length.ts"));
+
+    // The strengthened contract: every mutant is killed by the proof.
+    let strong = report("examples/packet/packet.ts");
+    assert!(strong["skipped"].is_null(), "{strong}");
+    assert!(survivors(&strong).is_empty() && strong["possibly_equivalent"] == 0, "{strong}");
+    assert_eq!(strong["killed"], strong["generated"]);
+    let families: std::collections::BTreeSet<&str> = strong["mutants"].as_array().unwrap().iter().map(|m| m["family"].as_str().unwrap()).collect();
+    for f in ["constant-return", "always", "byte-order", "off-by-one", "arithmetic", "swap-operands", "condition"] {
+        assert!(families.contains(f), "no {f} mutant in {strong}");
+    }
+    let (ok, _) = zoni(&["challenge", "examples/packet/packet.ts", "--function", "readLength"]);
+    assert!(ok, "no survivors: exit 0");
 }

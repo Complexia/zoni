@@ -34,6 +34,7 @@ fi
 
 step "Build"
 cargo build --release -q && pass "cargo build --release" || { fail "cargo build"; exit 1; }
+mkdir -p out
 
 step "1. A TypeScript function becomes a native executable"
 expect "readLength is eligible for native compilation" "native +readLength" $zoni check examples/packet/packet.ts
@@ -43,7 +44,7 @@ expect "the signed variant reads -1" "^-1$" out/demo-packet readLengthSigned hex
 
 step "2. Z3 proves the TypeScript contract, and refutes the signed mistake"
 out=$($zoni prove examples/packet/packet.ts 2>&1)
-if grep -A20 '^readLength$' <<<"$out" | grep -q "6/6 obligations proved"; then pass "readLength: all obligations proved"; else fail "readLength proof"; echo "$out"; fi
+if grep -A20 '^readLength$' <<<"$out" | grep -q "8/8 obligations proved"; then pass "readLength: all obligations proved"; else fail "readLength proof"; echo "$out"; fi
 if grep -A8 '^readLengthSigned$' <<<"$out" | grep -q "REFUTED"; then pass "readLengthSigned: refuted with a replayed counterexample"; else fail "readLengthSigned refutation"; echo "$out"; fi
 expect "IEEE edges: NaN passes a clamp's guards" "x = NaN" $zoni prove tests/soundness/ts_numbers.ts --function clampByte
 expect "a TypeScript loop with invariants is proved" "9/9 obligations proved" $zoni prove tests/soundness/ts_loops.ts --function sumTo
@@ -74,7 +75,8 @@ tmp=$(mktemp -d)
 cp examples/ledger/transfer.zn "$tmp/t.zn"
 $zoni verify "$tmp/t.zn" --save "$tmp/e.json" >/dev/null 2>&1
 expect "fresh evidence is current" "current" $zoni evidence "$tmp/e.json"
-sed -i 's/memo.len() <= MAX_MEMO/memo.len() < MAX_MEMO/' "$tmp/t.zn"
+# Only the helper's body: the contracts mention the same bound.
+sed -i 's/^    memo.len() <= MAX_MEMO$/    memo.len() < MAX_MEMO/' "$tmp/t.zn"
 expect "editing a helper makes its callers stale" "outcome .*STALE.*callee .memo_ok." $zoni evidence "$tmp/e.json"
 rm -rf "$tmp"
 
@@ -82,13 +84,15 @@ if [ -n "${ZONI_RATTLE:-}" ] && [ -n "${ZONI_BAZEL:-}" ]; then
   step "7. Rattle proves the native executable"
   expect "packet.ts builds proved (no undefined behavior, never panics)" "built out/demo-proved" \
     $zoni build --backend rattle --proved examples/packet/packet.ts -o out/demo-proved
-  expect "Rattle proves readLength's TypeScript contract about the machine code" "readLength.: Rattle proved 2 ensures clause" \
+  # The value clause (bytes[0] * 16777216 + ...) reads the slice's contents,
+  # which have no Rattle translation; Z3 proves it on Core (step 2).
+  expect "Rattle proves readLength's range clauses about the machine code" "readLength.: Rattle proved 2 ensures clause.s. about the compiled code, for every call that returns; 1 clause.s. have no exact integer restatement" \
     $zoni build --backend rattle --proved examples/packet/packet.ts -o out/demo-proved
   expect "the signed variant's false contract is not proved" "readLengthSigned.: 1 ensures clause.s. left out" \
     $zoni build --backend rattle --proved examples/packet/packet.ts -o out/demo-proved
-  expect "Rattle proves the ledger transfer's six clauses" "transfer.: Rattle proved 6 ensures clause" \
+  expect "Rattle proves the ledger transfer's nine clauses" "transfer.: Rattle proved 9 ensures clause" \
     $zoni build --backend rattle --proved examples/ledger/transfer.zn -o out/demo-ledger
-  expect "the HTTP parser's loop contracts are proved" "parse_uint.: Rattle proved 1 ensures clause" \
+  expect "the HTTP parser's loop contracts are proved" "parse_uint.: Rattle proved 2 ensures clause" \
     $zoni build --backend rattle --proved bench/http/headers.zn -o out/demo-headers
   expect "the proved executable reads 4294967295" "^4294967295$" out/demo-proved readLength hex:ffffffff
   expect "the proved executable agrees with Node and the interpreter" " 0 mismatches" $zoni diff examples/packet/packet.ts --rattle-proved

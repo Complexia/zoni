@@ -8,13 +8,22 @@
 // @numbers grid 0 1 2 3 50 99 100
 // @numbers no_invariant 0 1 2 7 999 1000
 
-// The `for` range invariant and a bound on the running total.
+// The `for` range invariant and a bound on the running total. The total
+// itself is stated for up to two bytes, and bounded below by the last byte
+// (clauses on the bytes have no Rattle translation; Z3 proves them).
 pub fn total(data: &[u8]) -> u64
     ensures result <= 255 * (data.len() as u64)
+    ensures data.len() == 0 implies result == 0
+    ensures data.len() == 1 implies result == data[0] as u64
+    ensures data.len() == 2 implies result == (data[0] as u64) + (data[1] as u64)
+    ensures data.len() > 0 implies result >= data[data.len() - 1] as u64
 {
     let mut s: u64 = 0
     for i in 0..data.len()
         invariant s <= 255 * (i as u64)
+        invariant i != 1 or s == data[0] as u64
+        invariant i != 2 or s == (data[0] as u64) + (data[1] as u64)
+        invariant i == 0 or s >= data[i - 1] as u64
     { s += data[i] as u64 }
     s
 }
@@ -61,6 +70,7 @@ pub fn bump_by(x: &mut u64, n: u32)
 
 pub fn bumped(x: u16, n: u32) -> u64
     requires n <= 1000
+    ensures result == (x as u64) + (n as u64)
 {
     let mut y: u64 = x as u64
     bump_by(&mut y, n)

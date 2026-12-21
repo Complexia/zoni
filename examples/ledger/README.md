@@ -4,7 +4,7 @@ The second task of the first experiment. `transfer.zn` moves credits between two
 
 - the transfer succeeds exactly when the sender has the funds, the recipient cannot overflow and the memo fits;
 - on success the total is conserved and the sender loses exactly `amount`;
-- on failure both accounts are unchanged;
+- on failure both accounts are unchanged, and the error says why: `MemoTooLong` first, then `InsufficientFunds`, then `RecipientOverflow`;
 - it mutates only `from` and `to`, never allocates and never traps.
 
 ```sh

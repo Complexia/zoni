@@ -1,40 +1,60 @@
 // Loops, wrapping arithmetic and slices in .zn: compared across the
 // interpreter and the native build, and proved where contracts are given.
 
-// FNV-1a over bytes, with explicit wrapping.
+// FNV-1a over bytes, with explicit wrapping. The contract states only the
+// offset basis for empty input: a contract cannot state the fold over every
+// byte, and Z3 gives up on the one-byte instance (xor, then a wrapping
+// multiply), so `zoni challenge` still finds survivors here.
 pub fn fnv1a(data: &[u8]) -> u32
+    ensures data.len() == 0 implies result == 2166136261
     panics never
     allocations 0
 {
     let mut h: u32 = 2166136261
-    for i in 0..data.len() {
+    for i in 0..data.len()
+        invariant i != 0 or h == 2166136261
+    {
         h = (h ^ (data[i] as u32)).wrapping_mul(16777619)
     }
     h
 }
 
 // Sum of bytes cannot overflow u64 for any slice the runtime can hold.
+// The sum itself is stated for up to two bytes, and bounded below by the
+// last byte.
 pub fn sum(data: &[u8]) -> u64
     ensures result <= 255 * (data.len() as u64)
+    ensures data.len() == 0 implies result == 0
+    ensures data.len() == 1 implies result == data[0] as u64
+    ensures data.len() == 2 implies result == (data[0] as u64) + (data[1] as u64)
+    ensures data.len() > 0 implies result >= data[data.len() - 1] as u64
     panics never
 {
     let mut s: u64 = 0
     for i in 0..data.len()
         invariant s <= 255 * (i as u64)
+        invariant i != 1 or s == data[0] as u64
+        invariant i != 2 or s == (data[0] as u64) + (data[1] as u64)
+        invariant i == 0 or s >= data[i - 1] as u64
     {
         s += data[i] as u64
     }
     s
 }
 
-// Index of the first byte equal to `b`, if any.
+// Index of the first byte equal to `b`, if any. "First" is stated for the
+// first byte and the one before the result; "if any" for the last byte.
 pub fn find(data: &[u8], b: u8) -> Option<usize>
     ensures result.is_some() implies result.unwrap() < data.len()
+    ensures result.is_some() implies data[result.unwrap()] == b
+    ensures result.is_some() and result.unwrap() > 0 implies data[0] != b and data[result.unwrap() - 1] != b
+    ensures data.len() > 0 and data[data.len() - 1] == b implies result.is_some()
     panics never
 {
     let mut i = 0
     while i < data.len()
         invariant i <= data.len()
+        invariant i == 0 or (data[0] != b and data[i - 1] != b)
     {
         if data[i] == b {
             return Some(i)
@@ -70,6 +90,9 @@ pub fn isqrt(n: u64) -> u64
 pub fn clamp_add(a: i32, b: i32, lo: i32, hi: i32) -> i32
     requires lo <= hi
     ensures lo <= result and result <= hi
+    ensures a + b < lo implies result == lo
+    ensures a + b > hi implies result == hi
+    ensures lo <= a + b and a + b <= hi implies result == a + b
 {
     let s = a.saturating_add(b)
     if s < lo {
