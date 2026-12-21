@@ -82,16 +82,279 @@ fn rejections_have_stable_codes() {
         if p.extension().is_none_or(|x| x != "ts" && x != "zn") {
             continue;
         }
-        let text = std::fs::read_to_string(&p).unwrap();
-        let want: Vec<&str> = text.lines().filter_map(|l| l.trim().strip_prefix("// expect: ")).collect();
-        assert!(!want.is_empty(), "{} has no `// expect:` lines", p.display());
-        let out = Command::new(env!("CARGO_BIN_EXE_zoni")).arg("check").arg("--json").arg(&p).output().unwrap();
-        assert!(!out.status.success(), "{} was accepted", p.display());
-        let got = String::from_utf8_lossy(&out.stdout);
-        for w in want {
-            assert!(got.contains(&format!("\"code\":\"{w}\"")), "{}: expected {w}, got:\n{got}", p.display());
+        check_rejected(&p);
+    }
+}
+
+/// `zoni check` rejects `p` with each code of its `// expect:` lines, with
+/// none of its `// expect-not:` lines, and with a message containing the
+/// text of each `// message:` line.
+fn check_rejected(p: &Path) {
+    let text = std::fs::read_to_string(p).unwrap();
+    let lines = |prefix: &str| -> Vec<String> { text.lines().filter_map(|l| l.trim().strip_prefix(prefix)).map(|c| c.trim().to_string()).collect() };
+    let want = lines("// expect: ");
+    assert!(!want.is_empty(), "{} has no `// expect:` lines", p.display());
+    let out = Command::new(env!("CARGO_BIN_EXE_zoni")).arg("check").arg("--json").arg(p).output().unwrap();
+    assert!(!out.status.success(), "{} was accepted", p.display());
+    let got = String::from_utf8_lossy(&out.stdout);
+    for w in want {
+        assert!(got.contains(&format!("\"code\":\"{w}\"")), "{}: expected {w}, got:\n{got}", p.display());
+    }
+    for w in lines("// expect-not: ") {
+        assert!(!got.contains(&format!("\"code\":\"{w}\"")), "{}: did not expect {w}, got:\n{got}", p.display());
+    }
+    for w in lines("// message: ") {
+        assert!(got.contains(&w), "{}: expected a message with {w:?}, got:\n{got}", p.display());
+    }
+}
+
+fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            files_under(&p, out);
+        } else if p.extension().is_some_and(|x| x == "ts" || x == "cts" || x == "mts" || x == "js") {
+            out.push(p);
         }
     }
+}
+
+/// How Node loads a file (an ES module or CommonJS, by extension, package
+/// `"type"` or syntax) decides its early errors (tests/commonjs/README.md).
+/// A file with `// run: f args..` lines is accepted, and `zoni run` prints
+/// what Node prints for each call; a file with `// expect:` lines is
+/// rejected (with the text of its `// message:` lines), and Node refuses to
+/// load it with the error text of its `// node:` lines, both when it runs the
+/// file (`node f.ts`) and when it imports it, as the runner
+/// (tools/node-runner.mjs) does. Each `// node:` text is looked for in
+/// either error: they can differ (Node retries an ambiguous file that fails
+/// to compile as CommonJS as an ES module, whose error it reports when
+/// imported). A file with a `// direct: loads` line is one Node runs but
+/// does not import (see `add_package_config_cases`).
+///
+/// The fixtures run from a copy in a fresh directory whose own
+/// `package.json` has no `"type"`, so no `package.json` above it can change
+/// how they load. The copy adds the cases that are better not committed:
+/// invalid package configs, and symbolic links (Node decides by the real
+/// path).
+#[test]
+fn module_kinds_follow_node() {
+    let bin = env!("CARGO_BIN_EXE_zoni");
+    let node = have("node");
+    if !node {
+        eprintln!("module_kinds_follow_node: skipped: node not found (Zoni's side is checked, Node's is not)");
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("zoni-commonjs-{}-{stamp}", std::process::id()));
+    copy_dir(&root().join("tests/commonjs"), &dir);
+    std::fs::write(dir.join("package.json"), "{}").unwrap();
+    add_package_config_cases(&dir);
+    add_bom_cases(&dir);
+    #[cfg(unix)]
+    add_symlink_cases(&dir);
+
+    let mut files = vec![];
+    files_under(&dir, &mut files);
+    files.sort();
+    assert!(files.len() >= 30, "{files:?}");
+    let (mut accepted, mut rejected) = (0, 0);
+    for p in &files {
+        let text = std::fs::read_to_string(p).unwrap();
+        let runs: Vec<Vec<&str>> = text.lines().filter_map(|l| l.strip_prefix("// run: ")).map(|r| r.split_whitespace().collect()).collect();
+        if runs.is_empty() {
+            check_rejected(p);
+            let want: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("// node: ")).collect();
+            assert!(!want.is_empty(), "{} has no `// node:` line with the error Node reports", p.display());
+            if node {
+                let direct = Command::new("node").arg(p).output().unwrap();
+                if text.lines().any(|l| l == "// direct: loads") {
+                    assert!(direct.status.success(), "Node fails to run {}: {}", p.display(), String::from_utf8_lossy(&direct.stderr));
+                } else {
+                    assert!(!direct.status.success(), "Node runs {}, which Zoni rejects", p.display());
+                }
+                let imported = Command::new("node").arg(root().join("tools/node-runner.mjs")).arg(p).stdin(std::process::Stdio::null()).output().unwrap();
+                assert!(!imported.status.success(), "Node imports {}, which Zoni rejects", p.display());
+                let err = format!("{}\n{}", String::from_utf8_lossy(&direct.stderr), String::from_utf8_lossy(&imported.stderr));
+                for w in want {
+                    assert!(err.contains(w), "{}: Node should fail with {w:?}, but reports:\n{err}", p.display());
+                }
+            }
+            rejected += 1;
+            continue;
+        }
+        let out = Command::new(bin).arg("check").arg(p).output().unwrap();
+        assert!(out.status.success(), "{}:\n{}", p.display(), String::from_utf8_lossy(&out.stdout));
+        for run in runs {
+            let out = Command::new(bin).arg("run").arg(p).args(&run).output().unwrap();
+            let zoni = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            assert!(out.status.success(), "{} {run:?}: {}", p.display(), String::from_utf8_lossy(&out.stderr));
+            if !node {
+                continue;
+            }
+            let mut child = Command::new("node")
+                .arg(root().join("tools/node-runner.mjs"))
+                .arg(p)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use std::io::Write;
+                writeln!(child.stdin.take().unwrap(), "{}", run.join("\t")).unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "Node fails on {} {run:?}: {}", p.display(), String::from_utf8_lossy(&out.stderr));
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), zoni, "{} {run:?}", p.display());
+        }
+        accepted += 1;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    if node {
+        eprintln!("module_kinds_follow_node: {accepted} accepted and {rejected} rejected files agree with Node");
+    } else {
+        eprintln!("module_kinds_follow_node: {accepted} accepted and {rejected} rejected files checked against their expectations only; the comparison with Node was skipped: node not found");
+    }
+}
+
+/// Node 26 strips types only from `.ts`, `.mts` and `.cts` files (named in
+/// lowercase). It runs a `.tsx`, `.TS`, `.MTS` or `.js` file as JavaScript,
+/// where a type annotation is a `SyntaxError`, so `zoni check` refuses such
+/// a file. `zoni analyze` still scores a `.tsx` file: it measures
+/// TypeScript in general.
+#[test]
+fn unstripped_extensions_are_refused() {
+    let bin = env!("CARGO_BIN_EXE_zoni");
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("zoni-extensions-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("package.json"), "{}").unwrap();
+    let source = "function f(x: number): number {\n  \"use native\"\n  return x + 1\n}\n\nmodule.exports = { f }\n";
+    let node = have("node");
+    for ext in ["tsx", "TS", "MTS", "Cts", "js", "cjs"] {
+        let p = dir.join(format!("f.{ext}"));
+        std::fs::write(&p, source).unwrap();
+        let out = Command::new(bin).args(["check", "--json"]).arg(&p).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success() && text.contains(&format!("Node does not strip types from a `.{ext}` file")), "{ext}: {text}");
+        if node {
+            let out = Command::new("node").arg(&p).output().unwrap();
+            assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("SyntaxError"), "Node runs f.{ext}");
+        }
+    }
+    let ok = dir.join("g.ts");
+    std::fs::write(&ok, source).unwrap();
+    assert!(Command::new(bin).arg("check").arg(&ok).output().unwrap().status.success());
+    let out = Command::new(bin).args(["analyze", "--json"]).arg(dir.join("f.tsx")).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("\"eligible\": 1"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&src, &dst);
+        } else {
+            std::fs::copy(&src, &dst).unwrap();
+        }
+    }
+}
+
+/// A file with repeated parameter names: sloppy CommonJS accepts it, an ES
+/// module does not.
+const DUP_PARAMS: &str = "function f(x: number, x: number): number {\n  \"use native\"\n  return x + 1\n}\n\nmodule.exports = { f }\n";
+
+/// Packages whose `package.json` Node 26 reads in a particular way (see
+/// compiler/typescript/src/package.rs): it skips one UTF-8 byte order mark,
+/// ignores a `"type"` other than `"module"` or `"commonjs"` (also after a
+/// valid one), compares keys as written but unescapes values, skips other
+/// values by counting brackets and ignores what follows the object; it
+/// refuses ("Invalid package config") a file that is not UTF-8, does not
+/// start with `{` or end with `}`, has a malformed top level, or whose
+/// `"type"` or `"name"` (any duplicate included) is not a string. When it
+/// imports a `.ts` file (as the runner does, and as Node loads an ES module),
+/// it also parses `"exports"` and `"imports"` with `JSON.parse`; it does not
+/// for a `.cts` or `.mts` file, nor to run a CommonJS `.ts` file directly.
+fn add_package_config_cases(dir: &Path) {
+    let invalid = "// expect: ZT0001\n// message: is invalid\n// node: Invalid package config\n";
+    let dup = "// expect: ZT0001\n// message: the parameter `x` is declared twice\n// node: Duplicate parameter name not allowed in this context\n";
+    let sloppy = "// run: f 2 3\n";
+    let json = "// expect: ZT0001\n// message: is not valid JSON\n// node: is not valid JSON\n";
+    let json_imported = "// expect: ZT0001\n// message: is not valid JSON\n// node: is not valid JSON\n// direct: loads\n";
+    let esm = "export function f(x: number): number {\n  \"use native\"\n  return x + 1\n}\n";
+    let cases: &[(&str, &[u8], &str, &str)] = &[
+        ("bom-module", b"\xef\xbb\xbf{\"type\":\"module\"}", dup, DUP_PARAMS),
+        ("bom-commonjs", b"\xef\xbb\xbf{\"type\":\"commonjs\"}", sloppy, DUP_PARAMS),
+        ("type-other", b"{\"type\":\"Module\"}", sloppy, DUP_PARAMS),
+        ("type-empty", b"{\"type\":\"\"}", sloppy, DUP_PARAMS),
+        ("duplicate-type", b"{\"type\":\"commonjs\",\"type\":\"module\"}", dup, DUP_PARAMS),
+        ("duplicate-type-other", b"{\"type\":\"module\",\"type\":\"Module\"}", dup, DUP_PARAMS),
+        ("escaped-key", b"{\"typ\\u0065\":\"module\"}", sloppy, DUP_PARAMS),
+        ("escaped-value", b"{\"type\":\"modul\\u0065\"}", dup, DUP_PARAMS),
+        ("trailing-brace", b"{\"type\":\"module\"}}", dup, DUP_PARAMS),
+        ("trailing-object", b"{\"type\":\"commonjs\"} {\"type\":\"module\"}", sloppy, DUP_PARAMS),
+        ("skipped-values", b"{\"a\": [1,,2], \"b\": tru, \"c\": [}, \"main\": 5, \"type\":\"module\"}", dup, DUP_PARAMS),
+        ("exports-not-json", b"{\"exports\": [1,,]}", json, esm),
+        ("imports-not-json", b"{\"type\": \"module\", \"imports\": [1,,]}", json, DUP_PARAMS),
+        ("exports-not-json-commonjs", b"{\"exports\": [1,,]}", json_imported, DUP_PARAMS),
+        ("trailing-garbage", b"{\"type\":\"module\"} x", invalid, DUP_PARAMS),
+        ("trailing-comma", b"{\"type\": \"module\",}", invalid, DUP_PARAMS),
+        ("missing-comma", b"{\"type\": \"module\" \"a\": 1}", invalid, DUP_PARAMS),
+        ("unclosed-value", b"{\"a\": [1, \"type\": \"module\"}", invalid, DUP_PARAMS),
+        ("empty-file", b"", invalid, DUP_PARAMS),
+        ("whitespace-file", b"  \n", invalid, DUP_PARAMS),
+        ("type-number", b"{\"type\": 5}", invalid, DUP_PARAMS),
+        ("type-null", b"{\"type\": null}", invalid, DUP_PARAMS),
+        ("type-array", b"{\"type\": [\"module\"]}", invalid, DUP_PARAMS),
+        ("type-bad-escape", b"{\"type\": \"modul\\x\"}", invalid, DUP_PARAMS),
+        ("not-an-object", b"[\"module\"]", invalid, DUP_PARAMS),
+        ("name-number", b"{\"name\": 5}", invalid, DUP_PARAMS),
+        ("duplicate-type-number", b"{\"type\": 5, \"type\": \"module\"}", invalid, DUP_PARAMS),
+        ("not-utf8", b"{\"type\": \"commonjs\", \"description\": \"\xff\"}", invalid, DUP_PARAMS),
+        ("control-character", b"{\"type\": \"commonjs\", \"description\": \"\t\"}", invalid, DUP_PARAMS),
+    ];
+    let root = dir.join("package-configs");
+    for (name, json, header, body) in cases {
+        let d = root.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("package.json"), json).unwrap();
+        std::fs::write(d.join("p.ts"), format!("// Generated by module_kinds_follow_node: package.json is {:?}.\n{header}{body}", String::from_utf8_lossy(json))).unwrap();
+    }
+    // Node parses `"exports"` only to import a `.ts` file, not a `.cts` one.
+    std::fs::write(root.join("exports-not-json-commonjs/q.cts"), format!("{sloppy}{DUP_PARAMS}")).unwrap();
+}
+
+/// Node strips one byte order mark before it reads a hashbang. (Generated:
+/// a byte order mark is invisible in the checkout.)
+fn add_bom_cases(dir: &Path) {
+    std::fs::write(dir.join("bom_hashbang.ts"), format!("\u{feff}#!/usr/bin/env node\n// run: f 2 3\n{DUP_PARAMS}")).unwrap();
+    std::fs::write(dir.join("bom_hashbang_strict.ts"), format!("\u{feff}#!/usr/bin/env node\n// expect: ZT0001\n// message: the parameter `x` is declared twice\n// node: Duplicate parameter name not allowed in this context\n\"use strict\"\n{DUP_PARAMS}")).unwrap();
+}
+
+/// Node decides a file's kind by its real path: the extension and the
+/// nearest `package.json` of the file a symbolic link points to count, not
+/// the link's.
+#[cfg(unix)]
+fn add_symlink_cases(dir: &Path) {
+    use std::os::unix::fs::symlink;
+    // A link in an ES module package to a CommonJS package's file, and back.
+    symlink("../commonjs-package/sloppy.ts", dir.join("module-package/link_to_commonjs.ts")).unwrap();
+    symlink("../module-package/dup_params.ts", dir.join("commonjs-package/link_to_module.ts")).unwrap();
+    // A linked directory: its real parent's package.json counts.
+    symlink("../commonjs-package", dir.join("module-package/linked_dir")).unwrap();
+    // A `.mts` link to a sloppy `.ts` file, and a `.ts` link to an `.mts` one.
+    symlink("sloppy_dup_params.ts", dir.join("link_to_sloppy.mts")).unwrap();
+    std::fs::write(dir.join("strict.mts"), format!("// expect: ZT0001\n// message: the parameter `x` is declared twice\n// node: Duplicate parameter name not allowed in this context\n{DUP_PARAMS}")).unwrap();
+    symlink("strict.mts", dir.join("link_to_strict.ts")).unwrap();
+    // The extension Node strips types by is the real path's too: a `.js`
+    // link to a `.ts` file is stripped, a `.ts` link to a `.js` file is not.
+    symlink("sloppy_dup_params.ts", dir.join("link_to_ts.js")).unwrap();
+    std::fs::write(dir.join("typed.js"), "// expect: ZT0001\n// message: Node does not strip types from a `.js` file\n// node: Missing initializer in const declaration\nconst n: number = 1\nmodule.exports = { n }\n").unwrap();
+    symlink("typed.js", dir.join("link_to_js.ts")).unwrap();
 }
 
 /// `zoni diff` reports a `@case` it cannot run instead of panicking, and
@@ -117,6 +380,31 @@ fn diff_checks_cases() {
     let check = Command::new(bin).args(["check", "--json"]).arg(root().join("tests/conformance/ts_optional_entry.ts")).output().unwrap();
     assert!(check.status.success());
     assert!(String::from_utf8_lossy(&check.stdout).contains("\"code\":\"ZT0106\""));
+
+    // ZT0106 only for functions that are accepted.
+    let check = Command::new(bin).args(["check", "--json"]).arg(root().join("tests/diff/optional_rejected.ts")).output().unwrap();
+    let text = String::from_utf8_lossy(&check.stdout);
+    assert!(!check.status.success() && text.contains("\"code\":\"ZT0101\"") && !text.contains("ZT0106"), "{text}");
+
+    // `-` would read standard input while the case is checked.
+    let out = Command::new(bin)
+        .args(["diff", "--no-node"])
+        .arg(root().join("tests/diff/case_stdin.ts"))
+        .stdin(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("`-` (standard input) cannot be used in a case"), "{text}");
+}
+
+/// Every strict-mode reserved parameter name is an early error, not only
+/// the first one in the file.
+#[test]
+fn early_errors_are_each_reported() {
+    let out = Command::new(env!("CARGO_BIN_EXE_zoni")).args(["check", "--json"]).arg(root().join("tests/reject/early_reserved_params.ts")).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(text.matches("\"code\":\"ZT0001\"").count(), 5, "{text}");
 }
 
 #[test]

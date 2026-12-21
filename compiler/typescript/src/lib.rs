@@ -28,6 +28,8 @@ use zoni_core::{Diagnostic, IntTy, SourceFile, Span, Ty};
 
 pub mod analyze;
 mod diagnostics;
+mod early;
+mod package;
 pub use diagnostics::codes;
 
 /// The result of translating one TypeScript file.
@@ -134,6 +136,12 @@ struct FnLike<'a> {
     /// A function declaration, which can be called before its statement
     /// runs. Other candidates exist only once their statement has run.
     hoisted: bool,
+    /// A class method (analysis): class bodies are strict mode code, and a
+    /// method's parameters must have distinct names.
+    method: bool,
+    /// An arrow function (analysis), whose parameters must have distinct
+    /// names even in sloppy mode code.
+    arrow: bool,
 }
 
 impl<'a> FnLike<'a> {
@@ -150,6 +158,8 @@ impl<'a> FnLike<'a> {
             exported,
             order: 0,
             hoisted: true,
+            method: false,
+            arrow: false,
         }
     }
     fn directives(&self) -> &'a [ast::Directive<'a>] {
@@ -158,18 +168,31 @@ impl<'a> FnLike<'a> {
             _ => &[],
         }
     }
+    /// The body has a `"use strict"` directive (see `has_use_strict`).
+    fn use_strict(&self) -> bool {
+        match self.body {
+            Some(FnBody::Block(b)) => has_use_strict(&b.directives, &b.statements),
+            _ => false,
+        }
+    }
 }
 
 /// Translate every `"use native"` function in `file`.
 pub fn lower(file: &SourceFile) -> Lowered {
+    if let Some(d) = unstripped_extension(&file.name) {
+        return Lowered { module: Module { name: file.name.clone(), ..Default::default() }, diagnostics: vec![d], skipped: vec![] };
+    }
     let allocator = Allocator::default();
-    let ret = Parser::new(&allocator, &file.text, SourceType::ts()).parse();
+    let (ret, loading) = parse_file(&allocator, file);
     let mut diags = vec![];
     for d in ret.diagnostics.iter() {
         let span = d.labels.first().map(|l| Span::new(l.offset() as u32, (l.offset() + l.len()) as u32)).unwrap_or_default();
         diags.push(Diagnostic::error(codes::PARSE, span, format!("TypeScript syntax error: {}", d.message)));
     }
     let module = Module { name: file.name.clone(), ..Default::default() };
+    if diags.is_empty() {
+        diags = node_load_errors(&ret, &loading);
+    }
     if !diags.is_empty() {
         return Lowered { module, diagnostics: diags, skipped: vec![] };
     }
@@ -190,6 +213,7 @@ pub fn lower(file: &SourceFile) -> Lowered {
     let mut lw = Lowerer::new(file, diags);
     lw.consts = module_constants(&ret.program);
     lw.module_names = module_value_names(&ret.program);
+    lw.set_loading(&ret.program, &loading);
     let mut skipped = vec![];
     let mut native = vec![];
     for f in fns {
@@ -223,9 +247,8 @@ fn lower_functions(mut lw: Lowerer, mut module: Module, native: &[FnLike], skipp
         return Lowered { module, diagnostics: lw.diags, skipped };
     }
     for f in native {
-        if let Some(func) = lw.function(f) {
-            module.functions.push(func);
-        }
+        let Some(func) = lw.function(f) else { continue };
+        module.functions.push(func);
         // An argument that may be `undefined` has no command-line form, so
         // an executable cannot call this function directly.
         let maybe_undefined = lw.sigs.get(&f.name).is_some_and(|s| s.params.contains(&TsTy::NumberOrUndefined));
@@ -300,6 +323,19 @@ struct Lowerer<'s> {
     /// Every name the file declares or imports at the top level. Such a
     /// name hides a global of the same name (`Math`, `Number`, `NaN`).
     module_names: HashSet<String>,
+    /// The file is parsed with the module goal (`Loading::module_goal`):
+    /// no code in it may bind a reserved word.
+    module: bool,
+    /// Where `await` becomes reserved (`Loading::await_from`).
+    await_from: u32,
+    /// The whole file is strict mode code: an ES module, or a file whose
+    /// directive prologue has `"use strict"`.
+    strict_file: bool,
+    /// Type stripping's parser reads the whole file as strict mode code:
+    /// its first statement starts with `"use strict"` (`early::swc_use_strict`).
+    swc_strict_file: bool,
+    /// The file is an ES module.
+    esm: bool,
 }
 
 /// A top-level `const` bound to a number or boolean literal, which a native
@@ -372,6 +408,683 @@ fn module_constants(program: &ast::Program) -> HashMap<String, ModuleConst> {
         quiet &= declares_only(s);
     }
     out
+}
+
+/// How Node loads a file, which decides the early errors JavaScript
+/// reports in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleKind {
+    /// An ES module: strict mode code throughout, and its top-level
+    /// function declarations are lexical, like `let`.
+    Esm,
+    /// CommonJS: the file is the body of a function, in sloppy mode unless
+    /// it (or a function, or a class body) says so with `"use strict"`, and
+    /// its top-level function declarations are `var`-like.
+    CommonJs,
+}
+
+/// How Node loads a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Loading {
+    /// How the stripped code is evaluated.
+    pub kind: ModuleKind,
+    /// The code is parsed with the module goal: it is an ES module, or it
+    /// has an `import` or `export` statement (an `import .. = ..` included),
+    /// type-only ones included. Node's type stripping parses such a file as
+    /// a module whatever its kind, and rejects a reserved word used as a
+    /// binding anywhere in it, even when the stripped code runs as
+    /// CommonJS (`await` only from the first such statement on, see
+    /// `await_from`).
+    pub module_goal: bool,
+    /// The file has an `import` or `export` statement (type-only ones and
+    /// `import .. = ..` included). Type stripping's parser (swc) then parses
+    /// it as a module, and checks the names that TypeScript-only
+    /// declarations bind as strict mode code; it parses any other file, an
+    /// `.mts` one included, as a script.
+    pub imports: bool,
+    /// The offset from which type stripping's parser (swc) does not accept
+    /// `await` as a name: the start of the first `import` or `export`
+    /// statement (as `imports` counts them), or `u32::MAX` without one.
+    /// swc reads the code before that statement as a script (where `await`
+    /// is a name), while its strict mode errors there are reported all the
+    /// same. (V8 reserves `await` in all of an ES module's code it runs.)
+    pub await_from: u32,
+    /// Why Node refuses to load the file before running it: the nearest
+    /// `package.json` cannot be read, or is not a valid package config, or
+    /// (for a file it loads as an ES module because of that package config
+    /// or by syntax detection) its `"exports"` or `"imports"` is not valid
+    /// JSON.
+    pub package_error: Option<String>,
+}
+
+/// The module kind that `name`'s extension or package scope declares, as
+/// Node decides it for the file's real path (symbolic links resolved).
+struct Declared {
+    /// `.mts`/`.mjs` are ES modules, `.cts`/`.cjs` CommonJS, and any other
+    /// file takes the `"type"` (`"module"` or `"commonjs"`) of the nearest
+    /// `package.json` above it. `None`, for Node's syntax detection, when
+    /// that `package.json` has no such `"type"`, or there is none.
+    kind: Option<ModuleKind>,
+    /// Why Node refuses to load the file: the nearest `package.json`
+    /// cannot be read or is not a valid package config (see
+    /// `package::read`).
+    error: Option<String>,
+    /// Why Node fails to import the file (a `.ts` file: Node's ES module
+    /// loader looks up its package config, and with it parses `"exports"`
+    /// and `"imports"`): the package config's `"exports"` or `"imports"`
+    /// is not valid JSON (`package::PackageConfig::json_error`). A `.ts`
+    /// CommonJS file run directly (`node f.ts`) loads anyway; one that is
+    /// imported, or that is an ES module, does not.
+    import_error: Option<String>,
+}
+
+/// `name`'s real path (symbolic links resolved), which Node goes by, or
+/// `name` if it cannot be resolved.
+fn real_name(name: &str) -> String {
+    std::fs::canonicalize(name).ok().and_then(|p| p.to_str().map(str::to_string)).unwrap_or_else(|| name.to_string())
+}
+
+fn declared_module_kind(name: &str) -> Declared {
+    let path = std::fs::canonicalize(name).or_else(|_| std::path::absolute(name));
+    let real = path.as_ref().ok().and_then(|p| p.to_str()).unwrap_or(name);
+    let by_extension = |kind| Declared { kind: Some(kind), error: None, import_error: None };
+    if real.ends_with(".mts") || real.ends_with(".mjs") {
+        return by_extension(ModuleKind::Esm);
+    }
+    if real.ends_with(".cts") || real.ends_with(".cjs") {
+        return by_extension(ModuleKind::CommonJs);
+    }
+    let mut declared = Declared { kind: None, error: None, import_error: None };
+    let Ok(path) = path else { return declared };
+    let mut dir = path.parent();
+    while let Some(d) = dir {
+        let p = d.join("package.json");
+        if p.is_file() {
+            match std::fs::read(&p) {
+                Err(e) => declared.error = Some(format!("the package config {} cannot be read ({e})", p.display())),
+                Ok(bytes) => match package::read(&bytes) {
+                    Err(e) => declared.error = Some(format!("the package config {} is invalid ({e})", p.display())),
+                    Ok(cfg) => {
+                        declared.kind = match cfg.kind {
+                            Some("module") => Some(ModuleKind::Esm),
+                            Some(_) => Some(ModuleKind::CommonJs),
+                            None => None,
+                        };
+                        declared.import_error = cfg.json_error().map(|e| format!("the package config {} cannot be used to import a `.ts` file: {e}", p.display()));
+                    }
+                },
+            }
+            return declared;
+        }
+        dir = d.parent();
+    }
+    declared
+}
+
+/// The parameters of the function CommonJS wraps a module in. A lexical
+/// top-level declaration of one is a `SyntaxError` in CommonJS, and makes
+/// Node's syntax detection load the file as an ES module.
+const COMMONJS_WRAPPER: [&str; 5] = ["require", "module", "exports", "__filename", "__dirname"];
+
+/// Parse `file` as Node loads it, and say how: see `declared_module_kind`.
+/// Otherwise, as Node's syntax detection does, a file is an ES module if it
+/// has an `import` or `export` statement that type stripping keeps (not
+/// `import type`, `export type` or `export interface`), `import.meta`, a
+/// lexical top-level declaration of a CommonJS wrapper parameter, or a
+/// top-level `await` (it parses as a module but not as a script); else it
+/// is CommonJS. A CommonJS file is parsed as a script, which, like Node's
+/// type stripping, rejects a top-level `return`.
+///
+/// Node strips one byte order mark before it reads a hashbang, so a file
+/// that starts with both is parsed with the two replaced by a comment of
+/// the same length (oxc only accepts a hashbang at offset 0). oxc refuses
+/// `import type X = Q.T` ("An import alias cannot use 'import type'"),
+/// which Node's type stripping erases; that one diagnostic is dropped, and
+/// the declaration stays in the tree as a type-only import. So are the
+/// other grammar errors type stripping does not report
+/// (`early::swc_accepts`).
+pub(crate) fn parse_file<'a>(allocator: &'a Allocator, file: &'a SourceFile) -> (oxc_parser::ParserReturn<'a>, Loading) {
+    let base = if real_name(&file.name).ends_with(".tsx") { SourceType::tsx() } else { SourceType::ts() };
+    let text: &'a str = match file.text.strip_prefix("\u{feff}#!") {
+        Some(rest) => allocator.alloc_str(&format!("//   {rest}")),
+        None => &file.text,
+    };
+    let parse = |module: bool| {
+        let mut ret = Parser::new(allocator, text, if module { base.with_module(true) } else { base.with_script(true) }).parse();
+        ret.diagnostics.retain(|d| d.message != "An import alias cannot use 'import type'");
+        // oxc refuses a reserved word in a type-only import without `as`
+        // (`import type { yield } from ".."`), which Node's type stripping
+        // accepts and erases.
+        let unchecked: HashSet<u32> = type_only_shorthand_imports(&ret.program).map(|s| s.start).collect();
+        ret.diagnostics.retain(|d| d.labels.first().is_none_or(|l| !unchecked.contains(&(l.offset() as u32))));
+        let erased = early::erased(&ret.program);
+        ret.diagnostics.retain(|d| !early::swc_accepts(&d.message, d.labels.first().map(|l| (l.offset() as usize, l.len() as usize)), text, &erased));
+        ret
+    };
+    let declared = declared_module_kind(&file.name);
+    let (ret, kind) = match declared.kind {
+        Some(ModuleKind::Esm) => (parse(true), ModuleKind::Esm),
+        Some(ModuleKind::CommonJs) => (parse(false), ModuleKind::CommonJs),
+        None => {
+            let module = parse(true);
+            if esm_syntax(&module).is_some() || redeclares_wrapper(&module.program) {
+                (module, ModuleKind::Esm)
+            } else {
+                let script = parse(false);
+                if script.diagnostics.is_empty() || !module.diagnostics.is_empty() {
+                    (script, ModuleKind::CommonJs)
+                } else {
+                    (module, ModuleKind::Esm)
+                }
+            }
+        }
+    };
+    // Type stripping parses as a module a file with any import or export
+    // statement, type-only ones, `import x = require(..)` and
+    // `import type x = A.B` included (the last two are not
+    // `ModuleDeclaration`s in oxc).
+    let imports = ret.program.body.iter().any(is_import_or_export);
+    let module_goal = kind == ModuleKind::Esm || imports;
+    let package_error = declared.error.or(declared.import_error);
+    let await_from = ret.program.body.iter().find(|s| is_import_or_export(s)).map_or(u32::MAX, |s| s.span().start);
+    (ret, Loading { kind, module_goal, imports, await_from, package_error })
+}
+
+/// The local names of the type-only import specifiers without `as`
+/// (`import type { T } ..`, `import { type T } ..`), which type stripping's
+/// parser does not check as names.
+pub(crate) fn type_only_shorthand_imports<'b>(program: &'b ast::Program) -> impl Iterator<Item = oxc_span::Span> + 'b {
+    program.body.iter().filter_map(|s| if let Statement::ImportDeclaration(i) = s { Some(i) } else { None }).flat_map(|i| {
+        i.specifiers.iter().flatten().filter_map(move |spec| match spec {
+            ast::ImportDeclarationSpecifier::ImportSpecifier(x)
+                if (i.import_kind == ast::ImportOrExportKind::Type || x.import_kind == ast::ImportOrExportKind::Type) && x.imported.span() == x.local.span =>
+            {
+                Some(x.local.span)
+            }
+            _ => None,
+        })
+    })
+}
+
+/// An `import` or `export` statement, type-only ones, `import x =
+/// require(..)` and `import type x = A.B` included (the last two are not
+/// `ModuleDeclaration`s in oxc): one makes type stripping parse the file
+/// as a module.
+fn is_import_or_export(s: &Statement) -> bool {
+    s.as_module_declaration().is_some() || matches!(s, Statement::TSImportEqualsDeclaration(_))
+}
+
+/// The first `import` or `export` statement that type stripping keeps, or
+/// `import.meta`: syntax that makes Node load a file as an ES module, and
+/// that a CommonJS file cannot have.
+fn esm_syntax(ret: &oxc_parser::ParserReturn) -> Option<oxc_span::Span> {
+    let statement = ret.program.body.iter().find(|s| {
+        matches!(
+            s,
+            Statement::ImportDeclaration(_)
+                | Statement::ExportDeclaration(_)
+                | Statement::ExportDefaultDeclaration(_)
+                | Statement::ExportNamedDeclaration(_)
+                | Statement::ExportFromDeclaration(_)
+                | Statement::ExportAllDeclaration(_)
+        ) && !erased_statement(s)
+    });
+    statement.map(|s| s.span()).or_else(|| ret.module_record.import_metas.first().copied())
+}
+
+/// Whether type stripping erases the statement `s` entirely, leaving no
+/// code: a type, an interface, an overload signature, a `declare`
+/// declaration, a namespace that holds only types, a type-only import or
+/// export (`import type`, `export type`, `import type x = ..`).
+fn erased_statement(s: &Statement) -> bool {
+    use ast::ImportOrExportKind::Type;
+    match s {
+        Statement::ImportDeclaration(i) => i.import_kind == Type,
+        Statement::ExportDeclaration(e) => erased_declaration(&e.declaration),
+        Statement::ExportDefaultDeclaration(e) => match &e.declaration {
+            ast::ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => true,
+            ast::ExportDefaultDeclarationKind::FunctionDeclaration(f) => f.body.is_none(),
+            _ => false,
+        },
+        Statement::ExportNamedDeclaration(e) => e.export_kind == Type,
+        Statement::ExportFromDeclaration(e) => e.export_kind == Type,
+        Statement::ExportAllDeclaration(e) => e.export_kind == Type,
+        other => other.as_declaration().is_some_and(erased_declaration),
+    }
+}
+
+/// Whether type stripping erases the declaration `d` (or `export d`).
+fn erased_declaration(d: &ast::Declaration) -> bool {
+    use ast::Declaration as D;
+    match d {
+        D::VariableDeclaration(v) => v.declare,
+        D::FunctionDeclaration(f) => f.declare || f.body.is_none(),
+        D::ClassDeclaration(c) => c.declare,
+        D::TSEnumDeclaration(e) => e.declare,
+        D::TSNamespaceDeclaration(n) => erased_namespace(n),
+        D::TSImportEqualsDeclaration(i) => i.import_kind == ast::ImportOrExportKind::Type,
+        D::TSTypeAliasDeclaration(_) | D::TSInterfaceDeclaration(_) | D::TSExternalModuleDeclaration(_) | D::TSGlobalDeclaration(_) => true,
+    }
+}
+
+/// Whether type stripping erases the namespace `n`: it is `declare`, or
+/// it holds only (exported or not) type aliases, interfaces and namespaces
+/// like that (not `declare` ones). Node 26 refuses any other namespace
+/// ("not supported in strip-only mode").
+fn erased_namespace(n: &ast::TSNamespaceDeclaration) -> bool {
+    use ast::Declaration as D;
+    n.declare
+        || match &n.body {
+            ast::TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => erased_namespace(inner),
+            ast::TSNamespaceDeclarationBody::TSModuleBlock(b) => {
+                b.directives.is_empty()
+                    && b.body.iter().all(|s| {
+                        let d = match s {
+                            Statement::ExportDeclaration(e) => Some(&e.declaration),
+                            other => other.as_declaration(),
+                        };
+                        match d {
+                            Some(D::TSTypeAliasDeclaration(_) | D::TSInterfaceDeclaration(_)) => true,
+                            Some(D::TSNamespaceDeclaration(m)) => !m.declare && erased_namespace(m),
+                            _ => false,
+                        }
+                    })
+            }
+        }
+}
+
+/// Whether `program` declares a CommonJS wrapper parameter with `let`,
+/// `const` or `class` at the top level.
+fn redeclares_wrapper(program: &ast::Program) -> bool {
+    program.body.iter().any(|s| match s.as_declaration() {
+        Some(ast::Declaration::VariableDeclaration(v)) => {
+            !v.declare
+                && v.kind != ast::VariableDeclarationKind::Var
+                && v.declarations.iter().any(|x| x.id.get_binding_identifiers().iter().any(|id| COMMONJS_WRAPPER.contains(&id.name.as_str())))
+        }
+        Some(ast::Declaration::ClassDeclaration(c)) => !c.declare && c.id.as_ref().is_some_and(|id| COMMONJS_WRAPPER.contains(&id.name.as_str())),
+        _ => false,
+    })
+}
+
+/// Whether the directive prologue of a script, function or module body
+/// makes its code strict, as V8 sees the code after type stripping. An
+/// escaped `"use\x20strict"` does not. oxc ends the prologue (`directives`)
+/// at the first statement that is not a plain string literal, but type
+/// stripping leaves only whitespace for an erased statement
+/// (`type T = ..`, `import type ..`, `declare ..`) and for the TypeScript
+/// around a string (`"use strict" as any`, `"use strict" satisfies string`,
+/// `"use strict"!`, `"use strict"<T>`), so V8 still sees a prologue there.
+/// Parentheses stay, and `("use strict")` is not a directive. (swc, which
+/// strips the types, has a rule of its own: `early::swc_use_strict`.)
+pub(crate) fn has_use_strict(directives: &[ast::Directive], body: &[Statement]) -> bool {
+    if directives.iter().any(|d| d.directive.as_str() == "use strict") {
+        return true;
+    }
+    for s in body {
+        if erased_statement(s) {
+            continue;
+        }
+        // A directive is a string literal alone as a statement: not
+        // parenthesized, not part of a larger expression.
+        let Statement::ExpressionStatement(e) = s else { return false };
+        let mut x = &e.expression;
+        loop {
+            x = match x {
+                Expression::TSAsExpression(a) => &a.expression,
+                Expression::TSSatisfiesExpression(a) => &a.expression,
+                Expression::TSNonNullExpression(a) => &a.expression,
+                Expression::TSInstantiationExpression(a) => &a.expression,
+                _ => break,
+            }
+        }
+        let Expression::StringLiteral(lit) = x else { return false };
+        if lit.raw.as_ref().is_some_and(|r| matches!(r.as_str(), "\"use strict\"" | "'use strict'")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether binding `name` is an early error: in strict mode code or with
+/// the module goal (`Loading::module_goal`), `eval`, `arguments` and the
+/// words reserved in strict mode; where `await` is reserved
+/// (`Loading::await_from`), `await`.
+fn reserved_binding(name: &str, strict: bool, module: bool, await_reserved: bool) -> bool {
+    ((strict || module) && matches!(name, "eval" | "arguments" | "implements" | "interface" | "let" | "package" | "private" | "protected" | "public" | "static" | "yield"))
+        || (await_reserved && name == "await")
+}
+
+/// Whether a `let`, `const` or `class` declaration of `name` is an early
+/// error: a reserved binding, or `let` even in sloppy mode code.
+fn reserved_lexical(name: &str, strict: bool, module: bool, await_reserved: bool) -> bool {
+    name == "let" || reserved_binding(name, strict, module, await_reserved)
+}
+
+fn early_error(span: oxc_span::Span, msg: String) -> Diagnostic {
+    Diagnostic::error(codes::PARSE, sp(span), format!("{msg} (a SyntaxError in JavaScript)"))
+        .with_note("JavaScript rejects the whole module when it is loaded")
+}
+
+/// The names that `var` declarations in `s` bind in the enclosing function
+/// or module scope: in `s` itself and in nested blocks, loop heads and
+/// bodies, but not in nested functions or classes.
+fn var_names(s: &Statement, out: &mut Vec<(String, oxc_span::Span)>) {
+    let decl = |d: &ast::VariableDeclaration, out: &mut Vec<(String, oxc_span::Span)>| {
+        if d.kind == ast::VariableDeclarationKind::Var && !d.declare {
+            for x in &d.declarations {
+                for id in x.id.get_binding_identifiers() {
+                    out.push((id.name.as_str().to_string(), id.span));
+                }
+            }
+        }
+    };
+    match s {
+        Statement::VariableDeclaration(d) => decl(d, out),
+        Statement::BlockStatement(b) => b.body.iter().for_each(|s| var_names(s, out)),
+        Statement::IfStatement(i) => {
+            var_names(&i.consequent, out);
+            if let Some(a) = &i.alternate {
+                var_names(a, out);
+            }
+        }
+        Statement::ForStatement(f) => {
+            if let Some(ast::ForStatementInit::VariableDeclaration(d)) = &f.init {
+                decl(d, out);
+            }
+            var_names(&f.body, out);
+        }
+        Statement::ForInStatement(f) => {
+            if let ast::ForStatementLeft::VariableDeclaration(d) = &f.left {
+                decl(d, out);
+            }
+            var_names(&f.body, out);
+        }
+        Statement::ForOfStatement(f) => {
+            if let ast::ForStatementLeft::VariableDeclaration(d) = &f.left {
+                decl(d, out);
+            }
+            var_names(&f.body, out);
+        }
+        Statement::WhileStatement(w) => var_names(&w.body, out),
+        Statement::DoWhileStatement(w) => var_names(&w.body, out),
+        Statement::LabeledStatement(l) => var_names(&l.body, out),
+        Statement::WithStatement(w) => var_names(&w.body, out),
+        Statement::TryStatement(t) => {
+            t.block.body.iter().for_each(|s| var_names(s, out));
+            if let Some(h) = &t.handler {
+                h.body.body.iter().for_each(|s| var_names(s, out));
+            }
+            if let Some(f) = &t.finalizer {
+                f.body.iter().for_each(|s| var_names(s, out));
+            }
+        }
+        Statement::SwitchStatement(sw) => sw.cases.iter().flat_map(|c| &c.consequent).for_each(|s| var_names(s, out)),
+        _ => {}
+    }
+}
+
+/// The early errors of a file that the parser does not report, and that
+/// make JavaScript (or type stripping) reject the file:
+///
+/// - at the top level, a name declared twice lexically (`let`, `const`,
+///   `class`, an import, and in an ES module a function declaration), or
+///   declared lexically and with `var` (a `var` anywhere outside nested
+///   functions, and in CommonJS a function declaration);
+/// - in CommonJS, a lexical top-level declaration of a module wrapper
+///   parameter (`require`, `module`, ..), or an `import`, `export` or
+///   `import.meta` that type stripping keeps;
+/// - in an ES module, a name exported twice (two `export default`
+///   included; an `export { x }` of a name the stripped module does not
+///   declare is one of `node_load_errors`' refusals);
+/// - anywhere in the file, what depends on strict mode code
+///   (`early::walk_program`): reserved words, `eval` and `arguments` bound,
+///   referenced, assigned or used as labels, legacy octal literals and
+///   escapes, `delete` of a name, repeated parameters, HTML-like comments in
+///   a module, `with`, and class names. Names bound by TypeScript-only
+///   declarations (`declare const eval: any`, an overload `function
+///   yield(): void`, `import { type x as eval }`, `import type eval =
+///   require(..)`, the parameters of a function type) count where type
+///   stripping's parser checks them: in a file with an `import` or `export`
+///   statement, under a `"use strict"` that is the first statement, and in a
+///   class. The names of type aliases, interfaces, type parameters, enums
+///   and `declare namespace`s are not checked there, as in Node.
+///
+/// The names that native functions bind and reference, and their parameter
+/// lists, are checked when they are lowered, function by function.
+///
+/// A file whose package config Node refuses (`Loading::package_error`) has
+/// only that error: Node does not parse it.
+fn module_early_errors(ret: &oxc_parser::ParserReturn, loading: &Loading) -> Vec<Diagnostic> {
+    early_errors_and_refusals(ret, loading).0
+}
+
+/// Every reason Node gives for not loading the file parsed as `ret`, other
+/// than its extension (`unstripped_extension`): the early errors
+/// (`module_early_errors`), and the TypeScript that type stripping refuses
+/// (`early::Found::refusals`): an enum, a namespace that holds values, the
+/// `module` keyword, `import x = ..` and `export = ..`, a parameter
+/// property, an angle-bracket type assertion, and what V8 cannot run after
+/// stripping (decorators, `accessor` fields, `export { T }` of a type in an
+/// ES module). `zoni analyze` reports only the early errors: it scores
+/// TypeScript that projects usually compile with `tsc`, which supports
+/// all of these.
+fn node_load_errors(ret: &oxc_parser::ParserReturn, loading: &Loading) -> Vec<Diagnostic> {
+    let (mut early, refusals) = early_errors_and_refusals(ret, loading);
+    if loading.package_error.is_none() {
+        early.extend(refusals);
+        early.sort_by_key(|d| (d.span.lo, d.span.hi));
+    }
+    early
+}
+
+/// Node 26 strips types only from `.ts`, `.mts` and `.cts` files (with
+/// those lowercase extensions). It runs any other file, `.tsx`, `.TS` or a
+/// `.js` file with types included, as JavaScript, where a type annotation
+/// is a `SyntaxError`, so Zoni does not treat such a file as one Node runs.
+fn unstripped_extension(name: &str) -> Option<Diagnostic> {
+    let real = real_name(name);
+    if [".ts", ".mts", ".cts"].iter().any(|e| real.ends_with(e)) {
+        return None;
+    }
+    let ext = std::path::Path::new(&real).extension().map(|e| format!("a `.{}` file", e.to_string_lossy())).unwrap_or_else(|| "a file without an extension".into());
+    let link = if std::path::Path::new(name).file_name() != std::path::Path::new(&real).file_name() {
+        format!(" (`{name}` is a symbolic link to {real}, and Node goes by the real path)")
+    } else {
+        String::new()
+    };
+    Some(
+        Diagnostic::error(codes::PARSE, Span::DUMMY, format!("Node does not strip types from {ext}{link}: it runs it as JavaScript, so this is not a file Zoni can compile for Node"))
+            .with_note("Node 26 strips types only from files named `.ts`, `.mts` or `.cts` (lowercase); rename the file"),
+    )
+}
+
+/// The top-level checks of `module_early_errors`, the walk's early errors,
+/// and the walk's refusals.
+fn early_errors_and_refusals(ret: &oxc_parser::ParserReturn, loading: &Loading) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
+    if let Some(e) = &loading.package_error {
+        let d = Diagnostic::error(codes::PARSE, Span::DUMMY, format!("Node refuses to load this file: {e}"))
+            .with_note("Node reads the nearest package.json to decide whether a `.ts` file is an ES module or CommonJS");
+        return (vec![d], vec![]);
+    }
+    let program = &ret.program;
+    let esm = loading.kind == ModuleKind::Esm;
+    let mut out = vec![];
+    if !esm {
+        if let Some(span) = esm_syntax(ret) {
+            out.push(early_error(span, "a CommonJS file (`.cts`, or `\"type\": \"commonjs\"` in package.json) cannot use `import`, `export` or `import.meta`".into()));
+        }
+    }
+    let mut lexical: Vec<(String, oxc_span::Span)> = vec![];
+    let mut vars: Vec<(String, oxc_span::Span)> = vec![];
+    // Function declarations with a body.
+    let mut functions: Vec<(String, oxc_span::Span)> = vec![];
+    let function = |f: &ast::Function, functions: &mut Vec<(String, oxc_span::Span)>| {
+        if let (Some(id), Some(_), false) = (&f.id, &f.body, f.declare) {
+            functions.push((id.name.as_str().to_string(), id.span));
+        }
+    };
+    let decl = |d: &ast::Declaration, lexical: &mut Vec<(String, oxc_span::Span)>, vars: &mut Vec<(String, oxc_span::Span)>, functions: &mut Vec<(String, oxc_span::Span)>| {
+        use ast::Declaration as D;
+        match d {
+            D::VariableDeclaration(v) if !v.declare => {
+                let to = if v.kind == ast::VariableDeclarationKind::Var { vars } else { lexical };
+                for x in &v.declarations {
+                    for id in x.id.get_binding_identifiers() {
+                        to.push((id.name.as_str().to_string(), id.span));
+                    }
+                }
+            }
+            D::FunctionDeclaration(f) => function(f, functions),
+            D::ClassDeclaration(c) if !c.declare => {
+                if let Some(id) = &c.id {
+                    lexical.push((id.name.as_str().to_string(), id.span));
+                }
+            }
+            _ => {}
+        }
+    };
+    for s in &program.body {
+        match s {
+            Statement::ImportDeclaration(i) if i.import_kind != ast::ImportOrExportKind::Type => {
+                for spec in i.specifiers.iter().flatten() {
+                    let type_only = matches!(spec, ast::ImportDeclarationSpecifier::ImportSpecifier(x) if x.import_kind == ast::ImportOrExportKind::Type);
+                    if !type_only {
+                        lexical.push((spec.local().name.as_str().to_string(), spec.local().span));
+                    }
+                }
+            }
+            Statement::ExportDeclaration(e) => decl(&e.declaration, &mut lexical, &mut vars, &mut functions),
+            Statement::ExportDefaultDeclaration(e) => match &e.declaration {
+                ast::ExportDefaultDeclarationKind::FunctionDeclaration(f) => function(f, &mut functions),
+                ast::ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        lexical.push((id.name.as_str().to_string(), id.span));
+                    }
+                }
+                _ => {}
+            },
+            other => match other.as_declaration() {
+                Some(d) => decl(d, &mut lexical, &mut vars, &mut functions),
+                None => var_names(other, &mut vars),
+            },
+        }
+    }
+    // A module's function declarations are lexical; CommonJS's, at the top
+    // of the wrapper function's body, are `var`-like.
+    if esm { lexical.extend(functions) } else { vars.extend(functions) }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (name, span) in &lexical {
+        if !seen.insert(name) {
+            out.push(early_error(*span, format!("`{name}` is declared twice at the top level")));
+        } else if !esm && COMMONJS_WRAPPER.contains(&name.as_str()) {
+            out.push(early_error(*span, format!("`{name}` is a parameter of the CommonJS module wrapper and cannot be declared with `let`, `const` or `class`")));
+        }
+    }
+    let what = if esm { "`let`, `const`, `class`, function or import" } else { "`let`, `const` or `class`" };
+    for (name, span) in &vars {
+        if seen.contains(name.as_str()) {
+            out.push(early_error(*span, format!("`{name}` is declared with {} and also as a {what}", if esm { "`var`" } else { "`var` or as a function" })));
+        }
+    }
+    let mut undeclared_exports = vec![];
+    if esm {
+        let bound: HashSet<&str> = lexical.iter().chain(&vars).map(|(n, _)| n.as_str()).collect();
+        let (dup, undeclared) = export_errors(program, &bound);
+        out.extend(dup);
+        undeclared_exports = undeclared;
+    }
+    let natives: HashSet<oxc_span::Span> = program
+        .body
+        .iter()
+        .filter_map(|s| match s {
+            Statement::FunctionDeclaration(f) => Some(f),
+            Statement::ExportDeclaration(e) => match &e.declaration {
+                ast::Declaration::FunctionDeclaration(f) => Some(f),
+                _ => None,
+            },
+            _ => None,
+        })
+        .filter(|f| f.body.as_ref().is_some_and(|b| b.directives.iter().any(|d| d.directive.as_str() == "use native")))
+        .map(|f| f.span)
+        .collect();
+    let mut found = early::walk_program(program, loading, &natives);
+    out.extend(found.early);
+    out.sort_by_key(|d| (d.span.lo, d.span.hi));
+    found.refusals.extend(undeclared_exports);
+    (out, found.refusals)
+}
+
+/// The name in an export list.
+fn export_name(n: &ast::ModuleExportName) -> String {
+    match n {
+        ast::ModuleExportName::IdentifierName(i) => i.name.as_str().to_string(),
+        ast::ModuleExportName::IdentifierReference(i) => i.name.as_str().to_string(),
+        ast::ModuleExportName::StringLiteral(s) => s.value.display().to_string(),
+    }
+}
+
+/// An ES module's export errors: a name exported twice, and (second)
+/// `export { x }` where the stripped module declares no value `x` at the
+/// top level (`bound`). Type-only exports (`export type`, `export { type T
+/// }`, `export interface`, `export declare`, an overload signature) are
+/// erased first. The second is a refusal (`node_load_errors`): `tsc`
+/// removes `export { T }` of a type, type stripping cannot.
+fn export_errors(program: &ast::Program, bound: &HashSet<&str>) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
+    use ast::ImportOrExportKind::Type;
+    let mut undeclared = vec![];
+    let mut names: Vec<(String, oxc_span::Span)> = vec![];
+    for s in &program.body {
+        match s {
+            Statement::ExportNamedDeclaration(e) if e.export_kind != Type => {
+                for spec in e.specifiers.iter().filter(|x| x.export_kind != Type) {
+                    let local = export_name(&spec.local);
+                    if !bound.contains(local.as_str()) {
+                        undeclared.push(early_error(
+                            spec.local.span(),
+                            format!("`export {{ {local} }}` names `{local}`, which this module does not declare as a value (type stripping erases types, interfaces, `declare` declarations and type-only imports; write `export type {{ {local} }}` for a type)"),
+                        ));
+                    }
+                    names.push((export_name(&spec.exported), spec.exported.span()));
+                }
+            }
+            Statement::ExportFromDeclaration(e) if e.export_kind != Type => {
+                for spec in e.specifiers.iter().filter(|x| x.export_kind != Type) {
+                    names.push((export_name(&spec.exported), spec.exported.span()));
+                }
+            }
+            Statement::ExportAllDeclaration(e) if e.export_kind != Type => {
+                if let Some(n) = &e.exported {
+                    names.push((export_name(n), n.span()));
+                }
+            }
+            Statement::ExportDeclaration(e) if !erased_declaration(&e.declaration) => {
+                use ast::Declaration as D;
+                match &e.declaration {
+                    D::VariableDeclaration(v) => {
+                        for id in v.declarations.iter().flat_map(|x| x.id.get_binding_identifiers()) {
+                            names.push((id.name.as_str().to_string(), id.span));
+                        }
+                    }
+                    D::FunctionDeclaration(f) => names.extend(f.id.iter().map(|id| (id.name.as_str().to_string(), id.span))),
+                    D::ClassDeclaration(c) => names.extend(c.id.iter().map(|id| (id.name.as_str().to_string(), id.span))),
+                    D::TSEnumDeclaration(x) => names.push((x.id.name.as_str().to_string(), x.id.span)),
+                    D::TSNamespaceDeclaration(x) => names.push((x.id.name.as_str().to_string(), x.id.span)),
+                    _ => {}
+                }
+            }
+            Statement::ExportDefaultDeclaration(e) if !erased_statement(s) => names.push(("default".into(), e.span)),
+            _ => {}
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut dup = vec![];
+    for (name, span) in names {
+        if !seen.insert(name.clone()) {
+            dup.push(early_error(span, format!("`{name}` is exported twice")));
+        }
+    }
+    (dup, undeclared)
 }
 
 /// The value names `program` binds at the top level: declarations,
@@ -535,6 +1248,15 @@ struct FnCx {
     /// (`FnLike::order`, `FnLike::hoisted`).
     order: usize,
     hoisted: bool,
+    /// Names in the function are restricted as in strict mode code
+    /// (`Lowerer::names_strict`).
+    strict: bool,
+    /// The file is parsed with the module goal (`Lowerer::module`).
+    module: bool,
+    /// `await` cannot be a name in the function (`Lowerer::await_reserved`).
+    await_reserved: bool,
+    /// The file is an ES module (`Lowerer::esm`).
+    esm: bool,
 }
 
 /// A `number | undefined` binding narrowed to `number` by a test such as
@@ -595,7 +1317,20 @@ fn has_clauses(f: &FnLike) -> bool {
 /// A fresh context for the body of `f`, with its parameters bound
 /// (analysis: a rejected parameter is poisoned, so its uses are not
 /// reported again). `ret` is `None` when the return type is unknown.
-fn new_cx(f: &FnLike, param_tys: &[Option<TsTy>], ret: Option<TsTy>) -> (FnCx, Vec<VarId>) {
+/// Where a reserved name cannot be declared, for the message.
+fn reserved_where(esm: bool, module_goal: bool, strict: bool) -> &'static str {
+    if esm {
+        "in a module"
+    } else if module_goal {
+        "in a file with an `import` or `export` statement (Node's type stripping parses it as a module)"
+    } else if strict {
+        "in strict mode code"
+    } else {
+        "with `let`, `const` or `class`"
+    }
+}
+
+fn new_cx(lw: &Lowerer, f: &FnLike, param_tys: &[Option<TsTy>], ret: Option<TsTy>) -> (FnCx, Vec<VarId>) {
     let mut cx = FnCx {
         name: f.name.clone(),
         locals: vec![],
@@ -612,6 +1347,10 @@ fn new_cx(f: &FnLike, param_tys: &[Option<TsTy>], ret: Option<TsTy>) -> (FnCx, V
         returns: None,
         order: f.order,
         hoisted: f.hoisted,
+        strict: lw.names_strict(f),
+        module: lw.module,
+        await_reserved: lw.await_reserved(f.span),
+        esm: lw.esm,
     };
     let mut params = vec![];
     // With a default parameter, the parameters are bound one at a time by
@@ -665,7 +1404,42 @@ impl<'s> Lowerer<'s> {
             blocked_on_pending: false,
             consts: HashMap::new(),
             module_names: HashSet::new(),
+            module: true,
+            await_from: 0,
+            strict_file: true,
+            swc_strict_file: true,
+            esm: true,
         }
+    }
+
+    fn set_loading(&mut self, program: &ast::Program, loading: &Loading) {
+        self.esm = loading.kind == ModuleKind::Esm;
+        self.module = loading.module_goal;
+        self.await_from = loading.await_from;
+        self.strict_file = self.esm || has_use_strict(&program.directives, &program.body);
+        self.swc_strict_file = early::swc_use_strict(program.source_text, &program.directives, &program.body);
+    }
+
+    /// Whether `f`'s code is strict mode code: the whole file is, `f` is a
+    /// class method, or it has a `"use strict"` directive.
+    fn fn_strict(&self, f: &FnLike) -> bool {
+        self.strict_file || f.method || f.use_strict()
+    }
+
+    /// Whether names in `f` are restricted as in strict mode code: V8 runs
+    /// it as strict mode code (`fn_strict`), or type stripping's parser
+    /// reads it so (a first statement that starts with `"use strict"`, in
+    /// the file or in `f`'s body; the module goal is `module`).
+    /// `await` cannot be a name in a top-level function at `span`
+    /// (`Loading::await_from`).
+    fn await_reserved(&self, span: oxc_span::Span) -> bool {
+        self.esm || span.start >= self.await_from
+    }
+
+    fn names_strict(&self, f: &FnLike) -> bool {
+        self.fn_strict(f)
+            || self.swc_strict_file
+            || matches!(f.body, Some(FnBody::Block(b)) if early::swc_use_strict(&self.file.text, &b.directives, &b.statements))
     }
 
     /// Attach an analysis reason and detail to the last diagnostic.
@@ -769,6 +1543,37 @@ impl<'s> Lowerer<'s> {
         }
         let mut params = vec![];
         let mut required = 0;
+        // Reserved parameter names are early errors in strict mode code
+        // (an ES module, a class body, or under `"use strict"`). So are
+        // duplicate parameter names there, and also in sloppy mode code
+        // for an arrow function, a method, or a parameter list that is not
+        // simple (with a default, a destructuring or a rest parameter).
+        // Optional parameters (`x?: T`) are simple once types are stripped.
+        let strict = self.fn_strict(f);
+        let simple = f.params.rest.is_none() && f.params.items.iter().all(|p| p.initializer.is_none() && matches!(p.pattern, ast::BindingPattern::BindingIdentifier(_)));
+        if !simple && f.use_strict() {
+            self.diags.push(early_error(f.span, "a function with a default, destructuring or rest parameter cannot have a `\"use strict\"` directive".into()));
+            self.key("a JavaScript early error (`SyntaxError`)", "");
+            fail!();
+        }
+        let unique = strict || !simple || f.arrow || f.method;
+        let mut names: HashSet<String> = HashSet::new();
+        let rest_ids = f.params.rest.iter().flat_map(|r| r.rest.argument.get_binding_identifiers());
+        for id in f.params.items.iter().flat_map(|p| p.pattern.get_binding_identifiers()).chain(rest_ids) {
+            let n = id.name.as_str();
+            let problem = if !names.insert(n.to_string()) && unique {
+                Some(format!("the parameter `{n}` is declared twice"))
+            } else if reserved_binding(n, self.names_strict(f), self.module, self.await_reserved(f.span)) {
+                Some(format!("a parameter cannot be named `{n}`"))
+            } else {
+                None
+            };
+            if let Some(m) = problem {
+                self.diags.push(early_error(id.span, m));
+                self.key("a JavaScript early error (`SyntaxError`)", "");
+                fail!();
+            }
+        }
         for (i, p) in f.params.items.iter().enumerate() {
             let mut this_ok = true;
             // `x?: number` and `x = d` (`x: number = d`) take `undefined`
@@ -957,7 +1762,7 @@ impl<'s> Lowerer<'s> {
             },
         };
         let Some(body) = f.body else { return Inferred::Failed };
-        let (mut cx, params) = new_cx(f, &param_tys, None);
+        let (mut cx, params) = new_cx(self, f, &param_tys, None);
         cx.ret_unknown = false;
         cx.returns = Some(vec![]);
         let (diags, calls, hidden) = (self.diags.len(), self.calls.len(), self.hidden);
@@ -1076,7 +1881,7 @@ impl<'s> Lowerer<'s> {
             }
             None => return None,
         };
-        let (mut cx, params) = new_cx(f, &param_tys, ret);
+        let (mut cx, params) = new_cx(self, f, &param_tys, ret);
         let body = f.body?;
         let sig_ret = cx.ret;
         let contract = if has_defaults(f) && has_clauses(f) {
@@ -1251,12 +2056,34 @@ impl<'s> Lowerer<'s> {
         // a parameter's name (a SyntaxError in JavaScript).
         let body = cx.scopes.len() == 1;
         let mut redeclared = false;
+        // `var` may repeat a `var` or a parameter (it is rejected as
+        // unsupported), but not a `let` or `const` of the same block.
+        let mut lexical: HashSet<String> = HashSet::new();
+        let mut vars: HashSet<String> = HashSet::new();
         for s in stmts {
             if let Statement::VariableDeclaration(d) = s {
+                let var = d.kind == ast::VariableDeclarationKind::Var;
                 for decl in &d.declarations {
                     for name in self.declared_names(&decl.id) {
+                        let reserved = if var { reserved_binding(&name, cx.strict, cx.module, cx.await_reserved) } else { reserved_lexical(&name, cx.strict, cx.module, cx.await_reserved) };
+                        let twice = lexical.contains(&name) || (!var && vars.contains(&name));
+                        if twice || reserved {
+                            let m = if reserved {
+                                format!("`{name}` cannot be declared {}", reserved_where(cx.esm, cx.module, cx.strict))
+                            } else {
+                                format!("`{name}` is declared twice in this block")
+                            };
+                            self.diags.push(early_error(decl.span, m));
+                            self.key("a JavaScript early error (`SyntaxError`)", "");
+                            redeclared = true;
+                        }
+                        if var {
+                            vars.insert(name.clone());
+                        } else {
+                            lexical.insert(name.clone());
+                        }
                         let params = &cx.scopes[0];
-                        if body && (params.names.contains_key(&name) || params.pending.contains(&name) || params.poisoned.contains(&name)) {
+                        if !var && body && (params.names.contains_key(&name) || params.pending.contains(&name) || params.poisoned.contains(&name)) {
                             self.err(codes::PARSE, decl.span, format!("`{name}` is already declared as a parameter (a SyntaxError in JavaScript)"));
                             self.key("a local that redeclares a parameter", "");
                             redeclared = true;
@@ -1635,7 +2462,25 @@ impl<'s> Lowerer<'s> {
             Some(ast::ForStatementInit::VariableDeclaration(d)) => {
                 for decl in &d.declarations {
                     if let ast::BindingPattern::BindingIdentifier(id) = &decl.id {
-                        cx.scopes.last_mut().unwrap().pending.insert(id.name.as_str().to_string());
+                        let name = id.name.as_str().to_string();
+                        // `var` may repeat (it is rejected as unsupported).
+                        let var = d.kind == ast::VariableDeclarationKind::Var;
+                        let twice = !var && cx.scopes.last().unwrap().pending.contains(&name);
+                        let reserved = if var { reserved_binding(&name, cx.strict, cx.module, cx.await_reserved) } else { reserved_lexical(&name, cx.strict, cx.module, cx.await_reserved) };
+                        if twice || reserved {
+                            let m = if reserved {
+                                format!("`{name}` cannot be declared {}", reserved_where(cx.esm, cx.module, cx.strict))
+                            } else {
+                                format!("`{name}` is declared twice in this loop head")
+                            };
+                            self.diags.push(early_error(decl.span, m));
+                            self.key("a JavaScript early error (`SyntaxError`)", "");
+                            if !self.collect {
+                                return None;
+                            }
+                            ok = false;
+                        }
+                        cx.scopes.last_mut().unwrap().pending.insert(name);
                     }
                 }
                 match self.var_decl(cx, d) {
