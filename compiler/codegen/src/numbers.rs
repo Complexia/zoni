@@ -327,8 +327,10 @@ type Observations = Vec<(FnId, usize, Option<Range>)>;
 /// functions that are also called internally get an internal clone
 /// (`name.internal`) that the internal call sites use, so the exported
 /// entry keeps full JavaScript number semantics. Specialization is
-/// iterated until the assumed facts equal the observed ones; if that does
-/// not happen within a few rounds, nothing is specialized.
+/// iterated until every call site passes what was assumed (a
+/// post-fixpoint, see `lower_fixpoint`); if that does not happen within a
+/// few rounds, nothing is specialized. Each specialized parameter's range
+/// is then stated as a `requires` of its function (`state_param_facts`).
 pub fn lower_numbers(m: &Module) -> (Module, Report) {
     let internal = clone_internal_entries(m);
     let (guarded, gids) = guard_exported_entries(&internal);
@@ -343,12 +345,62 @@ pub fn lower_numbers(m: &Module) -> (Module, Report) {
     if gids.iter().any(|&(g, e)| !useful(g, e)) {
         let keep: BTreeSet<FnId> = gids.iter().filter(|&&(g, e)| useful(g, e)).map(|(_, f)| *f).collect();
         let (guarded, gids) = guard_exported_entries_only(&internal, &keep);
-        let (mut out, report, _) = lower_fixpoint(&guarded, &gids);
+        let (mut out, report, facts) = lower_fixpoint(&guarded, &gids);
+        state_param_facts(&mut out, &facts, &gids);
         state_guard_ranges(&mut out, &gids);
         return (out, report);
     }
+    state_param_facts(&mut out, &facts, &gids);
     state_guard_ranges(&mut out, &gids);
     (out, report)
+}
+
+/// The bounds of a specialized parameter's range that are stated as a
+/// `requires` (`state_param_facts`): every bound except those near or past
+/// the platform's length limit. Those come from lowering's platform
+/// assumption, which a prover does not share (Z3 and Rattle allow slices up
+/// to 2^53 − 1 elements), so a caller passing `i + 1` for `i < len` could
+/// not prove them. Leaving a bound out only weakens the `requires`.
+fn stated_bounds(r: Range) -> (Option<i128>, Option<i128>) {
+    let near_limit = |b: i128| b.abs() >= PLATFORM_MAX_LEN / 2;
+    ((!near_limit(r.lo)).then_some(r.lo), (!near_limit(r.hi)).then_some(r.hi))
+}
+
+/// Give each specialized internal function a `requires` for the range of
+/// each specialized parameter (its stated bounds), ahead of its restated
+/// source `requires`. The lowered code is equivalent to the source only for
+/// such arguments, and every call in the module passes one (the
+/// post-fixpoint, `lower_fixpoint`). Stating it lets a proof of the lowered
+/// function assume it, and makes every caller's proof check it at each
+/// call, as for guarded clones (journal E26). The lowered contract is then
+/// explicitly about the module's own calls (`Contract::specialized`).
+fn state_param_facts(m: &mut Module, facts: &ParamFacts, gids: &[(FnId, FnId)]) {
+    for (&fid, rs) in facts {
+        if gids.iter().any(|&(g, _)| g == fid) {
+            continue;
+        }
+        let f = &mut m.functions[fid as usize];
+        let span = f.span;
+        let mut clauses = vec![];
+        for (k, r) in rs.iter().enumerate() {
+            let Some(r) = *r else { continue };
+            let p = f.params[k];
+            if f.locals[p as usize].ty != I64 {
+                continue;
+            }
+            let x = || Expr::var(p, I64, span);
+            let (lo, hi) = stated_bounds(r);
+            let ge = lo.map(|lo| Expr::binary(BinOp::Le, int_lit(lo, IntTy::I64, span), x(), Ty::Bool, span));
+            let le = hi.map(|hi| Expr::binary(BinOp::Le, x(), int_lit(hi, IntTy::I64, span), Ty::Bool, span));
+            clauses.extend(match (ge, le) {
+                (Some(a), Some(b)) => Some(Expr::binary(BinOp::And, a, b, Ty::Bool, span)),
+                (a, b) => a.or(b),
+            });
+        }
+        f.contract.specialized += clauses.len();
+        clauses.append(&mut f.contract.requires);
+        f.contract.requires = clauses;
+    }
 }
 
 /// Give each guarded clone a `requires` for the range its guard
@@ -460,8 +512,75 @@ fn guard_exported_entries_only(m: &Module, only: &BTreeSet<FnId>) -> (Module, Ve
     (out, ids)
 }
 
+/// Rounds of the specialization iteration before it gives up (and then
+/// specializes nothing).
+const FIXPOINT_ROUNDS: usize = 16;
+
+/// Bounds a parameter range jumps to when it keeps moving (see `narrow_facts` and
+/// `widen_facts`). Every one is exact in a double.
+const PARAM_THRESHOLDS: &[i128] = &[
+    -MAX_EXACT,
+    -PLATFORM_MAX_LEN,
+    -(1 << 31),
+    -1,
+    0,
+    1,
+    255,
+    65535,
+    (1 << 31) - 1,
+    (1 << 32) - 1,
+    PLATFORM_MAX_LEN,
+    MAX_EXACT,
+];
+
 /// The specialization fixpoint. Guarded clones' facts are fixed by their
 /// guard (except parameters the body reassigns with non-integers).
+///
+/// **What makes a result sound.** A round lowers the module under assumed
+/// facts `A`: each specialized parameter `p` of an internal function `f`
+/// holds, on entry, an exact integer in `A(f, p)`. The round also observes,
+/// at every call site, the range of each argument under the same
+/// assumptions, and `O(f, p)` is their hull. A round's lowering is accepted
+/// only when it is a *post-fixpoint*: for every assumed `A(f, p)`, the
+/// observed `O(f, p)` is an exact integer range within it (`covers`).
+/// Equality is not needed. By induction on the order of call and return
+/// events in any run that starts at an exported entry:
+///
+/// * an exported entry assumes nothing, and a guarded clone is called only
+///   from its entry, behind the run-time test that establishes its facts;
+/// * a call to `f` happens in a caller whose own entry facts held (an
+///   earlier event), and whose analysis is valid for that activation once
+///   every callee return value it used so far lies in that callee's return
+///   range (returns of activations that ended earlier, each with valid
+///   entry facts). So the argument lies in the range the analysis observed
+///   at that site, within `O(f, p)`, hence within `A(f, p)`;
+/// * a return of `f` from an activation whose entry facts held lies in the
+///   return range computed under `A`, by the same validity.
+///
+/// So every activation of every specialized function meets `A`, which is
+/// all the lowered code relies on. Nothing else about the iteration
+/// (starting point, widening, narrowing jumps, round limit) matters for
+/// soundness: those only choose which assumptions get tried, and any
+/// candidate that is not a post-fixpoint is discarded.
+///
+/// **How candidates are chosen.** Requiring equality never terminates when
+/// a function's result feeds its own argument (`i = skip(data, i + 1)`):
+/// each round moves a bound by one. So:
+///
+/// 1. Start optimistic: every internal `f64` value parameter is an integer
+///    in ±(2^47 − 1). Until a post-fixpoint is found, *widen*: a range the
+///    observations leave jumps outward to the next threshold, and a
+///    parameter observed as a non-integer loses its fact. This only ever
+///    loosens, so it ends.
+/// 2. From a post-fixpoint, *narrow*: the next candidate is what was
+///    observed. A bound that tightened in two consecutive post-fixpoint
+///    rounds jumps on, to the next threshold past the observed bound (from
+///    −2^47 + 2 to −2^31, then −1, then 0). A jump is only a guess: if it is
+///    not a post-fixpoint, the iteration returns to the last one and
+///    continues without jumps.
+///
+/// The result is the last post-fixpoint found (an exact fixpoint ends the
+/// iteration early).
 fn lower_fixpoint(m: &Module, guarded: &[(FnId, FnId)]) -> (Module, Report, ParamFacts) {
     let fixed = |rejected: &BTreeSet<(FnId, usize)>, facts: &mut ParamFacts| {
         for &(g, _) in guarded {
@@ -470,10 +589,6 @@ fn lower_fixpoint(m: &Module, guarded: &[(FnId, FnId)]) -> (Module, Report, Para
             facts.insert(g, v);
         }
     };
-    // Start optimistic (every internal f64 parameter is an exact integer)
-    // and iterate to a fixpoint where the assumed facts equal the facts
-    // observed at every call site. Such a fixpoint is sound by induction on
-    // call depth: exported entries assume nothing.
     let mut facts: ParamFacts = HashMap::new();
     for (fid, f) in m.functions.iter().enumerate() {
         if f.exported || is_recursive(m, fid as FnId) {
@@ -494,24 +609,113 @@ fn lower_fixpoint(m: &Module, guarded: &[(FnId, FnId)]) -> (Module, Report, Para
     // parameter rejected in one round gets its fixed facts back in the
     // next, and the iteration flips between the two until it gives up.
     let mut rejected_ever: BTreeSet<(FnId, usize)> = BTreeSet::new();
-    for _ in 0..8 {
+    // The last post-fixpoint: its lowering, report, assumed and observed facts.
+    let mut best: Option<(Module, Report, ParamFacts, ParamFacts)> = None;
+    let mut jumps = true;
+    let mut jumped = false;
+    for _ in 0..FIXPOINT_ROUNDS {
         let (out, report, obs, rejected) = lower_with(m, &facts);
         rejected_ever.extend(rejected);
         let rejected = rejected_ever.clone();
         let mut next = derive_facts(m, &obs, &rejected);
         fixed(&rejected, &mut next);
+        let post = covers(&facts, &next);
         if std::env::var_os("ZONI_DEBUG_NUMBERS").is_some() {
-            eprintln!("numbers: assumed {facts:?}\n         observed {next:?}\n         rejected {rejected:?}");
+            eprintln!("numbers: assumed {facts:?}\n         observed {next:?}\n         rejected {rejected:?}\n         post-fixpoint {post}");
         }
-        if next == facts {
-            return (out, report, facts);
+        if post {
+            if next == facts {
+                return (out, report, facts);
+            }
+            let prev = best.as_ref().filter(|_| jumps).map(|b| &b.2);
+            let mut cand = narrow_facts(&facts, &next, prev);
+            fixed(&rejected, &mut cand);
+            jumped = cand != next;
+            best = Some((out, report, facts, next));
+            facts = cand;
+        } else if let Some(b) = &best {
+            if !jumped {
+                // A plain narrowing step that is not a post-fixpoint: keep
+                // the last one.
+                break;
+            }
+            // The jump was too far. Take the plain step instead.
+            jumps = false;
+            jumped = false;
+            facts = b.3.clone();
+        } else {
+            facts = widen_facts(&facts, &next);
         }
-        facts = next;
     }
-    // No fixpoint: nothing is specialized, so the guards are pointless; the
-    // caller drops them when it sees no facts.
+    if let Some((out, report, facts, _)) = best {
+        return (out, report, facts);
+    }
+    // No post-fixpoint: nothing is specialized, so the guards are
+    // pointless; the caller drops them when it sees no facts.
     let (out, report, _, _) = lower_with(m, &HashMap::new());
     (out, report, HashMap::new())
+}
+
+/// Is every assumed parameter range met at every call site: observed as an
+/// exact integer within it? (Parameters assumed nothing about are free.)
+fn covers(assumed: &ParamFacts, observed: &ParamFacts) -> bool {
+    assumed.iter().all(|(fid, rs)| {
+        rs.iter().enumerate().all(|(i, a)| match a {
+            None => true,
+            Some(a) => observed.get(fid).and_then(|o| o.get(i).copied().flatten()).is_some_and(|o| a.lo <= o.lo && o.hi <= a.hi),
+        })
+    })
+}
+
+/// The next candidate before any post-fixpoint: every assumed range the
+/// observations leave jumps outward to the next threshold that holds them,
+/// and a parameter observed as a non-integer loses its fact. Parameters
+/// assumed nothing about stay so, which makes this iteration end.
+fn widen_facts(assumed: &ParamFacts, observed: &ParamFacts) -> ParamFacts {
+    let mut out: ParamFacts = HashMap::new();
+    for (fid, rs) in assumed {
+        let v: Vec<Option<Range>> = rs
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let a = (*a)?;
+                let o = observed.get(fid).and_then(|o| o.get(i).copied().flatten())?;
+                let lo = if o.lo < a.lo { PARAM_THRESHOLDS.iter().rev().copied().find(|&t| t <= o.lo)? } else { a.lo };
+                let hi = if o.hi > a.hi { PARAM_THRESHOLDS.iter().copied().find(|&t| t >= o.hi)? } else { a.hi };
+                Range { lo, hi }.exact()
+            })
+            .collect();
+        if v.iter().any(|x| x.is_some()) {
+            out.insert(*fid, v);
+        }
+    }
+    out
+}
+
+/// The next candidate after the post-fixpoint `assumed`: what was
+/// observed, except that a bound which also tightened in the step before
+/// (`prev` to `assumed`) jumps on to the next threshold past it, as long as
+/// the range stays non-empty.
+fn narrow_facts(assumed: &ParamFacts, observed: &ParamFacts, prev: Option<&ParamFacts>) -> ParamFacts {
+    let mut out = observed.clone();
+    let Some(prev) = prev else { return out };
+    for (fid, os) in out.iter_mut() {
+        for (i, o) in os.iter_mut().enumerate() {
+            let get = |f: &ParamFacts| f.get(fid).and_then(|v| v.get(i).copied().flatten());
+            let (Some(r), Some(a), Some(p)) = (o.as_mut(), get(assumed), get(prev)) else { continue };
+            if r.lo > a.lo && a.lo > p.lo {
+                if let Some(t) = PARAM_THRESHOLDS.iter().copied().find(|&t| t >= r.lo).filter(|&t| t <= r.hi) {
+                    r.lo = t;
+                }
+            }
+            if r.hi < a.hi && a.hi < p.hi {
+                if let Some(t) = PARAM_THRESHOLDS.iter().rev().copied().find(|&t| t <= r.hi).filter(|&t| t >= r.lo) {
+                    r.hi = t;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Give exported functions with f64 parameters that are called from inside
@@ -844,8 +1048,29 @@ fn lower_function(
     // types (the Rattle backend states them for Rattle to prove about the
     // compiled code). Without all of its `requires`, a contract says nothing.
     let rs = lw.restate();
+    // In a `requires`, a specialized parameter is restated over the range
+    // every call passes, which `state_param_facts` adds as a `requires`
+    // ahead of these. Elsewhere a parameter is not restated (journal E21).
+    let spec: BTreeMap<VarId, Range> = f
+        .params
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| Some((*p, own.get(i).copied().flatten()?)))
+        .filter(|(p, _)| lw.retyped.contains(p))
+        .collect();
+    // Only the stated bounds count (the others widen to ±2^53, the range of
+    // any retyped value), so the restatement is exact for every integer
+    // argument the lowered `requires` admit, without this analysis' facts.
+    let spec: BTreeMap<VarId, Range> = spec
+        .into_iter()
+        .map(|(p, r)| {
+            let (lo, hi) = stated_bounds(r);
+            (p, Range { lo: lo.unwrap_or(-MAX_EXACT), hi: hi.unwrap_or(MAX_EXACT) })
+        })
+        .collect();
+    let rs_req = crate::restate::Restate { params: Some(&spec), ..lw.restate() };
     let c = &f.contract;
-    match c.requires.iter().map(|e| rs.clause(e)).collect::<Option<Vec<_>>>() {
+    match c.requires.iter().map(|e| rs_req.clause(e)).collect::<Option<Vec<_>>>() {
         Some(reqs) => {
             let first_implied = c.ensures.len() - c.implied.min(c.ensures.len());
             let (mut ens, mut implied) = (vec![], 0);
@@ -888,7 +1113,7 @@ fn lower_function(
 
 impl Lowerer<'_> {
     fn restate(&self) -> crate::restate::Restate<'_> {
-        crate::restate::Restate { f: self.f, retyped: &self.retyped, ret: if self.ret_ok { self.ret_range } else { None } }
+        crate::restate::Restate { f: self.f, retyped: &self.retyped, ret: if self.ret_ok { self.ret_range } else { None }, params: None }
     }
 
     fn note_def(&mut self, v: VarId, ok: bool) {
@@ -2272,4 +2497,61 @@ fn map_children_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr)) {
 #[allow(dead_code)]
 fn unused(r: Range) -> bool {
     r.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts(v: &[Option<(i128, i128)>]) -> ParamFacts {
+        HashMap::from([(0, v.iter().map(|r| r.map(|(lo, hi)| Range { lo, hi })).collect())])
+    }
+
+    #[test]
+    fn a_post_fixpoint_is_containment() {
+        let a = facts(&[Some((0, 10)), None]);
+        assert!(covers(&a, &facts(&[Some((0, 10)), None])));
+        assert!(covers(&a, &facts(&[Some((2, 3)), Some((1, 1))])), "tighter, and a parameter assumed nothing about");
+        assert!(!covers(&a, &facts(&[Some((-1, 3)), None])), "a call passes -1");
+        assert!(!covers(&a, &facts(&[None, None])), "a call passes a non-integer");
+        assert!(!covers(&a, &HashMap::new()), "no call observed");
+    }
+
+    #[test]
+    fn narrowing_jumps_only_bounds_that_keep_moving() {
+        let p = PLATFORM_MAX_LEN;
+        let prev = facts(&[Some((-p, p))]);
+        let a = facts(&[Some((-p + 1, p))]);
+        // No earlier step: the observation itself.
+        assert_eq!(narrow_facts(&a, &facts(&[Some((-p + 2, p))]), None), facts(&[Some((-p + 2, p))]));
+        // The lower bound rose twice: it jumps to the next threshold.
+        assert_eq!(narrow_facts(&a, &facts(&[Some((-p + 2, p))]), Some(&prev)), facts(&[Some((-(1 << 31), p))]));
+        // Never past the upper bound.
+        let a = facts(&[Some((2, 7))]);
+        assert_eq!(narrow_facts(&a, &facts(&[Some((3, 7))]), Some(&facts(&[Some((1, 7))]))), facts(&[Some((3, 7))]));
+        // The upper bound fell twice: it jumps down.
+        let a = facts(&[Some((0, 999))]);
+        assert_eq!(narrow_facts(&a, &facts(&[Some((0, 998))]), Some(&facts(&[Some((0, 1000))]))), facts(&[Some((0, 255))]));
+    }
+
+    #[test]
+    fn widening_ends() {
+        let p = PLATFORM_MAX_LEN;
+        let a = facts(&[Some((-p, p)), Some((0, 5))]);
+        // A bound the observations leave jumps outward; one within stays.
+        assert_eq!(widen_facts(&a, &facts(&[Some((-p - 1, p)), Some((1, 2))])), facts(&[Some((-MAX_EXACT, p)), Some((0, 5))]));
+        // A non-integer observation drops the fact, and a function with no
+        // fact left is dropped.
+        assert_eq!(widen_facts(&facts(&[Some((0, 5))]), &facts(&[None])), HashMap::new());
+        // Parameters assumed nothing about stay so.
+        assert_eq!(widen_facts(&facts(&[None, Some((0, 1))]), &facts(&[Some((0, 0)), Some((0, 1))])), facts(&[None, Some((0, 1))]));
+    }
+
+    #[test]
+    fn stated_bounds_leave_out_the_platform_limit() {
+        let p = PLATFORM_MAX_LEN;
+        assert_eq!(stated_bounds(Range { lo: 0, hi: p }), (Some(0), None));
+        assert_eq!(stated_bounds(Range { lo: -p, hi: p - 1 }), (None, None));
+        assert_eq!(stated_bounds(Range { lo: -1, hi: 2 }), (Some(-1), Some(2)));
+    }
 }

@@ -227,6 +227,10 @@ enum Cmd {
         /// Check `requires`, `ensures` and loop invariants while running.
         #[arg(long)]
         contracts: bool,
+        /// Run the code after number lowering. With `--contracts`, this also
+        /// checks the `requires` and loop invariants lowering stated.
+        #[arg(long)]
+        lowered: bool,
         function: String,
         args: Vec<String>,
     },
@@ -570,12 +574,15 @@ fn real_main() -> ExitCode {
             }
             if reports.iter().any(|r| r.survived() > 0) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
-        Cmd::Run { file, contracts, function, args } => {
+        Cmd::Run { file, contracts, lowered, function, args } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
-            let out = frontend(&src);
+            let mut out = frontend(&src);
             report(&src, &out.diagnostics, false);
             if out.has_errors() {
                 return ExitCode::FAILURE;
+            }
+            if lowered {
+                out.module = zoni_codegen::numbers::lower_numbers(&out.module).0;
             }
             let Some((_, f)) = out.module.function(&function) else {
                 eprintln!("error: no native function named `{function}`");
@@ -886,6 +893,10 @@ pub(crate) struct RattleOutcome {
     pub unrestated: usize,
     /// Why nothing was stated, if so.
     pub why_none: Option<String>,
+    /// The clauses assume parameter ranges that number lowering specialized
+    /// the function to (`Contract::specialized`): they are about the
+    /// module's own calls only.
+    pub specialized: bool,
     /// Rattle proved every stated clause (else they were left out).
     pub proved: bool,
     pub rejected: bool,
@@ -1049,6 +1060,7 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
                 untranslated: t.untranslated,
                 unrestated: t.unrestated,
                 why_none: t.why_none.clone(),
+                specialized: f.contract.specialized > 0,
                 proved: !t.clauses.is_empty() && !skip.contains(&f.name),
                 rejected: rejected.contains(&f.name),
                 unexplained: unexplained.contains(&f.name),
@@ -1078,6 +1090,9 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
                 rest += &format!("; its {} clause(s) are left out, since a `requires` has no exact integer restatement after number lowering", t.unrestated);
             } else if t.unrestated > 0 {
                 rest += &format!("; {} clause(s) have no exact integer restatement after number lowering", t.unrestated);
+            }
+            if f.contract.specialized > 0 {
+                rest += "; only for the module's own calls: number lowering specialized its parameters to the integer ranges its callers pass, and the clauses assume them";
             }
             if skip.contains(&f.name) {
                 let why = if unexplained.contains(&f.name) {

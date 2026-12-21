@@ -1629,7 +1629,13 @@ impl<'m> Cx<'m> {
     /// A call: modular when the callee has a contract, inlined otherwise.
     fn call(&mut self, fr: &Frame, fid: FnId, args: Vec<SVal>, sp: Span, reach: &str) -> (SVal, Vec<SVal>) {
         let g = &self.m.functions[fid as usize];
-        let has_contract = !g.contract.requires.is_empty() || !g.contract.ensures.is_empty();
+        // A callee whose only contract is the parameter ranges number
+        // lowering stated (`Contract::specialized`) is inlined like one
+        // without a contract, and the ranges are obligations at the call.
+        // A modular call would add nothing (there is no `ensures` to
+        // assume), but lose what inlining knows about the result.
+        let ranges_only = g.contract.ensures.is_empty() && g.contract.specialized == g.contract.requires.len();
+        let has_contract = !ranges_only;
         let mut genv: Env = vec![None; g.locals.len()];
         for (i, &p) in g.params.iter().enumerate() {
             genv[p as usize] = args.get(i).cloned();
@@ -1680,6 +1686,17 @@ impl<'m> Cx<'m> {
             }
             self.float_exact = saved;
             return (result, finals);
+        }
+        if !g.contract.requires.is_empty() {
+            // Checked here, not assumed: the inlined body is reasoned about
+            // with the actual arguments, so it needs no assumption about them.
+            let mut gf = Frame { f: g, env: genv.clone(), entry: genv.clone(), result: None, via: fr.via.clone(), ret_ty: g.ret.clone() };
+            let mut pre = reach.to_string();
+            for (k, r) in g.contract.requires.iter().enumerate() {
+                let t = self.contract_expr(&mut gf, r, &pre.clone(), true).bool();
+                self.ob(fr, ObKind::CalleeRequires(g.name.clone(), k), sp, &pre.clone(), t.clone());
+                pre = and(&pre, &t);
+            }
         }
         self.inline(fr, fid, args, genv, reach)
     }

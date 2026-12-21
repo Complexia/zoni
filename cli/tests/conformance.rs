@@ -293,6 +293,59 @@ fn guarded_entries() {
     }
 }
 
+/// Parameter facts (journal E31): the specialization iteration settles when
+/// a result feeds its own argument, one parameter that never settles costs
+/// only itself, each specialized parameter's range is a `requires`, and a
+/// source `requires` over one is restated. Z3 then proves the lowered
+/// functions that it refuted before.
+#[test]
+fn param_facts() {
+    let file = "tests/conformance/ts_param_facts.ts";
+    let (ok, core) = zoni(&["core", "--lower", file]);
+    assert!(ok, "{core}");
+    let func = |name: &str| -> String {
+        let at = core.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("no `{name}` in\n{core}"));
+        core[at..].split("\n}\n").next().unwrap().to_string()
+    };
+    for (f, sig, req) in [
+        ("skip", "fn skip(data: &[u8], start: i64) -> i64", Some("requires 0i64 <= start\n")),
+        ("back", "fn back(data: &[u8], end: i64) -> i64", None),
+        ("pick", "fn pick(data: &[u8], what: i64) -> f64", Some("requires (0i64 <= what) && (what <= 1i64)\n")),
+        ("count", "fn count(data: &[u8], what: i64) -> f64", Some("requires (0i64 <= what) && (what <= 1i64)\n")),
+        ("at", "fn at(data: &[u8], i: i64) -> i64", Some("requires 0i64 <= i\nrequires (i >= 0i64) && (i < (data.len as i64))\n")),
+    ] {
+        let body = func(f);
+        assert!(body.starts_with(sig), "{body}");
+        if let Some(req) = req {
+            assert!(body.contains(req), "{body}");
+        }
+    }
+    // The read in `skip` is proved in bounds (the range's lower bound
+    // reached 0), so it is a plain index.
+    assert!(func("skip").contains("data[i as usize]"), "{core}");
+    // `dec`'s argument never settles: it stays a double, alone.
+    assert!(func("dec").starts_with("fn dec(x: f64) -> f64"), "{core}");
+    // The stated ranges and inferred invariants hold when checked at run time.
+    for (f, arg, want) in [("words", "hex:20206162636420206566", "6"), ("wordsBack", "hex:20206162636420206566", "6"), ("total", "hex:00ff2041", "5"), ("spaces", "hex:612062", "0"), ("drift", "hex:202020", "-3")] {
+        let (ok, text) = zoni(&["run", "--lowered", "--contracts", file, f, arg]);
+        assert!(ok && text.trim() == want, "{f}: {text}");
+    }
+    if z3().is_none() {
+        eprintln!("skipping the proofs: z3 not available (set ZONI_Z3)");
+        return;
+    }
+    let (_, text) = zoni(&["prove", "--lowered", file]);
+    // `total` keeps one open obligation about its `f64` sum, which no
+    // parameter fact bounds; nothing may be refuted.
+    for f in ["skip", "back", "at", "total", "count", "spaces"] {
+        let block = text.split("\n\n").find(|b| b.starts_with(&format!("{f}\n"))).unwrap_or_else(|| panic!("no {f} in {text}"));
+        assert!(!block.contains("REFUTED"), "{block}");
+        if f != "total" {
+            assert!(!block.contains("UNPROVED") && !block.contains("UNKNOWN"), "{block}");
+        }
+    }
+}
+
 /// Regressions from the independent review of the prover: each file states,
 /// per function, whether it must be proved, refuted (a counterexample that
 /// reproduces) or left unproved. A wrong "proved" here is a soundness bug.
@@ -514,6 +567,8 @@ fn rattle_proves_contracts() {
         ("tests/rattle/ts_contracts.ts", "`readLengthRounding`: contract not stated to Rattle: number lowering found no exact integer restatement"),
         ("tests/rattle/ts_contracts.ts", "`clampTo`: contract not stated to Rattle"),
         ("tests/rattle/ts_contracts.ts", "`scaled`: Rattle proved `result == body` about the compiled code, for every call that returns; 1 clause(s) have no exact integer restatement"),
+        // A specialized parameter's `requires` is restated (journal E31).
+        ("tests/rattle/ts_contracts.ts", "`byteClass`: Rattle proved 1 ensures clause(s) about the compiled code, for every call that returns; only for the module's own calls"),
         ("tests/soundness/ts_review2.ts", "`doWhileProved`: Rattle proved 1 ensures clause(s)"),
         ("tests/soundness/ts_review2.ts", "`doWhileExit`: 1 ensures clause(s) left out"),
     ];
