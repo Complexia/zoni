@@ -1153,7 +1153,7 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
                 rest += &format!("; {} clause(s) have no exact integer restatement after number lowering", t.unrestated);
             }
             if f.contract.specialized > 0 {
-                rest += "; only for the module's own calls: number lowering specialized its parameters to the integer ranges its callers pass, and the clauses assume them";
+                rest += "; only for the module's own calls: number lowering specialized its parameters to the integer ranges its callers pass, and the clauses assume them (not checked here; see `--evidence`)";
             }
             if skip.contains(&f.name) {
                 let why = if unexplained.contains(&f.name) {

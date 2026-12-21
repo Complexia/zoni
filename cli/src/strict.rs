@@ -392,7 +392,7 @@ pub fn assemble(src: &SourceFile, path: &std::path::Path, m: &Module, v: &Verify
                     } else {
                         let own = match &ranges {
                             None => String::new(),
-                            Some(Ok(())) => "; assuming the integer ranges number lowering specialized the parameters to, which Z3 proved every call in the module meets".into(),
+                            Some(Ok(())) => "; assuming the integer ranges number lowering specialized the parameters to, which Z3 proved every call in the module meets, while exported entries meet their own `requires`".into(),
                             Some(Err(why)) => format!("; assuming the integer ranges number lowering specialized the parameters to (the first {} `requires`), which are not established: {why}", o.specialized),
                         };
                         format!("Rattle proved {} clause(s); {} have no Rattle translation; {} have no exact restatement after number lowering{own}", o.from_core, o.untranslated, o.unrestated)
