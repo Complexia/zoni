@@ -1214,7 +1214,7 @@ fn build_keeps_user_files() {
     assert!(ok, "rebuilding over a generated bar.c: {text}");
     // Never over the source.
     let (ok, text) = zoni_in(&dir, &["build", "foo.ts", "-o", "foo.ts"], &env);
-    assert!(!ok && text.contains("is the source file"), "{text}");
+    assert!(!ok && text.contains("the source and the output are the same file"), "{text}");
     assert_eq!(std::fs::read(dir.join("foo.ts")).unwrap(), std::fs::read(root().join("examples/binary/sniff.ts")).unwrap());
     // Every private build directory was removed.
     let left: Vec<_> = std::fs::read_dir(&tmp).unwrap().map(|e| e.unwrap().file_name()).collect();
