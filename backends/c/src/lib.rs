@@ -10,6 +10,7 @@
 //! Node and the reference interpreter.
 
 mod addon;
+pub use addon::DTS_HEADER;
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -738,7 +739,7 @@ const MAIN: &str = r#"int main(int argc, char **argv) {
     fields[k++] = p;
     for (; *p; p++) if (*p == '\t' && k < 64) { *p = 0; fields[k++] = p + 1; }
     zn_depth = 0;
-    zn_arena_used = 0;
+    zn_arena_reset();
     int rc = zn_dispatch(fields[0], k - 1, fields + 1, out);
     if (rc == 1) printf("error: no function %s\n", fields[0]);
     else if (rc == 2) printf("error: bad arguments\n");

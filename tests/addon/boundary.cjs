@@ -23,6 +23,18 @@ t('find clamped', () => m.find(new Uint8ClampedArray(4), 0)); t('find dataview',
 t('add32 extra', () => m.add32(1, 2, 3)); t('add32 missing', () => m.add32(1));
 t('copy offset', () => m.copy(new Uint8Array(new ArrayBuffer(8), 6, 2).fill(5)));
 const big = new Uint8Array(1 << 20).fill(1); t('copy big', () => m.copy(big).length);
+// Shared memory of every kind (copied; tests/addon/race.cjs checks that).
+const gsab = new Uint8Array(new SharedArrayBuffer(4, { maxByteLength: 64 })); gsab.buffer.grow(12); gsab[11] = 42;
+t('find growable shared', () => m.find(gsab, 42));
+const wasm = new Uint8Array(new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer); wasm[700] = 42;
+t('find shared wasm', () => m.find(wasm, 42));
+t('find disguised shared', () => m.find(new Uint8Array(Object.setPrototypeOf(shared.buffer, ArrayBuffer.prototype)), 42));
+const rab = new ArrayBuffer(4, { maxByteLength: 64 }); const tracking = new Uint8Array(rab); rab.resize(10); tracking[8] = 42;
+t('find resizable', () => m.find(tracking, 42));
+// Names: an own `__proto__` property, and reserved words.
+t('__proto__', () => [Object.getPrototypeOf(m) === Object.prototype, Object.hasOwn(m, '__proto__'), m.__proto__(1)]);
+t('delete', () => m.delete(5, 2)); t('zoni_delete', () => m.zoni_delete(1, 2));
+t('exports', () => Object.keys(m).join());
 // Worker threads share the library but not its run-time state.
 const { Worker } = require('node:worker_threads');
 const code = `const { parentPort, workerData } = require('node:worker_threads');

@@ -46,29 +46,61 @@ __attribute__((noreturn, cold)) static void zn_trap(const char *kind) {
 
 /* ---- arena ---------------------------------------------------------------- */
 
+/* Blocks are chained so that zn_arena_reset can free them: within a call,
+ * earlier blocks stay valid (views into them may still be live); between
+ * calls nothing points into the arena. */
+typedef union zn_block { struct { union zn_block *prev; size_t cap; } h; max_align_t align; } zn_block;
+static ZN_TLS zn_block *zn_arena_block;
 static ZN_TLS uint8_t *zn_arena;
 static ZN_TLS size_t zn_arena_used, zn_arena_cap;
+
+/* The largest block kept from one call to the next. */
+#ifndef ZN_ARENA_RETAIN
+#define ZN_ARENA_RETAIN ((size_t)1 << 18)
+#endif
 
 static void *zn_alloc(size_t n) {
   zn_allocations++;
   n = (n + 15) & ~(size_t)15;
   if (zn_arena_used + n > zn_arena_cap) {
     size_t cap = zn_arena_cap ? zn_arena_cap : 1 << 16;
-    while (cap < zn_arena_used + n) cap *= 2;
-    /* Earlier blocks stay valid: views into them may still be live. */
-    uint8_t *fresh = malloc(cap);
+    while (cap < zn_arena_used + n && cap <= SIZE_MAX / 4) cap *= 2;
+    zn_block *fresh = cap < zn_arena_used + n ? NULL : malloc(sizeof(zn_block) + cap);
 #ifdef ZN_ADDON
     /* Inside a host process: report it to the caller instead of exiting. */
     if (!fresh) zn_trap(ZN_OOM);
 #else
     if (!fresh) { fputs("zoni: out of memory\n", stderr); exit(70); }
 #endif
-    zn_arena = fresh; zn_arena_cap = cap; zn_arena_used = 0;
+    fresh->h.prev = zn_arena_block;
+    fresh->h.cap = cap;
+    zn_arena_block = fresh;
+    zn_arena = (uint8_t *)(fresh + 1); zn_arena_cap = cap; zn_arena_used = 0;
   }
   void *p = zn_arena + zn_arena_used;
   zn_arena_used += n;
   return p;
 }
+
+/* Start a new call (or end one): nothing points into the arena any more.
+ * Frees every block but the newest, and that one too if it is larger than
+ * ZN_ARENA_RETAIN (or `all`, when the thread's host is going away). */
+static void zn_arena_release(bool all) {
+  zn_block *keep = zn_arena_block;
+  if (keep && (all || keep->h.cap > ZN_ARENA_RETAIN)) keep = NULL;
+  zn_block *b = zn_arena_block;
+  while (b) {
+    zn_block *prev = b->h.prev;
+    if (b != keep) free(b);
+    b = prev;
+  }
+  if (keep) keep->h.prev = NULL;
+  zn_arena_block = keep;
+  zn_arena = keep ? (uint8_t *)(keep + 1) : NULL;
+  zn_arena_cap = keep ? keep->h.cap : 0;
+  zn_arena_used = 0;
+}
+static void zn_arena_reset(void) { zn_arena_release(false); }
 
 static zn_vec_u8 zn_slice_to_vec_u8(zn_slice_u8 s) {
   zn_vec_u8 v = { zn_alloc(s.len ? s.len : 1), s.len };

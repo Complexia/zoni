@@ -1,33 +1,41 @@
 add32 1 2 = 3
 add32 overflow ! Error:ZONI_TRAP:zoni trap: arithmetic overflow
-add32 1.5 ! RangeError:ERR_OUT_OF_RANGE:add32: argument 1 must be an integer in [-2147483648, 2147483647]
+add32 1.5 ! RangeError:ZONI_ARG:add32: argument 1 must be an integer in [-2147483648, 2147483647]
 add32 -0 = 0
-add32 2^31 ! RangeError:ERR_OUT_OF_RANGE:add32: argument 1 must be an integer in [-2147483648, 2147483647]
-add32 NaN ! RangeError:ERR_OUT_OF_RANGE:add32: argument 1 must be an integer in [-2147483648, 2147483647]
-add32 bigint ! TypeError:ERR_INVALID_ARG_TYPE:add32: argument 1 must be a number
+add32 2^31 ! RangeError:ZONI_ARG:add32: argument 1 must be an integer in [-2147483648, 2147483647]
+add32 NaN ! RangeError:ZONI_ARG:add32: argument 1 must be an integer in [-2147483648, 2147483647]
+add32 bigint ! TypeError:ZONI_ARG:add32: argument 1 must be a number
 mul64 = 18446744069414584320n
 mul64 ovf ! Error:ZONI_TRAP:zoni trap: arithmetic overflow
-mul64 num ! TypeError:ERR_INVALID_ARG_TYPE:mul64: argument 1 must be a bigint
-mul64 neg ! RangeError:ERR_OUT_OF_RANGE:mul64: argument 1 must be a bigint in the unsigned 64-bit range
-mul64 2^64 ! RangeError:ERR_OUT_OF_RANGE:mul64: argument 1 must be a bigint in the unsigned 64-bit range
+mul64 num ! TypeError:ZONI_ARG:mul64: argument 1 must be a bigint
+mul64 neg ! RangeError:ZONI_ARG:mul64: argument 1 must be a bigint in the unsigned 64-bit range
+mul64 2^64 ! RangeError:ZONI_ARG:mul64: argument 1 must be a bigint in the unsigned 64-bit range
 neg min ! Error:ZONI_TRAP:zoni trap: arithmetic overflow
 neg = -5n
 small = -32513
-small 256 ! RangeError:ERR_OUT_OF_RANGE:small: argument 1 must be an integer in [0, 255]
+small 256 ! RangeError:ZONI_ARG:small: argument 1 must be an integer in [0, 255]
 find = 2n
 find none = undefined
 at oob ! Error:ZONI_TRAP:zoni trap: index out of bounds
 at = 7
 copy = U8[2,3]
 copy empty = U8[]
-both ! TypeError:ERR_INVALID_ARG_TYPE:both: argument 2 must be a boolean
+both ! TypeError:ZONI_ARG:both: argument 2 must be a boolean
 find shared = 9n
 find detached = undefined
 at detached ! Error:ZONI_TRAP:zoni trap: index out of bounds
-find clamped ! TypeError:ERR_INVALID_ARG_TYPE:find: argument 1 must be a Uint8Array
-find dataview ! TypeError:ERR_INVALID_ARG_TYPE:find: argument 1 must be a Uint8Array
+find clamped ! TypeError:ZONI_ARG:find: argument 1 must be a Uint8Array
+find dataview ! TypeError:ZONI_ARG:find: argument 1 must be a Uint8Array
 add32 extra = 3
-add32 missing ! TypeError:ERR_INVALID_ARG_TYPE:add32: argument 2 must be a number
+add32 missing ! TypeError:ZONI_ARG:add32: argument 2 must be a number
 copy offset = U8[5,5]
 copy big = 1048576
+find growable shared = 11n
+find shared wasm = 700n
+find disguised shared = 9n
+find resizable = 8n
+__proto__ = [true,true,2]
+delete = 3
+zoni_delete = 3
+exports = "add32,mul64,neg,small,find,at,copy,both,__proto__,delete,zoni_delete"
 workers 2000/1000 2000/1000 2000/1000 2000/1000
