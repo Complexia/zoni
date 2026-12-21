@@ -46,7 +46,7 @@ A binary-content heuristic from a private application is used as a read-only wor
 6. A broad benchmark suite with distributions, verified and unverified results kept separate, and assembly comparisons.
 7. Prover: callers of a function with a contract lose the facts inlining gave them (the `fieldMatches` contract, E24, left four exactness obligations in `valueStart` unknown). Combine contracts with inlining for small callees. Cache build-time trap proofs by evidence fingerprint (each unprovable function spends the whole 10M budget, E26).
 8. `.zn`: generics, traits, pattern matching, ownership.
-9. Bigger real workloads and demo projects: a JSON parser, a Git packfile reader, a B-tree.
+9. Bigger real workloads and demo projects: a Git packfile reader, a B-tree (the JSON validator is in, E30).
 10. Rerun `bench/sniff` and `bench/http` on an idle machine (the E23 numbers were taken under load).
 
 ## Next actions
