@@ -65,6 +65,12 @@ pub enum ObKind {
     Opaque(String),
 }
 
+/// An element read, whose value the encoding assumes is in its type's range
+/// wherever it is read.
+fn elem_read(e: &Expr) -> bool {
+    matches!(e.kind, ExprKind::Index(..) | ExprKind::Get(..) | ExprKind::Intrinsic(Intrinsic::JsIndex, _))
+}
+
 /// Whether the obligation is an `Opaque` call, possibly inside clauses.
 pub fn opaque_kind(k: &ObKind) -> bool {
     match k {
@@ -104,7 +110,7 @@ impl ObKind {
             ObKind::Exact => "the number stays an exact integer (|v| <= 2^53)".into(),
             ObKind::Decreases => "the loop's `decreases` measure is non-negative and decreases".into(),
             ObKind::DecreasesCall(g) => format!("the recursive call makes `{g}`'s `decreases` measure smaller"),
-            ObKind::Opaque(g) => format!("the call to `{g}` returns without failing (not followed in a clause: `{g}` has a loop or recursion)"),
+            ObKind::Opaque(g) => format!("the call to `{g}` returns without failing (not followed in a clause: `{g}` has a loop, recursion, or lies past the inlining depth)"),
         }
     }
 }
@@ -793,6 +799,28 @@ impl<'m> Cx<'m> {
     }
 
     /// A shift by a constant `k < bits`, wrapping like the interpreter.
+    /// An integer converted to `f64`. Exact (no rounding) when the type's
+    /// range is within 2^53. In a clause, or a callee inlined from one, the
+    /// value can be out of its type's range, where the interpreter rounds:
+    /// there the exact form needs an `Exact` obligation, and the value's
+    /// bounds are not the type's. An element read (`in_type`) keeps the
+    /// type's bounds: every read already assumes its element is in range.
+    #[allow(clippy::too_many_arguments)]
+    fn int_to_num_at(&mut self, fr: &Frame, sp: Span, reach: &str, math: bool, in_type: bool, nan: &str, x: &str, t: IntTy) -> SVal {
+        let v = int_to_num(nan, x, t);
+        if in_type || !(math || self.contract_depth > 0) {
+            return v;
+        }
+        match v {
+            SVal::Num { nan, int, .. } => {
+                let exact = format!("(and (<= {} {int}) (<= {int} {EXACT}))", -EXACT);
+                self.ob(fr, ObKind::Exact, sp, reach, or(&nan, &exact));
+                SVal::Num { nan, int, lo: -EXACT, hi: EXACT }
+            }
+            v => v,
+        }
+    }
+
     fn shift_bv(&mut self, t: IntTy, left: bool, x: &str, k: i128) -> SVal {
         let b = self.bv_of(t, x);
         let n = t.bits();
@@ -847,22 +875,32 @@ impl<'m> Cx<'m> {
 
     /// A fresh value of type `t` with its type's facts.
     fn fresh(&mut self, t: &Ty, hint: &str) -> SVal {
+        self.fresh_with(t, hint, true)
+    }
+
+    /// A fresh value of type `t`. Without `ranged`, integers are not
+    /// assumed to fit their type: a call in a contract clause can pass
+    /// mathematical (out-of-range) arguments, and the callee's result can
+    /// be out of range too (`fn h(y: u8) -> u8 { y }` with `h(x + 1)`).
+    fn fresh_with(&mut self, t: &Ty, hint: &str, ranged: bool) -> SVal {
         match t {
             Ty::Unit => SVal::Unit,
             Ty::Bool => SVal::Bool(self.sym("Bool", hint)),
             Ty::Int(it) => {
                 let x = self.sym("Int", hint);
-                self.assert(&in_range(*it, &x));
+                if ranged {
+                    self.assert(&in_range(*it, &x));
+                }
                 SVal::Int(x)
             }
             Ty::F64 => SVal::F64(self.sym(fp::SORT, hint)),
             Ty::Struct(id) => {
                 let fields = self.m.structs[*id as usize].fields.clone();
-                SVal::Struct(fields.iter().map(|(n, ft)| self.fresh(ft, &format!("{hint}.{n}"))).collect())
+                SVal::Struct(fields.iter().map(|(n, ft)| self.fresh_with(ft, &format!("{hint}.{n}"), ranged)).collect())
             }
             Ty::Option(inner) => {
                 let s = self.sym("Bool", &format!("{hint}.some"));
-                let v = self.fresh(inner, hint);
+                let v = self.fresh_with(inner, hint, ranged);
                 SVal::Opt(s, Box::new(v))
             }
             Ty::Slice(e) | Ty::Vec(e) => {
@@ -1218,7 +1256,7 @@ impl<'m> Cx<'m> {
                     }
                     // Lengths are below 2^53, so exact.
                     (Ty::Int(_), Ty::F64) if matches!(a.kind, ExprKind::Len(_)) => SVal::Num { nan: "false".into(), int: x.int(), lo: 0, hi: MAX_SLICE },
-                    (Ty::Int(it), Ty::F64) => int_to_num("false", &x.int(), *it),
+                    (Ty::Int(it), Ty::F64) => self.int_to_num_at(fr, sp, reach, math, elem_read(a), "false", &x.int(), *it),
                     (Ty::F64, Ty::Int(t)) if matches!(x, SVal::Num { .. }) => {
                         let SVal::Num { nan, int, .. } = x else { unreachable!() };
                         self.ob(fr, ObKind::Cast, sp, reach, and(&not(&nan), &in_range(*t, &int)));
@@ -1359,8 +1397,16 @@ impl<'m> Cx<'m> {
                 { // also in contracts: well-definedness
                     self.ob(fr, ObKind::Shift, sp, reach, format!("(and (<= 0 {y}) (< {y} {}))", t.bits()));
                 }
+                // In a clause, and in a callee inlined from one, `x` can be
+                // out of its type's range (clause arithmetic is
+                // mathematical), and the interpreter shifts it right by
+                // floor division. The bit-vector form wraps `x` first, so it
+                // is used there only for left shifts, whose low bits depend
+                // only on the low bits of `x`.
                 if let Some(k) = z3::parse_int(&y).filter(|k| (0..t.bits() as i128).contains(k)) {
-                    return self.shift_bv(t, op == BinOp::Shl, &x, k);
+                    if !((math || self.contract_depth > 0) && op == BinOp::Shr) {
+                        return self.shift_bv(t, op == BinOp::Shl, &x, k);
+                    }
                 }
                 let p = pow2(&y, t.bits());
                 return SVal::Int(if op == BinOp::Shl { wrap(t, &format!("(* {x} {p})")) } else { format!("(div {x} {p})") });
@@ -1391,7 +1437,9 @@ impl<'m> Cx<'m> {
             }
             WrappingShl | WrappingShr => {
                 let t = it.unwrap();
-                if let Some(k) = z3::parse_int(&vals[1].int()) {
+                // As for `>>`: no bit-vector right shift of a value that may
+                // be out of range.
+                if let Some(k) = z3::parse_int(&vals[1].int()).filter(|_| !((math || self.contract_depth > 0) && i == WrappingShr)) {
                     return self.shift_bv(t, i == WrappingShl, &vals[0].int(), k.rem_euclid(t.bits() as i128));
                 }
                 let amt = format!("(mod {} {})", vals[1].int(), t.bits());
@@ -1436,7 +1484,7 @@ impl<'m> Cx<'m> {
                 };
                 let (lo, hi) = (vals[1].int(), vals[2].int());
                 { // also in contracts: well-definedness
-                    self.ob(fr, ObKind::SubSlice, sp, reach, format!("(and (<= {lo} {hi}) (<= {hi} {len}))"));
+                    self.ob(fr, ObKind::SubSlice, sp, reach, format!("(and (<= 0 {lo}) (<= {lo} {hi}) (<= {hi} {len}))"));
                 }
                 SVal::Slice { arr: arr.clone(), off: format!("(+ {off} {lo})"), len: format!("(- {hi} {lo})") }
             }
@@ -1468,7 +1516,7 @@ impl<'m> Cx<'m> {
             }
             JsToNumber => match &vals[0] {
                 SVal::Opt(s, v) => match args[0].ty.clone() {
-                    Ty::Option(t) if matches!(*t, Ty::Int(_)) => int_to_num(&not(s), &v.int(), t.as_int().unwrap()),
+                    Ty::Option(t) if matches!(*t, Ty::Int(_)) => self.int_to_num_at(fr, sp, reach, math, elem_read(&args[0]), &not(s), &v.int(), t.as_int().unwrap()),
                     _ => SVal::F64(format!("(ite {s} {} {})", fp::from_int(&v.int()), fp::nan())),
                 },
                 _ => {
@@ -1564,11 +1612,11 @@ impl<'m> Cx<'m> {
         }
         if opaque {
             self.ob(fr, ObKind::Opaque(g.name.clone()), sp, reach, "false".into());
-            let result = self.fresh(&g.ret, &format!("{}.opaque", g.name));
+            let result = self.fresh_with(&g.ret, &format!("{}.opaque", g.name), false);
             let mut finals = args.clone();
             for (i, &p) in g.params.iter().enumerate() {
                 if g.mode(i) == ParamMode::InOut {
-                    finals[i] = self.fresh(&g.locals[p as usize].ty.clone(), &g.locals[p as usize].name);
+                    finals[i] = self.fresh_with(&g.locals[p as usize].ty.clone(), &g.locals[p as usize].name, false);
                 }
             }
             return (result, finals);

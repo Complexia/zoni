@@ -244,6 +244,10 @@ fn trap_proofs_omit_checks() {
         assert_eq!(out.status.code(), Some(3), "{f}: {out:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "trap: index out of bounds", "{f}");
     }
+    // A negative wrapping shift amount in a clause is reduced modulo the
+    // width, as the prover reduces it (review 10).
+    let (ok, text) = zoni(&["run", "--contracts", "tests/soundness/contract_call_callees.zn", "wshl_neg", "1"]);
+    assert!(ok && text.trim() == "1", "{text}");
     // A callee called from a clause runs with machine arithmetic (review 10).
     let (ok, text) = zoni(&["run", "--contracts", "tests/soundness/contract_call_callees.zn", "big_f", "255"]);
     assert!(!ok && text.contains("arithmetic overflow in `big`"), "{text}");
@@ -416,6 +420,11 @@ fn strict_builds() {
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
     }
+    // A contract made contradictory by rounding past the inlining depth
+    // must not establish `panics never` for its caller (review 10).
+    let (ok, text) = zoni(&["build", "--strict", "tests/strict/clause_numbers.zn", "-o", exe.to_str().unwrap()]);
+    assert!(!ok && !exe.exists(), "{text}");
+    assert!(text.contains("`g`: contract unproved") && text.contains("`f`: `panics never` is not established"), "{text}");
     // The review's regressions: a measure taken after a condition with side
     // effects, a callee `requires` violated two calls up, a measure calling
     // a function that never returns.

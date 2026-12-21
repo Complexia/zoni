@@ -1,0 +1,31 @@
+// `as f64` of an out-of-range integer was exact in the prover (an integer
+// shadow) and rounded in the interpreter. Past the inlining depth the same
+// clause read a fresh float instead and became contradictory, so `f` was
+// "proved" free of traps (review 10). `g`'s contract is now not
+// established, and neither is `f`'s `panics never`.
+fn tof(y: u32) -> f64 {
+    y as f64
+}
+
+fn w(m: u32, lo: u32, hi: u32) -> bool {
+    let a: f64 = tof(m);
+    a > (lo as f64) and a < (hi as f64)
+}
+
+fn g(x: u32) -> u32
+    requires x == 1048576
+    ensures w(x * x * x + 1, x * x * x, x * x * x + 2)
+{
+    x
+}
+
+fn c3(x: u32) -> u32 { g(1048576) }
+fn c2(x: u32) -> u32 { c3(x) }
+fn c1(x: u32) -> u32 { c2(x) }
+
+pub fn f(x: u32, xs: &[u8]) -> u8
+    panics never
+{
+    let k: u32 = c1(x);
+    xs[100000000]
+}

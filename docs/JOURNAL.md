@@ -954,6 +954,22 @@ The review also found older crashes, now fixed:
 - A `requires` that calls its own function (directly or through another) overflowed the prover's stack. A callee's preconditions are now evaluated with the callee on the prover's stack, so the nested call is opaque.
 - Replaying a counterexample that recurses to the call-depth limit overflowed a prover thread's 2 MiB stack (`zoni verify`, `build --strict`). Prover threads now get 1 GiB, as the main thread does.
 
-Still open from that review: a constant shift in a clause goes through bit-vectors and wraps an out-of-range value (`(x + 1) >> 1` with `x == 255`). This is older than E29 and is recorded in STATE.md.
+A check of those fixes found two more defects, both older than E29:
+- **A clause call past the inlining depth got a value in its type's range.** Clause arithmetic is mathematical, so `h(x + 1)` with `fn h(y: u8) -> u8 { y }` is 256. Five frames down, a callee's assumed `ensures h(x + 1) > 255` therefore became false, the rest of the caller was "proved", and the C build segfaulted on an omitted bounds check. A value standing in for a call in a clause is no longer assumed to fit its type.
+- **A constant right shift in a clause wrapped its operand.** It went through bit-vectors, which wrap an out-of-range value: `(x + 1) >> 1` was 0 for `x == 255`, where the interpreter computes 128. In clauses, and in callees inlined from them, right shifts (`>>` and `wrapping_shr`) are now floor division. Left shifts and bitwise operators keep the bit-vector form, because their low bits depend only on the operands' low bits, as in the interpreter.
+
+Both are cases in `tests/soundness/contract_call_callees.zn`.
+
+A third check found the same kind of mismatch in three more operations, also older than E29. The first again ended in a false trap-freedom claim:
+- **`as f64` trusted the integer's type.** For types up to 32 bits, the prover encodes the conversion as an exact integer with the type's bounds. In a clause the value can be out of range, for example 2^60 + 1 as a `u32`, and the interpreter rounds it. Past the inlining depth, the same clause read a fresh float instead, and both bounds rounded to one double. The callee's `ensures` became contradictory in the caller. `zoni verify` and `--strict` then claimed `panics never` for a function that always traps (`tests/strict/clause_numbers.zn`). In clauses, and in callees inlined from them, the exact form now carries an `Exact` obligation (|v| ≤ 2^53), and its bounds are ±2^53 rather than the type's. So the callee's contract is no longer established. One exception: a converted element read (`xs[i]`, `js_index`) keeps its type's bounds. Every read already assumes its element is in range, and Core has no way to store an out-of-range element. Without the exception, `tests/soundness/ts_loops.ts` `indexOf` lost its proof.
+- **A negative `wrapping_shl` amount** (possible only in a clause): the interpreter used `%`, the prover a Euclidean remainder. Both use the Euclidean remainder now.
+- **A sub-slice's start** was not required to be non-negative. Below zero is possible only in a clause, and the interpreter traps there.
+
+Each is a case in `tests/soundness/contract_call_callees.zn`. The reviewer also checked these against the interpreter, on out-of-range values, and found them to agree:
+- arithmetic, division and remainder;
+- bitwise operators and `<<`;
+- wrapping and saturating arithmetic;
+- integer casts and `f64` → integer;
+- indexing, `unwrap` and comparisons.
 
 Also changed: an interpreter measure whose evaluation traps is skipped rather than reported, matching the prover (well-definedness is not an obligation). `FnProof::all_proved` now includes termination obligations. Trap proofs use `proved_except_termination`, because a trap proof does not depend on termination.
