@@ -1,0 +1,11 @@
+// A `decreases` measure must be an integer.
+// expect: ZN0102
+pub fn f(n: u32) -> u32 {
+    let mut i: u32 = n;
+    while i > 0
+        decreases i > 0
+    {
+        i = i - 1;
+    }
+    i
+}

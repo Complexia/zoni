@@ -44,6 +44,13 @@ fn every_engine_agrees() {
         }
         if clang {
             cmd.arg("--native");
+            // The Node-API addon, loaded by each host that is installed.
+            if node {
+                cmd.arg("--addon");
+            }
+            if have("bun") {
+                cmd.arg("--addon-bun");
+            }
         }
         if rustc {
             cmd.arg("--rust");
@@ -226,6 +233,24 @@ fn trap_proofs_omit_checks() {
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("sniff");
     let exe_s = exe.to_str().unwrap();
+    // A call in an invariant to a function that never returns once made the
+    // trap proof vacuous: the bounds check was omitted and the program
+    // segfaulted (review 9). It must trap.
+    let (ok, text) = zoni(&["build", "tests/soundness/contract_call_vacuity.zn", "-o", exe_s]);
+    assert!(ok, "{text}");
+    for f in ["spin", "spin2"] {
+        assert!(!text.contains(&format!("`{f}`: Z3 proved")), "{text}");
+        let out = Command::new(&exe).args([f, "5", "hex:00"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{f}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "trap: index out of bounds", "{f}");
+    }
+    // A negative wrapping shift amount in a clause is reduced modulo the
+    // width, as the prover reduces it (review 10).
+    let (ok, text) = zoni(&["run", "--contracts", "tests/soundness/contract_call_callees.zn", "wshl_neg", "1"]);
+    assert!(ok && text.trim() == "1", "{text}");
+    // A callee called from a clause runs with machine arithmetic (review 10).
+    let (ok, text) = zoni(&["run", "--contracts", "tests/soundness/contract_call_callees.zn", "big_f", "255"]);
+    assert!(!ok && text.contains("arithmetic overflow in `big`"), "{text}");
     let (ok, text) = zoni(&["build", "--emit-c", "examples/binary/sniff.ts", "-o", exe_s]);
     assert!(ok, "{text}");
     for f in ["looksBinary", "highShare"] {
@@ -342,7 +367,7 @@ fn strict_builds() {
     assert_eq!(doc["output"]["sha256"].as_str().map(str::len), Some(64), "{doc}");
     let f = |name: &str| doc["functions"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap_or_else(|| panic!("no `{name}`")).clone();
     assert_eq!(f("clamp")["termination"]["status"], "proved");
-    assert_eq!(f("sum_to")["termination"]["status"], "not established", "a loop: partial correctness only");
+    assert_eq!(f("sum_to")["termination"]["status"], "not established", "a loop without a measure: partial correctness only");
     for n in ["clamp", "sum_to"] {
         assert_eq!(f(n)["partial_correctness"]["status"], "proved", "{n}");
         assert_eq!(f(n)["compiled_code_contract"]["status"], "not proved", "the C backend is trusted, not proved: {n}");
@@ -372,6 +397,44 @@ fn strict_builds() {
         "`pick`: `panics never` is not established",
         "`count`: contract refuted: the loop invariant holds on entry",
         "5 requested guarantee(s) not established",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    // Termination (journal E29): proved measures pass; every way a stated
+    // measure can fail to establish termination is named.
+    let (ok, text) = zoni(&["build", "--strict", "--evidence", ev.to_str().unwrap(), "tests/strict/terminates.zn", "-o", exe.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ev).unwrap()).unwrap();
+    for f in doc["functions"].as_array().unwrap() {
+        assert_eq!(f["termination"]["status"], "proved", "{f}");
+    }
+    let (ok, text) = zoni(&["build", "--strict", "tests/strict/terminates_fails.zn", "-o", exe.to_str().unwrap()]);
+    assert!(!ok && !exe.exists(), "{text}");
+    for want in [
+        "`spin`: termination not established: unproved: the loop's `decreases` measure",
+        "`same`: termination not established: refuted: the recursive call makes `same`'s `decreases` measure smaller",
+        "`skip`: termination not established: it relies on what is not established (refuted: the loop invariant is preserved)",
+        "`uses_grow`: termination not established: it relies on the contract of `grow`, which is not established",
+        "`ping`: termination not established: it can call `pong`, which is not shown to terminate",
+        "7 requested guarantee(s) not established",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    // A contract made contradictory by rounding past the inlining depth
+    // must not establish `panics never` for its caller (review 10).
+    let (ok, text) = zoni(&["build", "--strict", "tests/strict/clause_numbers.zn", "-o", exe.to_str().unwrap()]);
+    assert!(!ok && !exe.exists(), "{text}");
+    assert!(text.contains("`g`: contract unproved") && text.contains("`f`: `panics never` is not established"), "{text}");
+    // The review's regressions: a measure taken after a condition with side
+    // effects, a callee `requires` violated two calls up, a measure calling
+    // a function that never returns.
+    let (ok, text) = zoni(&["build", "--strict", "tests/strict/terminates_review.zn", "-o", exe.to_str().unwrap()]);
+    assert!(!ok && !exe.exists(), "{text}");
+    for want in [
+        "`cond`: termination not established: refuted",
+        "`f`: precondition 1 of `h` is refuted",
+        "`vac`: termination not established",
+        "3 requested guarantee(s) not established",
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
     }
@@ -408,6 +471,154 @@ fn strict_builds() {
         assert!(ok, "{text}");
     } else {
         eprintln!("skipping the Rattle part: needs ZONI_RATTLE and ZONI_BAZEL");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Node-API boundary (journal E28): argument checks, conversions, traps
+/// as exceptions and per-thread state behave as `tests/addon/boundary.expected`
+/// records, identically under Node and Bun; and the addon's own Node-API
+/// declarations agree with the real header where one is installed.
+#[test]
+fn addon_boundary() {
+    if !have("clang") || !have("node") {
+        eprintln!("skipping: needs clang and node");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zoni-addon-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("zn_boundary.node");
+    let (ok, text) = zoni(&["build", "--target", "node", "--emit-c", "tests/addon/zn_boundary.zn", "-o", lib.to_str().unwrap()]);
+    assert!(ok && lib.exists(), "{text}");
+    let dts = std::fs::read_to_string(dir.join("zn_boundary.d.ts")).unwrap();
+    for want in [
+        "export declare function add32(a: number, b: number): number;",
+        "export declare function mul64(a: bigint, b: bigint): bigint;",
+        "export declare function find(data: Uint8Array, b: number): bigint | undefined;",
+        "export declare function copy(data: Uint8Array): Uint8Array;",
+        "export declare function __proto__(x: number): number;",
+        // Reserved words: renamed parameters, and `delete` declared under
+        // another name (`zoni_delete` is taken) and exported as itself.
+        "declare function _zoni_delete(class_: number, new_: number): number;",
+        "export declare function zoni_delete(class_: number, class__: number): number;",
+        "export { _zoni_delete as delete };",
+    ] {
+        assert!(dts.contains(want), "missing {want:?} in\n{dts}");
+    }
+    assert_declarations_parse(&dir.join("zn_boundary.d.ts"));
+    let expected = std::fs::read_to_string(root().join("tests/addon/boundary.expected")).unwrap();
+    let mut hosts = vec!["node"];
+    if have("bun") {
+        hosts.push("bun");
+    } else {
+        eprintln!("skipping the Bun part: bun not installed");
+    }
+    for host in hosts {
+        let out = Command::new(host).arg(root().join("tests/addon/boundary.cjs")).arg(&lib).output().unwrap();
+        assert!(out.status.success(), "{host}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{host}");
+    }
+    // The declarations the addon uses instead of node_api.h.
+    let node = Command::new("node").args(["-p", "process.execPath"]).output().unwrap();
+    let include = Path::new(String::from_utf8_lossy(&node.stdout).trim()).join("../../include/node");
+    if include.join("node_api.h").exists() {
+        let out = Command::new("clang")
+            .args(["-std=gnu11", "-fsyntax-only", "-Werror", "-Wno-unused", "-DZN_USE_NODE_API_H", "-DZN_CHECK_DECLS", "-I"])
+            .arg(&include)
+            .arg(dir.join("zn_boundary.c"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    } else {
+        eprintln!("skipping the header check: no node_api.h next to node");
+    }
+    // A declaration file zoni wrote is replaced; anyone else's is not.
+    let (ok, text) = zoni(&["build", "--target", "node", "tests/addon/zn_boundary.zn", "-o", lib.to_str().unwrap()]);
+    assert!(ok, "rebuilding over a generated .d.ts: {text}");
+    let mine = dir.join("mine.d.ts");
+    std::fs::write(&mine, "export declare function handWritten(): void;\n").unwrap();
+    let (ok, text) = zoni(&["build", "--target", "node", "tests/addon/zn_boundary.zn", "-o", dir.join("mine.node").to_str().unwrap()]);
+    assert!(!ok && text.contains("was not generated by zoni"), "{text}");
+    assert_eq!(std::fs::read_to_string(&mine).unwrap(), "export declare function handWritten(): void;\n");
+    assert!(!dir.join("mine.node").exists() && !dir.join("mine.c").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The declarations are valid TypeScript: checked by `tsc` if installed,
+/// else parsed by Bun's transpiler (which rejects reserved words as names
+/// too).
+fn assert_declarations_parse(dts: &Path) {
+    if have("tsc") {
+        let out = Command::new("tsc").args(["--noEmit", "--strict"]).arg(dts).output().unwrap();
+        assert!(out.status.success(), "tsc: {}", String::from_utf8_lossy(&out.stdout));
+    } else if have("bun") {
+        let mts = dts.with_extension("check.mts");
+        std::fs::copy(dts, &mts).unwrap();
+        let out = Command::new("bun").args(["build", "--no-bundle"]).arg(&mts).output().unwrap();
+        assert!(out.status.success(), "bun: {}", String::from_utf8_lossy(&out.stderr));
+        let _ = std::fs::remove_file(&mts);
+    } else {
+        eprintln!("skipping the declaration parse: needs tsc or bun");
+    }
+}
+
+/// Shared memory at the boundary (journal E28 addendum): a Uint8Array over
+/// a SharedArrayBuffer that a worker writes with Atomics during the calls is
+/// copied first, under Node and under Bun (whose napi_is_arraybuffer
+/// answers true for shared memory), so a function whose bounds checks were
+/// proved away reads one snapshot and stays in bounds.
+#[test]
+fn addon_shared_memory() {
+    if !have("clang") || !have("node") {
+        eprintln!("skipping: needs clang and node");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zoni-addon-race-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("race.node");
+    let (ok, text) = zoni(&["build", "--target", "node", "tests/addon/race.zn", "-o", lib.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    if !text.contains("run-time checks are omitted") {
+        eprintln!("note: no trap proof (Z3 missing?), so the race cannot read out of bounds here");
+    }
+    let mut hosts = vec!["node"];
+    if have("bun") {
+        hosts.push("bun");
+    }
+    for host in hosts {
+        let out = Command::new("timeout").arg("60").arg(host).arg(root().join("tests/addon/race.cjs")).arg(&lib).output().unwrap();
+        assert!(out.status.success(), "{host}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n", "{host}");
+        // Constructors forged while the addon loads must not put the host on
+        // the path that trusts its own check.
+        let out = Command::new("timeout").arg("60").arg(host).arg(root().join("tests/addon/forged.cjs")).arg(&lib).output().unwrap();
+        assert!(out.status.success(), "{host}: {} {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Worker threads that exit leave no arena behind: blocks larger than the
+/// retained one are freed after each call, and the rest when the
+/// environment is torn down.
+#[test]
+fn addon_worker_memory() {
+    if !have("clang") || !have("node") {
+        eprintln!("skipping: needs clang and node");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zoni-addon-workers-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("zn_boundary.node");
+    let (ok, text) = zoni(&["build", "--target", "node", "tests/addon/zn_boundary.zn", "-o", lib.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    let mut hosts = vec!["node"];
+    if have("bun") {
+        hosts.push("bun");
+    }
+    for host in hosts {
+        let out = Command::new("timeout").arg("120").arg(host).arg(root().join("tests/addon/workers.cjs")).arg(&lib).output().unwrap();
+        assert!(out.status.success(), "{host}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n", "{host}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

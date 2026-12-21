@@ -18,7 +18,7 @@ import os, random, shutil, statistics, subprocess, sys, time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 HERE = os.path.join(ROOT, "bench", "sniff")
 OUT = os.path.join(ROOT, "out", "bench-sniff")
-ZONI = os.path.join(ROOT, "target", "release", "zoni")
+ZONI = os.path.join(os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target")), "release", "zoni")
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 200_000
 RUNS = int(sys.argv[2]) if len(sys.argv) > 2 else 7
 

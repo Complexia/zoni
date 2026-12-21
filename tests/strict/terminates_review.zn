@@ -1,0 +1,67 @@
+// Regressions from the adversarial review of termination measures
+// (journal E29). Each loops forever on some input, and each was once
+// reported as terminating by a passing strict build.
+
+// The condition raises `i` again: the measure is taken before it runs.
+fn bump(x: &mut u32) -> bool {
+    x = x + 1;
+    true
+}
+
+pub fn cond(n: u32) -> u32
+    requires n < 100
+{
+    let mut i: u32 = n;
+    while bump(&mut i)
+        invariant i < 100
+        decreases i
+    {
+        i = i - 1;
+    }
+    i
+}
+
+// `f` calls `h` outside its `requires`; `h`'s callee loops forever there.
+fn g(n: i64) -> i64
+    requires n >= 0
+{
+    let mut i: i64 = n;
+    while i != 0
+        invariant i >= 0
+        decreases i
+    {
+        if i < 0 { i = 0 - 1; } else { i = i - 1; }
+    }
+    i
+}
+
+fn h(n: i64) -> i64
+    requires n >= 0
+{
+    g(n)
+}
+
+pub fn f() -> i64 {
+    h(0 - 1)
+}
+
+// A measure that calls a function which never returns.
+fn never(x: u32) -> u32
+    ensures result < x and result > x
+{
+    let mut k: u32 = 0;
+    while true {
+        k = k;
+    }
+    k
+}
+
+pub fn vac(n: u32) -> u32 {
+    let mut i: u32 = n;
+    while i != 0
+        decreases never(i)
+    {
+        i = i + 0;
+    }
+    i
+}

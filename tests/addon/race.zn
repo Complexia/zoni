@@ -1,0 +1,28 @@
+// Shared memory at the Node-API boundary (journal E28 addendum): the trap
+// proof of `race` assumes `data` does not change during the call, so the
+// read of `table[b]` has no bounds check. That holds only because a
+// Uint8Array over shared memory is copied before the call; read in place
+// while another thread writes it, `b` can differ from `a` and the read
+// goes out of bounds (result 1000 + whatever lies there, or a crash).
+pub fn race(data: &[u8], table: &[u8]) -> u32 {
+    if data.len() < 4 {
+        return 0;
+    }
+    let a: usize = (data[0] as usize) * 16777216 + (data[1] as usize) * 65536 + (data[2] as usize) * 256 + (data[3] as usize);
+    if a < table.len() {
+        // Copying `data` widens the window between the two reads.
+        let v = data.to_vec();
+        let b: usize = (data[0] as usize) * 16777216 + (data[1] as usize) * 65536 + (data[2] as usize) * 256 + (data[3] as usize);
+        return (table[b] as u32) + 1000;
+    }
+    0
+}
+
+// Reads one byte, so a call costs microseconds when `data` is read in place
+// and milliseconds when a large buffer is copied first (tests/addon/forged.cjs).
+pub fn first(data: &[u8]) -> u8 {
+    if data.len() == 0 {
+        return 0;
+    }
+    data[0]
+}

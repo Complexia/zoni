@@ -550,11 +550,11 @@ fn redirect_block(b: &mut Block, map: &HashMap<FnId, FnId>) {
                 redirect_block(then_, map);
                 redirect_block(else_, map);
             }
-            StmtKind::While { cond, body, step, inv } => {
+            StmtKind::While { cond, body, step, inv, dec } => {
                 redirect_expr(cond, map);
                 redirect_block(body, map);
                 redirect_block(step, map);
-                for i in inv {
+                for i in inv.iter_mut().chain(dec.iter_mut()) {
                     redirect_expr(i, map);
                 }
             }
@@ -919,7 +919,7 @@ impl Lowerer<'_> {
                 let none = Expr::new(ExprKind::None, Ty::option(Ty::Bool), span);
                 let trap = Stmt { kind: StmtKind::Expr(Expr::intrinsic(Intrinsic::Unwrap, vec![none], Ty::Bool, span)), span };
                 let yes = Expr::new(ExprKind::Lit(Lit::Bool(true)), Ty::Bool, span);
-                out.push(Stmt { kind: StmtKind::While { cond: yes, body: vec![trap], step: vec![], inv: vec![] }, span });
+                out.push(Stmt { kind: StmtKind::While { cond: yes, body: vec![trap], step: vec![], inv: vec![], dec: vec![] }, span });
                 break;
             }
             let (mut ss, e2) = self.stmt(s, env);
@@ -1014,7 +1014,7 @@ impl Lowerer<'_> {
                 let (eb, eo) = self.block(else_, ee);
                 (mk(StmtKind::If { cond: c, then_: tb, else_: eb }), to.join(&eo))
             }
-            StmtKind::While { cond, body, step, inv } => {
+            StmtKind::While { cond, body, step, inv, .. } => {
                 let was = self.rewriting;
                 // Fixpoint without rewriting.
                 self.rewriting = false;
@@ -1053,7 +1053,10 @@ impl Lowerer<'_> {
                 if self.rewriting && !self.round1 {
                     inv.extend(self.inferred_invariants(&head, s.span));
                 }
-                (mk(StmtKind::While { cond: c, body: b2, step: s2, inv }), exit)
+                // Termination measures are not carried over: termination is
+                // proved on the source's Core (journal E29), and a measure
+                // over lowered types would need its own restatement.
+                (mk(StmtKind::While { cond: c, body: b2, step: s2, inv, dec: vec![] }), exit)
             }
             StmtKind::Break => {
                 if let Some((brk, _)) = self.loop_stack.last_mut() {
