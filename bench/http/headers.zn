@@ -3,14 +3,25 @@
 
 const MAX_SAFE: u64 = 9007199254740991
 
+// Index just past the next CRLF at or after `from`, or None. A contract
+// has no quantifiers, so "the next" is stated where it can be: the result
+// ends a CRLF at or after `from`, and a CRLF right at `from` is the one found.
 fn next_line(buf: &[u8], from: usize) -> Option<usize>
     ensures result.is_some() implies result.unwrap() <= buf.len()
+    ensures result.is_some() implies result.unwrap() >= from + 2
+    ensures result.is_some() implies buf[result.unwrap() - 2] == 13 and buf[result.unwrap() - 1] == 10
+    ensures from + 1 < buf.len() and buf[from] == 13 and buf[from + 1] == 10 implies result.is_some() and result.unwrap() == from + 2
+    ensures from + 2 < buf.len() and buf[from + 1] == 13 and buf[from + 2] == 10 implies result.is_some() and result.unwrap() <= from + 3
+    ensures from + 1 >= buf.len() implies result.is_none()
     allocations 0
     panics never
 {
     let mut i = from
     while i < buf.len() and i + 1 < buf.len()
         invariant i <= buf.len() or i == from
+        invariant from <= i
+        invariant i == from or from + 1 >= buf.len() or buf[from] != 13 or buf[from + 1] != 10
+        invariant i <= from + 1 or from + 2 >= buf.len() or buf[from + 1] != 13 or buf[from + 2] != 10
     {
         if buf[i] == 13 and buf[i + 1] == 10 {
             return Some(i + 2)
@@ -20,16 +31,25 @@ fn next_line(buf: &[u8], from: usize) -> Option<usize>
     None
 }
 
+// Does the line at `at` start with `name` followed by `:`? Stated for the
+// first and last bytes of the name, and completely for names of at most
+// one byte.
 fn field_matches(buf: &[u8], at: usize, name: &[u8]) -> bool
     requires at <= buf.len()
     ensures result implies at + name.len() < buf.len()
+    ensures result implies buf[at + name.len()] == 58
+    ensures result and name.len() > 0 implies buf[at] == name[0] and buf[at + name.len() - 1] == name[name.len() - 1]
+    ensures at + name.len() < buf.len() and buf[at + name.len()] == 58 and name.len() == 0 implies result
+    ensures at + name.len() < buf.len() and buf[at + name.len()] == 58 and name.len() == 1 and buf[at] == name[0] implies result
     allocations 0
     panics never
 {
     if name.len() >= buf.len() - at {
         return false
     }
-    for k in 0..name.len() {
+    for k in 0..name.len()
+        invariant k == 0 or (buf[at] == name[0] and buf[at + k - 1] == name[k - 1])
+    {
         if buf[at + k] != name[k] {
             return false
         }
@@ -37,14 +57,25 @@ fn field_matches(buf: &[u8], at: usize, name: &[u8]) -> bool
     buf[at + name.len()] == 58
 }
 
+// The first byte of header `name`'s value: after the name, its colon and
+// any blanks, on a line after the request line. That a header that is
+// there is found is stated for a one-byte name on the first header line.
 pub fn value_start(buf: &[u8], name: &[u8]) -> Option<usize>
     ensures result.is_some() implies result.unwrap() <= buf.len()
+    ensures result.is_some() implies result.unwrap() >= name.len() + 3
+    ensures result.is_some() implies (buf[result.unwrap() - 1] == 58 or buf[result.unwrap() - 1] == 32 or buf[result.unwrap() - 1] == 9)
+    ensures result.is_some() and result.unwrap() < buf.len() implies buf[result.unwrap()] != 32 and buf[result.unwrap()] != 9
+    ensures buf.len() >= 4 and buf[0] == 13 and buf[1] == 10 and name.len() == 1 and name[0] != 13 and buf[2] == name[0] and buf[3] == 58
+        implies result.is_some()
     allocations 0
     panics never
 {
     let mut line = next_line(buf, 0)
     while line.is_some()
         invariant line.is_some() implies line.unwrap() <= buf.len()
+        invariant line.is_some() implies line.unwrap() >= 2
+        invariant (buf.len() >= 4 and buf[0] == 13 and buf[1] == 10 and name.len() == 1 and name[0] != 13 and buf[2] == name[0] and buf[3] == 58)
+            implies (line.is_some() and line.unwrap() == 2)
     {
         let at = line.unwrap()
         if at >= buf.len() or buf[at] == 13 {
@@ -54,6 +85,8 @@ pub fn value_start(buf: &[u8], name: &[u8]) -> Option<usize>
             let mut v = at + name.len() + 1
             while v < buf.len() and (buf[v] == 32 or buf[v] == 9)
                 invariant v <= buf.len()
+                invariant v >= at + name.len() + 1
+                invariant buf[v - 1] == 58 or buf[v - 1] == 32 or buf[v - 1] == 9
             {
                 v += 1
             }
@@ -64,24 +97,37 @@ pub fn value_start(buf: &[u8], name: &[u8]) -> Option<usize>
     None
 }
 
+// The CR that ends the value starting at `start`, or the end of `buf`.
 pub fn value_end(buf: &[u8], start: usize) -> usize
     requires start <= buf.len()
     ensures start <= result and result <= buf.len()
+    ensures result == buf.len() or buf[result] == 13
+    ensures result == start or (buf[start] != 13 and buf[result - 1] != 13)
     allocations 0
     panics never
 {
     let mut i = start
     while i < buf.len() and buf[i] != 13
         invariant start <= i and i <= buf.len()
+        invariant i == start or (buf[start] != 13 and buf[i - 1] != 13)
     {
         i += 1
     }
     i
 }
 
+// The decimal digits in [from, to) as a number, or None if there are none,
+// one is not a digit, or the value is above MAX_SAFE. The value is stated
+// by its last digit, and exactly for one and two digits.
 pub fn parse_uint(buf: &[u8], from: usize, to: usize) -> Option<u64>
     requires from <= to and to <= buf.len()
     ensures result.is_some() implies result.unwrap() <= MAX_SAFE
+    ensures from == to implies result.is_none()
+    ensures result.is_some() implies buf[from] >= 48 and buf[from] <= 57 and buf[to - 1] >= 48 and buf[to - 1] <= 57
+    ensures result.is_some() implies result.unwrap() % 10 + 48 == buf[to - 1] as u64
+    ensures to == from + 1 and buf[from] >= 48 and buf[from] <= 57 implies result.is_some() and result.unwrap() + 48 == buf[from] as u64
+    ensures to == from + 2 and buf[from] >= 48 and buf[from] <= 57 and buf[from + 1] >= 48 and buf[from + 1] <= 57
+        implies result.is_some() and result.unwrap() == ((buf[from] as u64) - 48) * 10 + (buf[from + 1] as u64) - 48
     allocations 0
     panics never
 {
@@ -91,6 +137,11 @@ pub fn parse_uint(buf: &[u8], from: usize, to: usize) -> Option<u64>
     let mut n: u64 = 0
     for i in from..to
         invariant n <= MAX_SAFE
+        invariant i > from or n == 0
+        invariant i == from or (buf[from] >= 48 and buf[from] <= 57)
+        invariant i == from or (buf[i - 1] >= 48 and buf[i - 1] <= 57 and n % 10 + 48 == buf[i - 1] as u64)
+        invariant i != from + 1 or n + 48 == buf[from] as u64
+        invariant i != from + 2 or n == ((buf[from] as u64) - 48) * 10 + (buf[from + 1] as u64) - 48
     {
         let c = buf[i]
         if c < 48 or c > 57 {
@@ -106,6 +157,8 @@ pub fn parse_uint(buf: &[u8], from: usize, to: usize) -> Option<u64>
 }
 
 pub fn content_length_of(buf: &[u8], name: &[u8]) -> Option<u64>
+    ensures result.is_some() implies result.unwrap() <= MAX_SAFE
+    ensures buf.len() < name.len() + 3 implies result.is_none()
     allocations 0
     panics never
 {
@@ -119,15 +172,52 @@ pub fn content_length_of(buf: &[u8], name: &[u8]) -> Option<u64>
 
 // @numbers bench 0 1 2 3 10
 pub fn bench(buf: &[u8], name: &[u8], iterations: u64) -> u64
+    ensures result < 1000000007
+    ensures iterations == 0 implies result == 0
     allocations 0
     panics never
 {
     let mut sum: u64 = 0
     for i in 0..iterations
         invariant sum < 1000000007
+        invariant i > 0 or sum == 0
     {
         let view = buf[0..buf.len() - (if buf.len() > 0 { (i % 2) as usize } else { 0 })]
         sum = (sum + content_length_of(view, name).unwrap_or(0) % 1000000007) % 1000000007
     }
     sum
 }
+
+// Real request heads, for zoni diff and zoni challenge.
+// @case value_start hex:474554202f20485454502f312e310d0a486f73743a206578616d706c652e636f6d0d0a436f6e74656e742d4c656e6774683a2034320d0a4163636570743a202a2f2a0d0a0d0a626f6479 hex:436f6e74656e742d4c656e677468
+// @case value_start hex:474554202f20485454502f312e310d0a486f73743a206578616d706c652e636f6d0d0a436f6e74656e742d4c656e6774683a2034320d0a4163636570743a202a2f2a0d0a0d0a626f6479 hex:636f6e74656e742d6c656e677468
+// @case content_length_of hex:474554202f20485454502f312e310d0a486f73743a206578616d706c652e636f6d0d0a436f6e74656e742d4c656e6774683a2034320d0a4163636570743a202a2f2a0d0a0d0a626f6479 hex:436f6e74656e742d4c656e677468
+// @case content_length_of hex:474554202f20485454502f312e310d0a486f73743a206578616d706c652e636f6d0d0a436f6e74656e742d4c656e6774683a2034320d0a4163636570743a202a2f2a0d0a0d0a626f6479 hex:636f6e74656e742d6c656e677468
+// @case value_start hex:504f5354202f7820485454502f312e310d0a636f6e74656e742d6c656e6774683a370d0a0d0a hex:436f6e74656e742d4c656e677468
+// @case value_start hex:504f5354202f7820485454502f312e310d0a636f6e74656e742d6c656e6774683a370d0a0d0a hex:636f6e74656e742d6c656e677468
+// @case content_length_of hex:504f5354202f7820485454502f312e310d0a636f6e74656e742d6c656e6774683a370d0a0d0a hex:436f6e74656e742d4c656e677468
+// @case content_length_of hex:504f5354202f7820485454502f312e310d0a636f6e74656e742d6c656e6774683a370d0a0d0a hex:636f6e74656e742d6c656e677468
+// @case value_start hex:474554202f20485454502f312e310d0a486f73743a20610d0a0d0a hex:436f6e74656e742d4c656e677468
+// @case value_start hex:474554202f20485454502f312e310d0a486f73743a20610d0a0d0a hex:636f6e74656e742d6c656e677468
+// @case content_length_of hex:474554202f20485454502f312e310d0a486f73743a20610d0a0d0a hex:436f6e74656e742d4c656e677468
+// @case content_length_of hex:474554202f20485454502f312e310d0a486f73743a20610d0a0d0a hex:636f6e74656e742d6c656e677468
+// @case value_start hex:474554202f20485454502f312e310d0a436f6e74656e742d4c656e6774683a2039393939393939393939393939393939393939390d0a0d0a hex:436f6e74656e742d4c656e677468
+// @case value_start hex:474554202f20485454502f312e310d0a436f6e74656e742d4c656e6774683a2039393939393939393939393939393939393939390d0a0d0a hex:636f6e74656e742d6c656e677468
+// @case content_length_of hex:474554202f20485454502f312e310d0a436f6e74656e742d4c656e6774683a2039393939393939393939393939393939393939390d0a0d0a hex:436f6e74656e742d4c656e677468
+// @case content_length_of hex:474554202f20485454502f312e310d0a436f6e74656e742d4c656e6774683a2039393939393939393939393939393939393939390d0a0d0a hex:636f6e74656e742d6c656e677468
+// @case value_start hex:474554202f20485454502f312e310d0a436f6e74656e742d4c656e6774683a2031780d0a0d0a hex:436f6e74656e742d4c656e677468
+// @case value_start hex:474554202f20485454502f312e310d0a436f6e74656e742d4c656e6774683a2031780d0a0d0a hex:636f6e74656e742d6c656e677468
+// @case content_length_of hex:474554202f20485454502f312e310d0a436f6e74656e742d4c656e6774683a2031780d0a0d0a hex:436f6e74656e742d4c656e677468
+// @case content_length_of hex:474554202f20485454502f312e310d0a436f6e74656e742d4c656e6774683a2031780d0a0d0a hex:636f6e74656e742d6c656e677468
+// @case value_start hex:474554202f20485454502f312e310d0a436f6e74656e742d4c656e677468793a20350d0a436f6e74656e742d4c656e6774683a20202031320d0a0d0a hex:436f6e74656e742d4c656e677468
+// @case value_start hex:474554202f20485454502f312e310d0a436f6e74656e742d4c656e677468793a20350d0a436f6e74656e742d4c656e6774683a20202031320d0a0d0a hex:636f6e74656e742d6c656e677468
+// @case content_length_of hex:474554202f20485454502f312e310d0a436f6e74656e742d4c656e677468793a20350d0a436f6e74656e742d4c656e6774683a20202031320d0a0d0a hex:436f6e74656e742d4c656e677468
+// @case content_length_of hex:474554202f20485454502f312e310d0a436f6e74656e742d4c656e677468793a20350d0a436f6e74656e742d4c656e6774683a20202031320d0a0d0a hex:636f6e74656e742d6c656e677468
+// @case value_start hex:474554202f20485454502f312e310d0a436f6e74656e742d4c656e hex:436f6e74656e742d4c656e677468
+// @case value_start hex:474554202f20485454502f312e310d0a436f6e74656e742d4c656e hex:636f6e74656e742d6c656e677468
+// @case content_length_of hex:474554202f20485454502f312e310d0a436f6e74656e742d4c656e hex:436f6e74656e742d4c656e677468
+// @case content_length_of hex:474554202f20485454502f312e310d0a436f6e74656e742d4c656e hex:636f6e74656e742d6c656e677468
+// @case value_start hex: hex:436f6e74656e742d4c656e677468
+// @case value_start hex: hex:636f6e74656e742d6c656e677468
+// @case content_length_of hex: hex:436f6e74656e742d4c656e677468
+// @case content_length_of hex: hex:636f6e74656e742d6c656e677468

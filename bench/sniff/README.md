@@ -46,5 +46,28 @@ Intel Core i7-10750H, Linux, rustc 1.100.1, Clang 22.1.8, GCC 16.2.1, Node 26.8.
 
 - **The checks are the difference.** With both checks gone, Clang generates a tight loop for the branchy classification, and that build runs as fast as the C++ build. Keeping just the redundant bounds check and the overflow check on `control + 1` makes it about 2× slower.
 - **Not the same guarantee.** The trap-proof build omits those checks because Z3 proved them unreachable in the code being compiled. That relies on Z3 and on Zoni's SMT encoding (TRUST.md). The Rattle "proved" row has a stronger, independent guarantee: Rattle proves the executable free of undefined behavior. But Rattle's optimizer keeps more of the loop's work, so it is the slowest native row here.
-- **Rust and C++ divide.** They keep the floating-point division that the TypeScript states. Zoni's integer comparison is exact for this domain, and the ranges prove it. Branch misprediction on random control bytes dominates every row, so the division costs little.
+- **Rust and C++ divide.** They keep the floating-point division that the TypeScript states. Zoni's integer comparison is exact for this domain, and the ranges prove it. The classification branches dominate every row, so the division costs little. But the repeated buffer lets a tight native loop learn those branches (see the addon section below), which flatters every native row.
 - **This is one benchmark on one machine.** It shows the class of the generated code, not a ranking.
+
+## Called from JavaScript: the Node-API addon (2026-12-21)
+
+`zoni build --target node bench.ts` turns the same file into an addon that Node and Bun load with `require` (journal E28). `run_addon.py` times, in process and after a warm-up, 200,000 calls from a JavaScript loop: the TypeScript under the host's JIT, the addon's `looksBinary` called once per buffer, and the addon's `bench`, which runs the whole loop natively.
+
+```sh
+python3 bench/sniff/run_addon.py 200000 9
+```
+
+Same machine, load average 3.7–4.3, 9 runs:
+
+| Host | Implementation | min | median | max |
+| --- | --- | --- | --- | --- |
+| Node | TypeScript, JIT-compiled by the host | 3741 ms | 3844 ms | 4858 ms |
+| Node | Zoni addon, called once per buffer | 4887 ms | 4904 ms | 4963 ms |
+| Node | Zoni addon, whole loop native (`bench`) | 1902 ms | 1915 ms | 1933 ms |
+| Bun | TypeScript, JIT-compiled by the host | 4186 ms | 4808 ms | 4831 ms |
+| Bun | Zoni addon, called once per buffer | 4886 ms | 4963 ms | 4979 ms |
+| Bun | Zoni addon, whole loop native (`bench`) | 1889 ms | 2097 ms | 3528 ms |
+
+**Called once per buffer, the addon is slower than the JIT here.** The boundary itself is not the reason. It costs about 76 ns per call in Node and 140 ns in Bun, measured on a 10-byte buffer, against about 25 µs per 8,000-byte scan. On a buffer of a single repeated byte, a call from JavaScript and a call inside the native loop take the same time (about 8 µs). On this benchmark's buffer, the native loop is 2.5× faster than the same function called from JavaScript.
+
+The likely cause is the branch predictor. The benchmark scans the same 10,000-byte buffer at 1,024 offsets over and over. A tight native loop lets the predictor learn the classification branches. JavaScript running between calls breaks that history. This means the native rows in the table above benefit from the repeated buffer, a point the earlier note on branches now says too. A benchmark over a corpus too large to learn is on the backlog. Until it exists, read these rows as boundary-cost and integration measurements, not as a speed claim for the addon.

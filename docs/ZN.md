@@ -82,13 +82,15 @@ Clauses follow the signature:
 | Clause | Meaning |
 | --- | --- |
 | `requires P` | The caller must establish `P` |
-| `ensures Q` | `Q` holds when the function returns. `old(e)` is `e` on entry. `result` is the return value. `success` and `failure` are `result.is_ok()` and `result.is_err()`. `unchanged(a, b)` says every field of `a` and `b` equals its entry value |
+| `ensures Q` | `Q` holds when the function returns. `old(e)` is `e` on entry. `result` is the return value. `success` and `failure` are `result.is_ok()` and `result.is_err()`, and `result.unwrap_err()` is the error of a failure (`failure implies result.unwrap_err() == E.Variant`). `unchanged(a, b)` says every field of `a` and `b` equals its entry value |
 | `invariant I` (on loops) | `I` holds each time the condition is about to be evaluated |
+| `decreases e1, e2` (on `while` loops) | Termination: an integer measure, compared lexicographically, that is never negative when the body runs and is smaller after every iteration |
+| `decreases e1, e2` (on functions) | Termination of recursion: every call within a recursive cycle makes the callee's measure, on its arguments, smaller than the caller's on entry, which is never negative. Every function in the cycle needs one, of the same length |
 | `effects { alloc, panic, mutate(p) }` | The complete set of effects. Writing to a `&mut` parameter that is not listed is `ZN0302`. Traps are governed by `panics never` |
 | `allocations N` | At most `N` heap allocations per call |
 | `panics never` | No trap is reachable when `requires` holds |
 
-Arithmetic inside contracts is mathematical: `old(to.balance) + amount <= Credits.max` means what it says and cannot overflow. A `for` loop gets an implicit invariant `start <= i and (i <= end or i == start)`. A function returning `Result<(), E>` gets the implied postcondition that an error value is a variant of `E`.
+Arithmetic inside contracts is mathematical: `old(to.balance) + amount <= Credits.max` means what it says and cannot overflow. A `for` loop gets an implicit invariant `start <= i and (i <= end or i == start)` and the implicit measure `end - i`, so it needs no `decreases`. A function returning `Result<(), E>` gets the implied postcondition that an error value is a variant of `E`.
 
 ## Checking
 

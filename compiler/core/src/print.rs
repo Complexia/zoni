@@ -91,6 +91,10 @@ impl<'a> Printer<'a> {
             let s = format!("ensures {}", self.expr(r));
             self.line(&s);
         }
+        if !c.decreases.is_empty() {
+            let s = format!("decreases {}", c.decreases.iter().map(|d| self.expr(d)).collect::<Vec<_>>().join(", "));
+            self.line(&s);
+        }
         if let Some(effs) = &c.effects {
             let names: Vec<&str> = effs.iter().map(|e| match e {
                 Effect::Alloc => "alloc",
@@ -166,8 +170,8 @@ impl<'a> Printer<'a> {
                     self.line("}");
                 }
             }
-            StmtKind::While { cond, body, step, inv } => {
-                if inv.is_empty() {
+            StmtKind::While { cond, body, step, inv, dec } => {
+                if inv.is_empty() && dec.is_empty() {
                     let line = format!("while {} {{", self.expr(cond));
                     self.line(&line);
                 } else {
@@ -176,6 +180,10 @@ impl<'a> Printer<'a> {
                     self.indent += 2;
                     for i in inv {
                         let line = format!("invariant {}", self.expr(i));
+                        self.line(&line);
+                    }
+                    if !dec.is_empty() {
+                        let line = format!("decreases {}", dec.iter().map(|d| self.expr(d)).collect::<Vec<_>>().join(", "));
                         self.line(&line);
                     }
                     self.indent -= 2;

@@ -4,7 +4,10 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 mod analyze;
+mod challenge;
 mod diff;
+mod mutate;
+mod strict;
 use zoni_core::{SourceFile, Ty};
 use zoni_interp::{Interpreter, Value};
 
@@ -57,6 +60,13 @@ enum Cmd {
         /// Also compare a proved Rattle build (Bazel; slow the first time).
         #[arg(long)]
         rattle_proved: bool,
+        /// Also build the Node-API addon (`--target node`) and compare it
+        /// loaded in Node.
+        #[arg(long)]
+        addon: bool,
+        /// Also compare the addon loaded in Bun (needs `bun`).
+        #[arg(long)]
+        addon_bun: bool,
     },
     /// Check effect and resource budgets, and print the evidence report.
     Verify {
@@ -112,6 +122,27 @@ enum Cmd {
         /// lowering are compiled without the checks the proof covers.
         #[arg(long)]
         no_trap_proofs: bool,
+        /// Fail (and remove the executable) unless every guarantee the
+        /// source requests is established: `requires`/`ensures` proved,
+        /// `panics never`, declared effects and allocation budgets, and with
+        /// `--backend rattle --proved` every contract clause proved about the
+        /// compiled code. Unproved, refuted, unsupported, vacuous and
+        /// weakened obligations all fail.
+        #[arg(long)]
+        strict: bool,
+        /// Write the build's evidence (JSON): per function, partial
+        /// correctness, termination, trap freedom, memory safety and the
+        /// contract about the compiled code, each with what established it,
+        /// plus the source and executable hashes and the trusted base.
+        #[arg(long)]
+        evidence: Option<PathBuf>,
+        /// `exe` (an executable) or `node` (with `--backend c`: a Node-API
+        /// addon that Node and Bun load with `require`, written to `-o`
+        /// exactly as given, by default FILE with the extension `.node`;
+        /// plus TypeScript declarations next to it with the extension
+        /// `.d.ts`, which never replace a `.d.ts` that zoni did not write).
+        #[arg(long, default_value = "exe")]
+        target: String,
     },
     /// Prove contracts and trap freedom with Z3 (`$ZONI_Z3` or `z3` on PATH).
     ///
@@ -170,6 +201,36 @@ enum Cmd {
         include_node_modules: bool,
         #[arg(long)]
         include_dts: bool,
+    },
+    /// Challenge the specifications: plant deliberate mistakes (mutants) in
+    /// each function that has a contract or a declared budget, and report
+    /// which ones every proof obligation of the original contract still
+    /// accepts (needs z3).
+    ///
+    /// A mutant is killed when `zoni prove` (or a `zoni verify` budget)
+    /// rejects it. One that is still proved and behaves differently from the
+    /// original on some input is a specification gap. One that no generated
+    /// input tells apart is reported as possibly equivalent. Exits 1 when a
+    /// mutant survives.
+    Challenge {
+        file: PathBuf,
+        /// Only this function.
+        #[arg(long)]
+        function: Option<String>,
+        #[arg(long)]
+        json: bool,
+        /// At most this many mutants per function (chosen round-robin over
+        /// the mutant families, deterministically).
+        #[arg(long, default_value_t = 100)]
+        max_mutants: usize,
+        /// Inputs per function for telling a surviving mutant from the original.
+        #[arg(long, default_value_t = 400)]
+        cases: usize,
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        /// Solver timeout per obligation, in milliseconds.
+        #[arg(long, default_value_t = 10000)]
+        timeout: u32,
     },
     /// Run a native function in the reference interpreter.
     ///
@@ -246,34 +307,8 @@ fn real_main() -> ExitCode {
             if out.has_errors() {
                 return ExitCode::FAILURE;
             }
-            let fx = zoni_verify::effects::analyze(&out.module);
-            let mut diags = zoni_verify::effects::check(&out.module, &fx, &src);
-            let (proofs, proof_diags) = prove_summaries(&out.module);
-            diags.extend(proof_diags);
-            // Trap sites the solver proved unreachable discharge `panic`
-            // effect and `panics never` violations.
-            let safe: Vec<&str> = proofs.iter().filter(|p| p.no_traps == Some(true)).map(|p| p.name.as_str()).collect();
-            diags.retain(|d| {
-                let f = d.message.split('`').nth(1).unwrap_or("");
-                let panic_claim = d.code == "ZV0103" || (d.code == "ZV0101" && d.message.contains("`panic`"));
-                !(panic_claim && safe.contains(&f))
-            });
+            let VerifyOut { ev, diags, .. } = verify_module(&src, &out.module, prove_options_interactive());
             report(&src, &diags, json);
-            let violations: Vec<String> = diags
-                .iter()
-                .filter_map(|d| {
-                    let f = d.message.split('`').nth(1)?;
-                    let what = match d.code {
-                        "ZV0101" => "effects",
-                        "ZV0102" => "allocations",
-                        "ZV0103" => "panics",
-                        _ => return None,
-                    };
-                    Some(format!("{f}:{what}"))
-                })
-                .collect();
-            let (_, lowering) = zoni_codegen::numbers::lower_numbers(&out.module);
-            let ev = zoni_verify::report::build_with(&out.module, &fx, &lowering, &violations, &proofs);
             if json {
                 println!("{}", zoni_verify::report::to_json(&ev));
             } else {
@@ -299,28 +334,80 @@ fn real_main() -> ExitCode {
             }
             if violated || diags.iter().any(|d| d.is_error()) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
-        Cmd::Build { file, output, no_lower, emit_c, cc, opt, backend, proved, no_trap_proofs } => {
+        Cmd::Build { file, output, no_lower, emit_c, cc, opt, backend, proved, no_trap_proofs, strict, evidence, target } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
-            let output = output.unwrap_or_else(|| file.with_extension(""));
+            let node = match (target.as_str(), backend.as_str()) {
+                ("exe", _) => false,
+                ("node", "c") => true,
+                ("node", _) => {
+                    eprintln!("error: `--target node` needs `--backend c`");
+                    return ExitCode::from(2);
+                }
+                (other, _) => {
+                    eprintln!("error: unknown target `{other}` (exe, node)");
+                    return ExitCode::from(2);
+                }
+            };
+            let output = output.unwrap_or_else(|| if node { file.with_extension("node") } else { file.with_extension("") });
+            let trap_proofs = !no_trap_proofs && !no_lower;
+            let mut info = strict::Built::default();
             let built = match backend.as_str() {
-                "c" => build_native(&src, !no_lower, &output, emit_c, &cc, &opt, !no_trap_proofs && !no_lower),
+                "c" if node => build_addon(&src, !no_lower, &output, emit_c, &cc, &opt, trap_proofs).map(|t| info.trap_free = Some(t)),
+                "c" => build_native(&src, !no_lower, &output, emit_c, &cc, &opt, trap_proofs).map(|t| info.trap_free = Some(t)),
                 "rust" => build_rust(&src, !no_lower, &output, emit_c),
-                "rattle" if proved => build_rattle_proved(&src, !no_lower, &output, false),
+                "rattle" if proved => build_rattle_proved(&src, !no_lower, &output, false).map(|o| info.rattle = Some(o)),
                 "rattle" => emit_rattle(&src, !no_lower, &output.with_extension("rt"), &output),
                 other => Err(format!("error: unknown backend `{other}` (c, rust, rattle)")),
             };
-            match built {
-                Ok(()) => {
-                    eprintln!("built {}", output.display());
-                    ExitCode::SUCCESS
+            if let Err(e) = built {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+            if strict || evidence.is_some() {
+                let out = frontend(&src);
+                let v = verify_module(&src, &out.module, prove_options_build());
+                let settings = strict::Settings { backend: &backend, proved, lowered: !no_lower, trap_proofs: trap_proofs && backend == "c", output: &output, strict, cc: &cc, target: &target };
+                let (mut doc, failures) = strict::assemble(&src, &file, &out.module, &v, &info, &settings);
+                // A failed strict build leaves nothing behind that could be
+                // mistaken for its output: not the executable or addon, not
+                // the C, not the addon's declarations (which this build wrote).
+                let failed = strict && !failures.is_empty();
+                if failed {
+                    let _ = std::fs::remove_file(&output);
+                    let _ = std::fs::remove_file(output.with_extension("c"));
+                    if node {
+                        let _ = std::fs::remove_file(output.with_extension("d.ts"));
+                    }
+                    doc["output"]["removed"] = serde_json::json!(true);
                 }
-                Err(e) => {
-                    eprintln!("{e}");
-                    ExitCode::FAILURE
+                if let Some(p) = &evidence {
+                    if let Err(e) = std::fs::write(p, serde_json::to_string_pretty(&doc).unwrap() + "\n") {
+                        eprintln!("error: cannot write {}: {e}", p.display());
+                        if strict {
+                            let _ = std::fs::remove_file(&output);
+                            if node {
+                                let _ = std::fs::remove_file(output.with_extension("d.ts"));
+                            }
+                        }
+                        return ExitCode::from(2);
+                    }
+                    eprintln!("wrote the build's evidence to {}", p.display());
+                }
+                if failed {
+                    eprintln!("error: strict build failed: {} requested guarantee(s) not established", failures.len());
+                    for f in &failures {
+                        eprintln!("  {f}");
+                    }
+                    return ExitCode::FAILURE;
+                }
+                if strict {
+                    eprintln!("strict: every requested guarantee is established");
                 }
             }
+            eprintln!("built {}", output.display());
+            ExitCode::SUCCESS
         }
-        Cmd::Diff { file, cases, seed, no_node, native, rust, rattle, rattle_proved } => {
+        Cmd::Diff { file, cases, seed, no_node, native, rust, rattle, rattle_proved, addon, addon_bun } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
             let out = frontend(&src);
             report(&src, &out.diagnostics, false);
@@ -356,6 +443,19 @@ fn real_main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 engines.push(Box::new(diff::Process { label: "native".into(), program: exe, args: vec![] }));
+            }
+            if addon || addon_bun {
+                let lib = tmp.join("addon.node");
+                let _ = std::fs::create_dir_all(&tmp);
+                if let Err(e) = build_addon(&src, true, &lib, false, "clang", "-O2", true) {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+                for (on, host) in [(addon, "node"), (addon_bun, "bun")] {
+                    if on {
+                        engines.push(Box::new(diff::addon_engine(host, &lib, &lib.with_extension("d.ts"))));
+                    }
+                }
             }
             if rust {
                 let exe = tmp.join("rust");
@@ -472,7 +572,7 @@ fn real_main() -> ExitCode {
             if let Some(p) = &smt {
                 let _ = std::fs::remove_file(p);
             }
-            let opts = zoni_prove::Options { z3, timeout_ms: timeout, inline_depth: 4, dump: smt, stop_at_failure: false };
+            let opts = zoni_prove::Options { z3, timeout_ms: timeout, inline_depth: 4, dump: smt, stop_at_failure: false, rlimit: 0, early_exit: None };
             let mut ok = true;
             for (i, f) in out.module.functions.iter().enumerate() {
                 if function.as_ref().is_some_and(|n| n != &f.name) {
@@ -490,6 +590,32 @@ fn real_main() -> ExitCode {
         }
         Cmd::Analyze { paths, json, functions, build, cc, prove, timeout, include_tests, include_node_modules, include_dts } => {
             analyze::run(analyze::Options { paths, json, functions, build, cc, prove, timeout, include_tests, include_node_modules, include_dts })
+        }
+        Cmd::Challenge { file, function, json, max_mutants, cases, seed, timeout } => {
+            let Some(src) = load(&file) else { return ExitCode::from(2) };
+            let out = frontend(&src);
+            report(&src, &out.diagnostics, json);
+            if out.has_errors() {
+                return ExitCode::FAILURE;
+            }
+            let Some(z3) = zoni_prove::z3::find() else {
+                eprintln!("error: z3 not found; install it or set ZONI_Z3 to its path");
+                return ExitCode::from(2);
+            };
+            if let Some(n) = &function {
+                if out.module.function(n).is_none() {
+                    eprintln!("error: no native function named `{n}`");
+                    return ExitCode::from(2);
+                }
+            }
+            let opts = challenge::Options { z3, timeout_ms: timeout, max_mutants, cases, seed, function };
+            let reports = challenge::challenge(&src, &out.module, &opts);
+            if json {
+                println!("{}", challenge::to_json(&src.name, &reports));
+            } else {
+                print!("{}", challenge::render(&reports));
+            }
+            if reports.iter().any(|r| r.survived() > 0) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
         Cmd::Run { file, contracts, function, args } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
@@ -544,6 +670,10 @@ impl Drop for RemoveOnDrop {
 }
 
 /// TypeScript -> Core -> (lowered) Core -> C -> executable.
+/// Z3's resource budget per obligation when a build decides which checks to
+/// omit.
+const BUILD_RLIMIT: u64 = 10_000_000;
+
 /// Functions Z3 proves free of every trap the C backend checks for, in the
 /// module the backend compiles. A function qualifies when every obligation
 /// of its proof is proved (traps, loop invariants, its own `ensures`, and
@@ -553,18 +683,45 @@ impl Drop for RemoveOnDrop {
 fn proved_trap_free(module: &zoni_core::Module) -> std::collections::BTreeSet<u32> {
     let mut out = std::collections::BTreeSet::new();
     let Some(z3) = zoni_prove::z3::find() else { return out };
-    let opts = zoni_prove::Options { z3, timeout_ms: 2000, inline_depth: 4, dump: None, stop_at_failure: true };
+    // The resource budget decides; the timeout is only a backstop well above
+    // it, so a loaded machine proves the same functions as an idle one.
+    let opts = zoni_prove::Options { z3, timeout_ms: 30_000, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: BUILD_RLIMIT, early_exit: None };
     let proofs = zoni_prove::prove_module(module, &opts);
+    if std::env::var_os("ZONI_DEBUG_TRAPS").is_some() {
+        for (i, p) in proofs.iter().enumerate() {
+            let bad: Vec<String> = p.obligations.iter().filter(|o| !matches!(o.status, zoni_prove::Status::Proved)).map(|o| format!("{:?}", o.kind)).collect();
+            eprintln!("traps: `{}` all_proved={} unsupported={:?} assumed={:?} failing={bad:?}", module.functions[i].name, p.all_proved(), p.unsupported, p.assumed);
+        }
+    }
+    // A proof under a `requires` covers only the calls that meet it. An
+    // exported function can be called with anything, so it qualifies only
+    // without one; an internal function only if every function that calls
+    // it qualifies (each proved the `requires` at its calls).
     for (i, p) in proofs.iter().enumerate() {
-        if p.all_proved() && module.functions[i].contract.requires.is_empty() {
+        let f = &module.functions[i];
+        if p.proved_except_termination() && (f.contract.requires.is_empty() || !f.exported) {
             out.insert(i as u32);
         }
     }
-    // Drop functions whose proof assumed an unqualified callee's contract.
+    let mut callers: Vec<std::collections::BTreeSet<u32>> = vec![Default::default(); module.functions.len()];
+    for (i, f) in module.functions.iter().enumerate() {
+        zoni_core::ir::walk_block_exprs(&f.body, &mut |e| {
+            if let zoni_core::ir::ExprKind::Call(g, _) = &e.kind {
+                callers[*g as usize].insert(i as u32);
+            }
+        });
+    }
+    // Drop functions whose proof assumed an unqualified callee's contract,
+    // and functions with a `requires` called from an unqualified caller,
+    // until nothing changes.
     loop {
         let before = out.len();
         let names: std::collections::BTreeSet<&str> = out.iter().map(|&i| module.functions[i as usize].name.as_str()).collect();
-        out.retain(|&i| proofs[i as usize].assumed.iter().all(|g| names.contains(g.as_str())));
+        let snapshot = out.clone();
+        out.retain(|&i| {
+            let f = &module.functions[i as usize];
+            proofs[i as usize].assumed.iter().all(|g| names.contains(g.as_str())) && (f.contract.requires.is_empty() || callers[i as usize].iter().all(|c| snapshot.contains(c)))
+        });
         if out.len() == before {
             break;
         }
@@ -572,7 +729,9 @@ fn proved_trap_free(module: &zoni_core::Module) -> std::collections::BTreeSet<u3
     out
 }
 
-fn build_native(src: &SourceFile, lower: bool, output: &std::path::Path, emit_c: bool, cc: &str, opt: &str, trap_proofs: bool) -> Result<(), String> {
+/// Returns the functions (of the lowered module) compiled without the run-time
+/// checks their trap proof covers.
+fn build_native(src: &SourceFile, lower: bool, output: &std::path::Path, emit_c: bool, cc: &str, opt: &str, trap_proofs: bool) -> Result<Vec<String>, String> {
     let out = frontend(src);
     if out.has_errors() {
         let mut s = String::new();
@@ -606,7 +765,51 @@ fn build_native(src: &SourceFile, lower: bool, output: &std::path::Path, emit_c:
     if !status.success() {
         return Err(format!("{cc} failed with {status}"));
     }
-    Ok(())
+    Ok(trap_free.iter().map(|&i| module.functions[i as usize].name.clone()).collect())
+}
+
+/// Like `build_native`, but a Node-API addon and its TypeScript declarations.
+fn build_addon(src: &SourceFile, lower: bool, output: &std::path::Path, emit_c: bool, cc: &str, opt: &str, trap_proofs: bool) -> Result<Vec<String>, String> {
+    let module = lowered_module(src, lower)?;
+    let source = frontend(src).module;
+    let trap_free = if trap_proofs { proved_trap_free(&module) } else { Default::default() };
+    for &i in &trap_free {
+        eprintln!("`{}`: Z3 proved the lowered code free of traps; its run-time checks are omitted", module.functions[i as usize].name);
+    }
+    let a = zoni_backend_c::emit_addon(&module, &source, &trap_free).map_err(|e| format!("error: {}", e.0))?;
+    for (f, why) in &a.skipped {
+        eprintln!("warning: `{f}` is not in the addon: {why}");
+    }
+    if a.exported.is_empty() {
+        return Err("error: no exported function can cross the Node-API boundary".into());
+    }
+    // `foo.node` next to `foo.ts`: `foo.d.ts` may be the user's own.
+    let dts = output.with_extension("d.ts");
+    match std::fs::read(&dts) {
+        Ok(old) if !old.starts_with(zoni_backend_c::DTS_HEADER.as_bytes()) => {
+            return Err(format!("error: {} exists and was not generated by zoni; not overwriting it (choose another output with -o)", dts.display()));
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("cannot read {}: {e}", dts.display())),
+        _ => {}
+    }
+    let c_path = output.with_extension("c");
+    std::fs::write(&c_path, &a.c).map_err(|e| format!("cannot write {}: {e}", c_path.display()))?;
+    std::fs::write(&dts, &a.dts).map_err(|e| format!("cannot write {}: {e}", dts.display()))?;
+    let mut cmd = std::process::Command::new(cc);
+    cmd.args([opt, "-std=gnu11", "-fwrapv", "-w", "-shared", "-fPIC", "-fvisibility=hidden", "-o"]).arg(output).arg(&c_path).arg("-lm");
+    if cfg!(target_os = "macos") {
+        // Node-API symbols resolve against the host process at load time.
+        cmd.args(["-undefined", "dynamic_lookup"]);
+    }
+    let status = cmd.status().map_err(|e| format!("cannot run {cc}: {e}"))?;
+    if !emit_c {
+        let _ = std::fs::remove_file(&c_path);
+    }
+    if !status.success() {
+        return Err(format!("{cc} failed with {status}"));
+    }
+    eprintln!("exports {}; declarations in {}", a.exported.join(", "), dts.display());
+    Ok(trap_free.iter().map(|&i| module.functions[i as usize].name.clone()).collect())
 }
 
 fn lowered_module(src: &SourceFile, lower: bool) -> Result<zoni_core::Module, String> {
@@ -761,7 +964,28 @@ fn rattle_compile(rt: &std::path::Path, output: &std::path::Path) -> Result<(), 
 /// A proved build: a Bazel module (cached under ~/.cache/zoni) with the
 /// generated crate as a `rattle_binary`. Bazel proves the crate and the standard
 /// library (cached after the first build) and compiles at O3.
-fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, quiet: bool) -> Result<(), String> {
+/// What a proved Rattle build established about one function's contract.
+pub(crate) struct RattleOutcome {
+    /// The lowered function.
+    pub name: String,
+    /// Clauses stated to Rattle, and how many state a Core `ensures`.
+    pub stated: usize,
+    pub from_core: usize,
+    /// Core `ensures` clauses with no Rattle translation, or no exact
+    /// restatement after number lowering.
+    pub untranslated: usize,
+    pub unrestated: usize,
+    /// Why nothing was stated, if so.
+    pub why_none: Option<String>,
+    /// Rattle proved every stated clause (else they were left out).
+    pub proved: bool,
+    pub rejected: bool,
+    /// Left out after a build error that named no function (the build was
+    /// retried first): not a verdict about this contract.
+    pub unexplained: bool,
+}
+
+fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, quiet: bool) -> Result<Vec<RattleOutcome>, String> {
     let module = lowered_module(src, lower)?;
     let root = std::env::var_os("ZONI_RATTLE").map(std::path::PathBuf::from).ok_or("set ZONI_RATTLE to a bootstrapped Rattle checkout")?;
     let root = std::fs::canonicalize(&root).map_err(|e| format!("{}: {e}", root.display()))?;
@@ -808,6 +1032,10 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
     // Functions left out because Rattle rejected (not just failed to prove)
     // what was stated.
     let mut rejected = std::collections::BTreeSet::new();
+    // Left out after an error that named no function, which may come from
+    // Bazel or the machine rather than from the contracts.
+    let mut unexplained = std::collections::BTreeSet::new();
+    let mut retried = false;
     let (rt, invariants) = loop {
         let (rt, invariants) = zoni_backend_rattle::emit_proved(&module, &skip, &no_invariants).map_err(|e| format!("error: {}", e.0))?;
         // Bazel builds every source and proof file in the module, so only
@@ -867,15 +1095,31 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
             rejected.insert(f.clone());
             skip.insert(f);
         }
+        if progress {
+            // A new build: a later unexplained error gets its own retry.
+            retried = false;
+        }
         if !progress {
-            // An error that points nowhere useful: build once more with no
-            // contracts at all.
+            // An error that points nowhere useful may be transient (a busy
+            // machine, the Bazel server): build the same thing once more
+            // before giving anything up.
+            if !retried {
+                retried = true;
+                continue;
+            }
+            retried = false;
+            // Still failing: build once more with no contracts at all, and
+            // say so, with the error.
             let open: Vec<String> = open.iter().map(|f| f.name.clone()).collect();
             if open.is_empty() {
                 eprint!("{err}");
                 return Err(format!("the proved Rattle build failed (see above; the crate is {})", dir.join("src/main.rt").display()));
             }
-            rejected.extend(open.iter().cloned());
+            eprintln!("warning: the proved Rattle build failed twice with an error that names no function; building without the contracts of {}:", open.join(", "));
+            for l in err.lines().filter(|l| !l.trim().is_empty()).take(8) {
+                eprintln!("  | {l}");
+            }
+            unexplained.extend(open.iter().cloned());
             skip.extend(open);
         }
     };
@@ -885,9 +1129,24 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
             return Err(format!("{} changed during the build; build again", dir.join(name).display()));
         }
     }
-    if !quiet {
+    let mut outcomes = vec![];
+    {
         for f in module.functions.iter().filter(|f| !f.contract.ensures.is_empty() || f.contract.unrestated > 0 || !zoni_backend_rattle::contract_clauses(&module, f).is_empty()) {
             let t = zoni_backend_rattle::contract(&module, f);
+            outcomes.push(RattleOutcome {
+                name: f.name.clone(),
+                stated: t.clauses.len(),
+                from_core: t.from_core,
+                untranslated: t.untranslated,
+                unrestated: t.unrestated,
+                why_none: t.why_none.clone(),
+                proved: !t.clauses.is_empty() && !skip.contains(&f.name),
+                rejected: rejected.contains(&f.name),
+                unexplained: unexplained.contains(&f.name),
+            });
+            if quiet {
+                continue;
+            }
             if t.clauses.is_empty() {
                 eprintln!("  `{}`: contract not stated to Rattle: {}", f.name, t.why_none.unwrap_or_default());
                 continue;
@@ -912,7 +1171,13 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
                 rest += &format!("; {} clause(s) have no exact integer restatement after number lowering", t.unrestated);
             }
             if skip.contains(&f.name) {
-                let why = if rejected.contains(&f.name) { "Rattle rejected what was stated" } else { "Rattle could not prove all of them" };
+                let why = if unexplained.contains(&f.name) {
+                    "the Rattle build failed with an error that names no function (see the warning)"
+                } else if rejected.contains(&f.name) {
+                    "Rattle rejected what was stated"
+                } else {
+                    "Rattle could not prove all of them"
+                };
                 eprintln!("  `{}`: {what} left out, since {why} (`zoni prove` checks the contract on Core){rest}", f.name);
             } else {
                 eprintln!("  `{}`: Rattle proved {what} about the compiled code, for every call that returns{rest}", f.name);
@@ -923,7 +1188,8 @@ fn build_rattle_proved(src: &SourceFile, lower: bool, output: &std::path::Path, 
     let _ = std::fs::remove_file(output);
     std::fs::copy(&built, output).map_err(|e| format!("cannot copy {}: {e}", built.display()))?;
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
+    std::fs::set_permissions(output, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    Ok(outcomes)
 }
 
 /// Delete every file under `dir` except `keep`.
@@ -950,15 +1216,83 @@ fn build_rattle(src: &SourceFile, output: &std::path::Path) -> Result<(), String
     r
 }
 
-/// Run the prover when Z3 is available and summarise per function.
-fn prove_summaries(m: &zoni_core::Module) -> (Vec<zoni_verify::report::ProofSummary>, Vec<zoni_core::Diagnostic>) {
-    let Some(z3) = zoni_prove::z3::find() else { return (vec![], vec![]) };
-    let opts = zoni_prove::Options { z3, timeout_ms: 10000, inline_depth: 4, dump: None, stop_at_failure: false };
-    let proofs = zoni_prove::prove_module(m, &opts);
+/// What `zoni verify` establishes about a module (also the basis of a
+/// build's evidence).
+pub(crate) struct VerifyOut {
+    pub ev: Vec<zoni_verify::report::FunctionEvidence>,
+    pub diags: Vec<zoni_core::Diagnostic>,
+    /// The Core proofs (empty without Z3).
+    pub proofs: Vec<zoni_prove::FnProof>,
+}
+
+/// Prover settings for `zoni verify` and `zoni prove`: a wall-clock limit.
+fn prove_options_interactive() -> Option<zoni_prove::Options> {
+    let z3 = zoni_prove::z3::find()?;
+    Some(zoni_prove::Options { z3, timeout_ms: 10000, inline_depth: 4, dump: None, stop_at_failure: false, rlimit: 0, early_exit: None })
+}
+
+/// Z3's resource budget per obligation when a strict build proves the
+/// contracts (deterministic, so the same source gives the same verdict on
+/// any machine load).
+const STRICT_RLIMIT: u64 = 50_000_000;
+
+/// Prover settings for builds that record evidence: a fixed resource
+/// budget, with the timeout only as a backstop.
+fn prove_options_build() -> Option<zoni_prove::Options> {
+    let z3 = zoni_prove::z3::find()?;
+    Some(zoni_prove::Options { z3, timeout_ms: 120_000, inline_depth: 4, dump: None, stop_at_failure: false, rlimit: STRICT_RLIMIT, early_exit: None })
+}
+
+pub(crate) fn verify_module(src: &SourceFile, m: &zoni_core::Module, opts: Option<zoni_prove::Options>) -> VerifyOut {
+    let fx = zoni_verify::effects::analyze(m);
+    let mut diags = zoni_verify::effects::check(m, &fx, src);
+    let (summaries, proof_diags, proofs) = match opts {
+        Some(o) => prove_details(m, &o),
+        None => (vec![], vec![], vec![]),
+    };
+    diags.extend(proof_diags);
+    // Trap sites the solver proved unreachable discharge `panic` effect and
+    // `panics never` violations.
+    let safe: Vec<&str> = summaries.iter().filter(|p| p.no_traps == Some(true)).map(|p| p.name.as_str()).collect();
+    diags.retain(|d| {
+        let f = d.message.split('`').nth(1).unwrap_or("");
+        let panic_claim = d.code == "ZV0103" || (d.code == "ZV0101" && d.message.contains("`panic`"));
+        !(panic_claim && safe.contains(&f))
+    });
+    let violations: Vec<String> = diags
+        .iter()
+        .filter_map(|d| {
+            let f = d.message.split('`').nth(1)?;
+            let what = match d.code {
+                "ZV0101" => "effects",
+                "ZV0102" => "allocations",
+                "ZV0103" => "panics",
+                _ => return None,
+            };
+            Some(format!("{f}:{what}"))
+        })
+        .collect();
+    let (_, lowering) = zoni_codegen::numbers::lower_numbers(m);
+    let ev = zoni_verify::report::build_with(m, &fx, &lowering, &violations, &summaries);
+    VerifyOut { ev, diags, proofs }
+}
+
+/// Run the prover and summarise per function, with its diagnostics.
+fn prove_details(m: &zoni_core::Module, opts: &zoni_prove::Options) -> (Vec<zoni_verify::report::ProofSummary>, Vec<zoni_core::Diagnostic>, Vec<zoni_prove::FnProof>) {
+    let proofs = zoni_prove::prove_module(m, opts);
     // No trap is reachable from `f` if its own obligations (including
     // inlined callees) are proved and every callee is trap-free too.
+    // A proof assumes the contracts of the callees it does not inline, so
+    // it only counts when those contracts are established; and no proof
+    // covers the call-depth limit, which recursion can reach.
     let n = m.functions.len();
-    let mut safe: Vec<bool> = proofs.iter().map(|p| p.traps_proved() && !p.vacuous).collect();
+    let established = strict::contracts_established(m, &proofs);
+    let depth = zoni_verify::effects::depth_can_trap(m);
+    let mut safe: Vec<bool> = proofs
+        .iter()
+        .enumerate()
+        .map(|(i, p)| p.traps_proved() && !p.vacuous && !depth[i] && p.assumed.iter().all(|g| established.get(g).copied().unwrap_or(false)))
+        .collect();
     loop {
         let mut changed = false;
         for i in 0..n {
@@ -1014,7 +1348,7 @@ fn prove_summaries(m: &zoni_core::Module) -> (Vec<zoni_verify::report::ProofSumm
         .iter()
         .zip(safe)
         .map(|(p, safe)| {
-            let contract: Vec<_> = p.obligations.iter().filter(|o| !o.kind.is_trap()).collect();
+            let contract: Vec<_> = p.obligations.iter().filter(|o| o.kind.is_contract()).collect();
             zoni_verify::report::ProofSummary {
                 name: p.name.clone(),
                 no_traps: if p.unsupported.is_some() { None } else { Some(safe) },
@@ -1026,7 +1360,7 @@ fn prove_summaries(m: &zoni_core::Module) -> (Vec<zoni_verify::report::ProofSumm
             }
         })
         .collect();
-    (sums, diags)
+    (sums, diags, proofs)
 }
 
 fn loc(src: &SourceFile, span: zoni_core::Span) -> String {
@@ -1051,6 +1385,7 @@ fn prove_text(src: &SourceFile, p: &zoni_prove::FnProof) -> String {
             // well-definedness obligations is not proved.
             Status::Proved if undefined_somewhere(p, o) => ("proved ", "\n           only where the clause is defined: a well-definedness obligation for it is not proved".to_string()),
             Status::Proved => ("proved ", String::new()),
+            Status::Unknown if zoni_prove::opaque_kind(&o.kind) => ("UNKNOWN", " not encoded".to_string()),
             Status::Unknown => ("UNKNOWN", " solver gave up".to_string()),
             Status::Refuted { args, replay } => {
                 let at = replay.at.map(|s| format!(" (line {})", src.line_col(s.lo).0)).unwrap_or_default();
@@ -1178,7 +1513,7 @@ pub fn parse_arg(t: &Ty, a: &str) -> Result<Value, String> {
     }
 }
 
-fn decode_hex(h: &str) -> Option<Vec<u8>> {
+pub fn decode_hex(h: &str) -> Option<Vec<u8>> {
     let h: String = h.chars().filter(|c| !c.is_whitespace() && *c != '_').collect();
     if h.len() % 2 != 0 {
         return None;

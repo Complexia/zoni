@@ -330,7 +330,146 @@ type Observations = Vec<(FnId, usize, Option<Range>)>;
 /// iterated until the assumed facts equal the observed ones; if that does
 /// not happen within a few rounds, nothing is specialized.
 pub fn lower_numbers(m: &Module) -> (Module, Report) {
-    let m = &clone_internal_entries(m);
+    let internal = clone_internal_entries(m);
+    let (guarded, gids) = guard_exported_entries(&internal);
+    let (mut out, report, facts) = lower_fixpoint(&guarded, &gids);
+    // A guarded clone none of whose parameters could be specialized, or
+    // whose lowered code is the entry's own, only costs the guard: lower
+    // without it.
+    let useful = |g: FnId, entry: FnId| {
+        facts.get(&g).is_some_and(|v| v.iter().any(|x| x.is_some()))
+            && format!("{:?}", out.functions[g as usize].body) != format!("{:?}", &out.functions[entry as usize].body[1..])
+    };
+    if gids.iter().any(|&(g, e)| !useful(g, e)) {
+        let keep: BTreeSet<FnId> = gids.iter().filter(|&&(g, e)| useful(g, e)).map(|(_, f)| *f).collect();
+        let (guarded, gids) = guard_exported_entries_only(&internal, &keep);
+        let (mut out, report, _) = lower_fixpoint(&guarded, &gids);
+        state_guard_ranges(&mut out, &gids);
+        return (out, report);
+    }
+    state_guard_ranges(&mut out, &gids);
+    (out, report)
+}
+
+/// Give each guarded clone a `requires` for the range its guard
+/// establishes, over the clone's lowered parameter types, so a proof of the
+/// clone covers exactly the calls the guard lets through (and Z3 checks it
+/// at the one call, in the entry). Added after lowering: the `requires` is
+/// about the clone, not a restatement of the source contract, which covers
+/// every double.
+fn state_guard_ranges(m: &mut Module, gids: &[(FnId, FnId)]) {
+    for &(g, entry) in gids {
+        // The guard covers the entry's `f64` parameters only.
+        let guarded: Vec<bool> = m.functions[entry as usize].param_tys().iter().map(|t| *t == Ty::F64).collect();
+        let f = &mut m.functions[g as usize];
+        let span = f.span;
+        for k in (0..f.params.len()).filter(|&k| guarded[k]) {
+            let p = f.params[k];
+            let ty = f.locals[p as usize].ty.clone();
+            let bound = |v: i128| match ty {
+                Ty::F64 => Some(Expr::new(ExprKind::Lit(Lit::F64(v as f64)), Ty::F64, span)),
+                Ty::Int(it) => Some(Expr::lit_int(v, it, span)),
+                _ => None,
+            };
+            let (Some(lo), Some(hi)) = (bound(GUARD_RANGE.lo), bound(GUARD_RANGE.hi)) else { continue };
+            let x = || Expr::var(p, ty.clone(), span);
+            let ge = Expr::binary(BinOp::Ge, x(), lo, Ty::Bool, span);
+            let le = Expr::binary(BinOp::Le, x(), hi, Ty::Bool, span);
+            f.contract.requires.push(Expr::binary(BinOp::And, ge, le, Ty::Bool, span));
+        }
+    }
+}
+
+/// The range of integers a guarded entry passes to its integer clone.
+const GUARD_RANGE: Range = Range { lo: -PLATFORM_MAX_LEN, hi: PLATFORM_MAX_LEN };
+
+/// Exported functions with `f64` value parameters get a clone
+/// (`name.guarded`) whose parameters are specialized to exact integers, and
+/// the entry first tests its arguments at run time:
+///
+/// ```text
+/// if (each f64 argument is an integer in GUARD_RANGE and not -0) {
+///     return name.guarded(args)
+/// }
+/// ...the original body...
+/// ```
+///
+/// On those arguments the integer code computes exactly what the double code
+/// would (that is what specialization already relies on for internal
+/// calls), and every other argument takes the original path, so behavior
+/// is unchanged for every input. Returns the clones' and entries' ids.
+fn guard_exported_entries(m: &Module) -> (Module, Vec<(FnId, FnId)>) {
+    let all: BTreeSet<FnId> = (0..m.functions.len() as FnId).collect();
+    guard_exported_entries_only(m, &all)
+}
+
+fn guard_exported_entries_only(m: &Module, only: &BTreeSet<FnId>) -> (Module, Vec<(FnId, FnId)>) {
+    let mut out = m.clone();
+    let mut ids = vec![];
+    for (i, f) in m.functions.iter().enumerate() {
+        let fid = i as FnId;
+        let f64_params: Vec<usize> = f.param_tys().iter().enumerate().filter(|(_, t)| **t == Ty::F64).map(|(k, _)| k).collect();
+        // The guarded call adds a frame, which moves the call depth limit's
+        // trap, so only functions whose calls provably stay far below it.
+        let shallow = call_chain(m, fid).is_some_and(|d| d < GUARD_MAX_CHAIN);
+        // Not for functions with a contract: a prover of the compiled code
+        // (Rattle) would have to follow the guard's floating-point test to
+        // the copy's `requires`, and the entry's proved contract would be
+        // lost.
+        let contracted = !f.contract.requires.is_empty() || !f.contract.ensures.is_empty();
+        if !f.exported || f64_params.is_empty() || !only.contains(&fid) || !shallow || contracted || f.modes.iter().any(|md| *md != ParamMode::Value) {
+            continue;
+        }
+        let gid = out.functions.len() as FnId;
+        let span = f.span;
+        let num = |v: f64| Expr::new(ExprKind::Lit(Lit::F64(v)), Ty::F64, span);
+        let and = |a: Expr, b: Expr| Expr::binary(BinOp::And, a, b, Ty::Bool, span);
+        let mut c = f.clone();
+        c.name = format!("{}.guarded", f.name);
+        c.exported = false;
+        out.functions.push(c);
+        let mut guard: Option<Expr> = None;
+        for &k in &f64_params {
+            let p = f.params[k];
+            let x = || Expr::var(p, Ty::F64, span);
+            let integral = Expr::binary(BinOp::Eq, x(), Expr::intrinsic(Intrinsic::F64Trunc, vec![x()], Ty::F64, span), Ty::Bool, span);
+            let lo = Expr::binary(BinOp::Ge, x(), num(GUARD_RANGE.lo as f64), Ty::Bool, span);
+            let hi = Expr::binary(BinOp::Le, x(), num(GUARD_RANGE.hi as f64), Ty::Bool, span);
+            // Not -0: zero, or 1/x positive (1/-0 is -Infinity).
+            let not_zero = Expr::binary(BinOp::Ne, x(), num(0.0), Ty::Bool, span);
+            let pos_zero = Expr::binary(BinOp::Gt, Expr::binary(BinOp::Div, num(1.0), x(), Ty::F64, span), num(0.0), Ty::Bool, span);
+            let not_neg_zero = Expr::binary(BinOp::Or, not_zero, pos_zero, Ty::Bool, span);
+            let g = and(and(and(integral, lo), hi), not_neg_zero);
+            guard = Some(match guard {
+                None => g,
+                Some(acc) => and(acc, g),
+            });
+        }
+        let args: Vec<Expr> = f.params.iter().map(|&p| Expr::var(p, f.locals[p as usize].ty.clone(), span)).collect();
+        let call = Expr::new(ExprKind::Call(gid, args), f.ret.clone(), span);
+        let then_ = if f.ret == Ty::Unit {
+            vec![Stmt { kind: StmtKind::Expr(call), span }, Stmt { kind: StmtKind::Return(None), span }]
+        } else {
+            vec![Stmt { kind: StmtKind::Return(Some(call)), span }]
+        };
+        let mut body = vec![Stmt { kind: StmtKind::If { cond: guard.unwrap(), then_, else_: vec![] }, span }];
+        body.extend(f.body.iter().cloned());
+        out.functions[i].body = body;
+        ids.push((gid, fid));
+    }
+    (out, ids)
+}
+
+/// The specialization fixpoint. Guarded clones' facts are fixed by their
+/// guard (except parameters the body reassigns with non-integers).
+fn lower_fixpoint(m: &Module, guarded: &[(FnId, FnId)]) -> (Module, Report, ParamFacts) {
+    let fixed = |rejected: &BTreeSet<(FnId, usize)>, facts: &mut ParamFacts| {
+        for &(g, _) in guarded {
+            let f = &m.functions[g as usize];
+            let v: Vec<Option<Range>> = f.param_tys().iter().enumerate().map(|(i, t)| (*t == Ty::F64 && !rejected.contains(&(g, i))).then_some(GUARD_RANGE)).collect();
+            facts.insert(g, v);
+        }
+    };
     // Start optimistic (every internal f64 parameter is an exact integer)
     // and iterate to a fixpoint where the assumed facts equal the facts
     // observed at every call site. Such a fixpoint is sound by induction on
@@ -350,19 +489,29 @@ pub fn lower_numbers(m: &Module) -> (Module, Report) {
             facts.insert(fid as FnId, v);
         }
     }
+    fixed(&BTreeSet::new(), &mut facts);
+    // Parameters rejected in any round stay rejected. Otherwise a guarded
+    // parameter rejected in one round gets its fixed facts back in the
+    // next, and the iteration flips between the two until it gives up.
+    let mut rejected_ever: BTreeSet<(FnId, usize)> = BTreeSet::new();
     for _ in 0..8 {
         let (out, report, obs, rejected) = lower_with(m, &facts);
-        let next = derive_facts(m, &obs, &rejected);
+        rejected_ever.extend(rejected);
+        let rejected = rejected_ever.clone();
+        let mut next = derive_facts(m, &obs, &rejected);
+        fixed(&rejected, &mut next);
         if std::env::var_os("ZONI_DEBUG_NUMBERS").is_some() {
             eprintln!("numbers: assumed {facts:?}\n         observed {next:?}\n         rejected {rejected:?}");
         }
         if next == facts {
-            return (out, report);
+            return (out, report, facts);
         }
         facts = next;
     }
+    // No fixpoint: nothing is specialized, so the guards are pointless; the
+    // caller drops them when it sees no facts.
     let (out, report, _, _) = lower_with(m, &HashMap::new());
-    (out, report)
+    (out, report, HashMap::new())
 }
 
 /// Give exported functions with f64 parameters that are called from inside
@@ -401,11 +550,11 @@ fn redirect_block(b: &mut Block, map: &HashMap<FnId, FnId>) {
                 redirect_block(then_, map);
                 redirect_block(else_, map);
             }
-            StmtKind::While { cond, body, step, inv } => {
+            StmtKind::While { cond, body, step, inv, dec } => {
                 redirect_expr(cond, map);
                 redirect_block(body, map);
                 redirect_block(step, map);
-                for i in inv {
+                for i in inv.iter_mut().chain(dec.iter_mut()) {
                     redirect_expr(i, map);
                 }
             }
@@ -511,6 +660,39 @@ fn callees(m: &Module, f: FnId) -> Vec<FnId> {
         }
     });
     out
+}
+
+/// Guarded entries only for functions whose longest call chain has fewer
+/// frames than this. Every engine's call depth limit is at least 1,000
+/// (the interpreter's default), so one extra frame cannot reach it.
+const GUARD_MAX_CHAIN: usize = 256;
+
+/// The most frames a call to `f` can stack (counting `f`), or `None` when
+/// it can reach a recursive function.
+fn call_chain(m: &Module, f: FnId) -> Option<usize> {
+    fn go(m: &Module, f: FnId, memo: &mut Vec<Option<Option<usize>>>, on: &mut Vec<bool>) -> Option<usize> {
+        if on[f as usize] {
+            return None;
+        }
+        if let Some(d) = memo[f as usize] {
+            return d;
+        }
+        on[f as usize] = true;
+        let mut best = Some(1);
+        for g in callees(m, f) {
+            best = match (best, go(m, g, memo, on)) {
+                (Some(b), Some(d)) => Some(b.max(d + 1)),
+                _ => None,
+            };
+            if best.is_none() {
+                break;
+            }
+        }
+        on[f as usize] = false;
+        memo[f as usize] = Some(best);
+        best
+    }
+    go(m, f, &mut vec![None; m.functions.len()], &mut vec![false; m.functions.len()])
 }
 
 /// Can `f` reach itself through calls?
@@ -737,7 +919,7 @@ impl Lowerer<'_> {
                 let none = Expr::new(ExprKind::None, Ty::option(Ty::Bool), span);
                 let trap = Stmt { kind: StmtKind::Expr(Expr::intrinsic(Intrinsic::Unwrap, vec![none], Ty::Bool, span)), span };
                 let yes = Expr::new(ExprKind::Lit(Lit::Bool(true)), Ty::Bool, span);
-                out.push(Stmt { kind: StmtKind::While { cond: yes, body: vec![trap], step: vec![], inv: vec![] }, span });
+                out.push(Stmt { kind: StmtKind::While { cond: yes, body: vec![trap], step: vec![], inv: vec![], dec: vec![] }, span });
                 break;
             }
             let (mut ss, e2) = self.stmt(s, env);
@@ -832,7 +1014,7 @@ impl Lowerer<'_> {
                 let (eb, eo) = self.block(else_, ee);
                 (mk(StmtKind::If { cond: c, then_: tb, else_: eb }), to.join(&eo))
             }
-            StmtKind::While { cond, body, step, inv } => {
+            StmtKind::While { cond, body, step, inv, .. } => {
                 let was = self.rewriting;
                 // Fixpoint without rewriting.
                 self.rewriting = false;
@@ -871,7 +1053,10 @@ impl Lowerer<'_> {
                 if self.rewriting && !self.round1 {
                     inv.extend(self.inferred_invariants(&head, s.span));
                 }
-                (mk(StmtKind::While { cond: c, body: b2, step: s2, inv }), exit)
+                // Termination measures are not carried over: termination is
+                // proved on the source's Core (journal E29), and a measure
+                // over lowered types would need its own restatement.
+                (mk(StmtKind::While { cond: c, body: b2, step: s2, inv, dec: vec![] }), exit)
             }
             StmtKind::Break => {
                 if let Some((brk, _)) = self.loop_stack.last_mut() {
@@ -901,14 +1086,15 @@ impl Lowerer<'_> {
     }
 
     /// A node as an i64 expression of the lowered code, if it has one.
-    fn node_expr(&self, n: Node, span: Span) -> Option<Expr> {
+    /// A node as an expression of its own lowered type (no conversion).
+    fn node_native(&self, n: Node, span: Span) -> Option<Expr> {
         match n {
             Node::V(v) => {
                 let l = self.f.locals.get(v as usize)?;
                 if self.retyped.contains(&v) {
                     Some(Expr::var(v, I64, span))
                 } else if let Ty::Int(t) = l.ty {
-                    Some(widen_to_i64(Expr::var(v, Ty::Int(t), span), span))
+                    Some(Expr::var(v, Ty::Int(t), span))
                 } else {
                     None
                 }
@@ -919,19 +1105,40 @@ impl Lowerer<'_> {
                     return None;
                 }
                 let sv = Expr::var(s, l.ty.clone(), span);
-                Some(widen_to_i64(Expr::new(ExprKind::Len(Box::new(sv)), Ty::Int(IntTy::Usize), span), span))
+                Some(Expr::new(ExprKind::Len(Box::new(sv)), Ty::Int(IntTy::Usize), span))
             }
         }
+    }
+
+    /// A node as an `i64`, when the conversion is provably defined without
+    /// this analysis' own assumptions: lengths (every prover knows a slice
+    /// is shorter than 2^63), types narrower than 64 bits, and `u64` or
+    /// `usize` locals whose range bound (stated first) is below the
+    /// platform's length limit.
+    fn node_i64(&self, n: Node, head: &Env, span: Span) -> Option<Expr> {
+        let x = self.node_native(n, span)?;
+        let wide = matches!(x.ty, Ty::Int(IntTy::U64 | IntTy::Usize));
+        let ok = match n {
+            Node::Len(_) => true,
+            Node::V(v) => !wide || head.ranges.get(&v).is_some_and(|r| r.hi < PLATFORM_MAX_LEN / 2),
+        };
+        ok.then(|| widen_to_i64(x, span))
     }
 
     /// The facts of a loop-head environment as clauses over the lowered
     /// code: range bounds first (they make the differences well defined),
     /// then difference constraints not already implied by the ranges.
+    /// Clause arithmetic is mathematical, so sums cannot overflow; a clause
+    /// between two values of one type is stated in that type, with no
+    /// conversion a prover would have to show defined.
     fn inferred_invariants(&self, head: &Env, span: Span) -> Vec<Expr> {
         if !head.reachable {
             return vec![];
         }
-        let lit = |v: i128| int_lit(v, IntTy::I64, span);
+        let lit_in = |v: i128, t: &Ty| -> Option<Expr> {
+            let Ty::Int(it) = t else { return None };
+            Range::of_ty(*it).contains(v).then(|| int_lit(v, *it, span))
+        };
         let le = |a: Expr, b: Expr| Expr::binary(BinOp::Le, a, b, Ty::Bool, span);
         let mut out = vec![];
         let range_of = |n: Node| -> Option<Range> {
@@ -941,25 +1148,34 @@ impl Lowerer<'_> {
             }
         };
         for (&v, r) in &head.ranges {
-            let Some(x) = self.node_expr(Node::V(v), span) else { continue };
+            let Some(x) = self.node_native(Node::V(v), span) else { continue };
             let ty_range = match self.f.locals[v as usize].ty {
                 Ty::Int(t) if !self.retyped.contains(&v) => Range::of_ty(t),
                 _ => Range { lo: -MAX_EXACT, hi: MAX_EXACT },
             };
-            // Bounds at or past the platform's length limit come from that
-            // assumption, which other provers do not share (Rattle allows
-            // longer slices); the difference constraints carry what matters.
-            if r.lo > ty_range.lo && r.lo.abs() < PLATFORM_MAX_LEN {
-                out.push(le(lit(r.lo), x.clone()));
+            // Bounds near or past the platform's length limit (an index
+            // below a length is at most 2^47 - 2) come from that assumption,
+            // which other provers do not share (Rattle allows longer
+            // slices); the difference constraints carry what matters.
+            // Leaving a fact out is always sound.
+            let near_limit = |b: i128| b.abs() >= PLATFORM_MAX_LEN / 2;
+            if r.lo > ty_range.lo && !near_limit(r.lo) {
+                if let Some(l) = lit_in(r.lo, &x.ty) {
+                    out.push(le(l, x.clone()));
+                }
             }
-            if r.hi < ty_range.hi && r.hi.abs() < PLATFORM_MAX_LEN {
-                out.push(le(x, lit(r.hi)));
+            if r.hi < ty_range.hi && !near_limit(r.hi) {
+                if let Some(h) = lit_in(r.hi, &x.ty) {
+                    out.push(le(x, h));
+                }
             }
         }
         for (&s, &m) in &head.min_len {
             if m > 0 {
-                if let Some(x) = self.node_expr(Node::Len(s), span) {
-                    out.push(le(lit(m), x));
+                if let Some(x) = self.node_native(Node::Len(s), span) {
+                    if let Some(l) = lit_in(m, &x.ty) {
+                        out.push(le(l, x));
+                    }
                 }
             }
         }
@@ -973,15 +1189,22 @@ impl Lowerer<'_> {
             if k.abs() > MAX_EXACT {
                 continue;
             }
-            let (Some(x), Some(y)) = (self.node_expr(a, span), self.node_expr(b, span)) else { continue };
+            let (Some(xn), Some(yn)) = (self.node_native(a, span), self.node_native(b, span)) else { continue };
+            let (x, y) = if xn.ty == yn.ty {
+                (xn, yn)
+            } else {
+                let (Some(x), Some(y)) = (self.node_i64(a, head, span), self.node_i64(b, head, span)) else { continue };
+                (x, y)
+            };
+            let t = x.ty.clone();
             // a - b <= k, as a <= b + k (or a + |k| <= b), with no
             // subtraction that could leave the range.
             let clause = match k.cmp(&0) {
-                std::cmp::Ordering::Equal => le(x, y),
-                std::cmp::Ordering::Greater => le(x, Expr::binary(BinOp::Add, y, lit(k), I64, span)),
-                std::cmp::Ordering::Less => le(Expr::binary(BinOp::Add, x, lit(-k), I64, span), y),
+                std::cmp::Ordering::Equal => Some(le(x, y)),
+                std::cmp::Ordering::Greater => lit_in(k, &t).map(|l| le(x, Expr::binary(BinOp::Add, y, l, t.clone(), span))),
+                std::cmp::Ordering::Less => lit_in(-k, &t).map(|l| le(Expr::binary(BinOp::Add, x, l, t.clone(), span), y)),
             };
-            out.push(clause);
+            out.extend(clause);
         }
         out
     }

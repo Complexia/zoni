@@ -1,0 +1,56 @@
+// The Node-API boundary for `.zn` signatures (journal E28): integers of at
+// most 32 bits are numbers, 64-bit ones BigInts; traps throw.
+
+pub fn add32(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+pub fn mul64(a: u64, b: u64) -> u64 {
+    a * b
+}
+
+pub fn neg(a: i64) -> i64 {
+    0 - a
+}
+
+pub fn small(a: u8, b: i16) -> i32 {
+    (a as i32) + (b as i32)
+}
+
+pub fn find(data: &[u8], b: u8) -> Option<usize> {
+    let mut i: usize = 0;
+    while i < data.len() {
+        if data[i] == b {
+            return Some(i);
+        }
+        i = i + 1;
+    }
+    None
+}
+
+pub fn at(data: &[u8], i: usize) -> u8 {
+    data[i]
+}
+
+pub fn copy(data: &[u8]) -> Vec<u8> {
+    data.to_vec()
+}
+
+pub fn both(x: bool, y: bool) -> bool {
+    x && y
+}
+
+// Names JavaScript treats specially: `__proto__` is an own property of the
+// exports, not their prototype; reserved words are declared under another
+// name and exported under theirs (`zoni_delete` is taken).
+pub fn __proto__(x: i32) -> i32 {
+    x + 1
+}
+
+pub fn delete(class: i32, new: i32) -> i32 {
+    class - new
+}
+
+pub fn zoni_delete(class_: i32, class: i32) -> i32 {
+    class_ + class
+}

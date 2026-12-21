@@ -1,6 +1,6 @@
 # TypeScript compatibility scoreboard
 
-Which TypeScript constructs keep real functions out of the native subset, measured on a pinned corpus of open-source projects. The point is to choose compatibility work by evidence. The experiment and what it suggests are in [JOURNAL.md](JOURNAL.md) (E22), and the first round of work it chose in E24.
+Which TypeScript constructs keep real functions out of the native subset, measured on a pinned corpus of open-source projects. The point is to choose compatibility work by evidence. The experiment and what it suggests are in [JOURNAL.md](JOURNAL.md) (E22), and the first round of work it chose in E25.
 
 ## How these numbers were made
 
@@ -71,13 +71,13 @@ This corpus had 366 test files, 8 test or fixture directories and 1 declaration 
 
 ## Results
 
-**57 of 3138 functions (1.8%) are eligible**, up from 36 (1.1%) before E24. All 57 also lower, compile and build.
+**57 of 3138 functions (1.8%) are eligible**, up from 36 (1.1%) before E25. All 57 also lower, compile and build.
 
 With `--prove`, Z3 proves every obligation of 56 of the 57. None of those 56 has an obligation, so their proofs are vacuous and are not counted as evidence. The 57th, fflate's `b8` (`b4(d, b) + b4(d, b + 4) * 4294967296`), has two obligations "the number stays an exact integer", which are not proved: the product can pass 2^53. No function in the corpus has a contract, so **verified is 0**.
 
 Eligible functions by project:
 
-| Project | Eligible functions | Before E24 |
+| Project | Eligible functions | Before E25 |
 | --- | --- | ---: |
 | noble-hashes | 29: 32-bit and 64-bit rotate, shift and add helpers (`rotr`, `rotl`, `add3L`, `shrSH`, …), the SHA-2 `Chi`/`Maj`, the MD5 round functions, `byteSwap`, `asciiToBase16`, two empty methods, and `padLen` (inferred return type) | 28 |
 | uuid | 10: the MD5 helpers (`safeAdd`, `bitRotateLeft`, `md5cmn`, `md5ff`, …, `getOutputLength`), SHA-1's `ROTL` and `v7Sequence`, all with inferred return types | 0 |
@@ -100,7 +100,7 @@ They are 30 arrow functions, 25 function declarations and 2 methods.
 | `noble-hashes/src` | 19 | 296 | 29 (9.8%) | 29 | 29 | 29 | 0 | 31 |
 | **Total** | 1623 | 3138 | 57 (1.8%) | 57 | 57 | 57 | 0 | 117 |
 
-What each E24 feature unlocked, measured by adding them one at a time:
+What each E25 feature unlocked, measured by adding them one at a time:
 
 | Feature | Eligible after | Unlocked |
 | --- | ---: | ---: |
@@ -114,7 +114,7 @@ Type arguments and optional parameters unlock nothing alone, as E22 predicted: t
 
 The 498 functions without a return type annotation no longer report it. In all of them the type is inferred, or a returned value is rejected for another reason (a string, an object), in which case the return type is unknown and the function counts as having a hidden use. No function in the corpus returns a combination outside the subset, such as `boolean | undefined`, or is an unannotated recursive function.
 
-Module-level literal constants are rare: before E24, a function's use of a top-level `const` bound to a number literal was a blocker 16 times, against 483 for other `const` bindings (objects, arrays, regular expressions, computed values). Six functions read a literal constant that is not safe to read (`a module-level constant that may be read before it is initialized`): function declarations in modules that import values, where an import cycle could call them before the constant is initialized.
+Module-level literal constants are rare: before E25, a function's use of a top-level `const` bound to a number literal was a blocker 16 times, against 483 for other `const` bindings (objects, arrays, regular expressions, computed values). Six functions read a literal constant that is not safe to read (`a module-level constant that may be read before it is initialized`): function declarations in modules that import values, where an import cycle could call them before the constant is initialized.
 
 ### Most common blockers per project
 
@@ -222,7 +222,23 @@ A greedy order: at each step, support the reason that makes the most remaining f
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Functions | 395 | 749 | 675 | 458 | 804 |
 
-Two functions are blocked only through a function they call: uuid's `md5` (through `uint8ToUint32`) and noble-hashes' `copyBytes` (through `abytes`). Before E24 both also had a missing return type of their own.
+Two functions are blocked only through a function they call: uuid's `md5` (through `uint8ToUint32`) and noble-hashes' `copyBytes` (through `abytes`). Before E25 both also had a missing return type of their own.
+
+## Gaps found by workloads
+
+The scoreboard counts what stops a function from being translated at all. Writing a real workload in the subset also finds what translates but compiles to slow code, cannot be proved, or forces an awkward shape. Each entry has a reduced reproduction (in the journal entry named) and the workaround the workload used.
+
+| Workload | Stage | Gap | Effect | Workaround |
+| --- | --- | --- | --- | --- |
+| JSON validator (E30) | translation (ZT0302) | An element read passed to a `number` parameter is rejected even right after `i < data.length`: `while (i < n && isDigit(data[i]!)) i++` | The natural helper signature `isDigit(c: number)` cannot be called with a byte | `isDigit(c: number \| undefined)` |
+| JSON validator (E30) | translation (ZT0301) | `x !== undefined` narrows a `const`, not a parameter: `c !== undefined && c >= 48` with `c: number \| undefined` is rejected | One extra line per helper | `const v = c`, then narrow `v` |
+| JSON validator (E30) | translation (ZT0101) | No arrays and no element assignment, so no explicit stack | A parser must recurse (limited by the 2,000-frame call depth, and recursion rules out trap-freedom claims) or keep its stack in a fixed set of locals | Eight 32-bit words as a bit stack, and a depth limit of 256 |
+| JSON validator (E30) | number lowering | A function whose result feeds its own argument (`i = skip(data, i + 1)`, with `i` from an earlier `skip`) never reaches the parameter-fact fixpoint: each round narrows a range by one, and after 8 rounds nothing in the module is specialized | Every position stays a double: the helper-based validator ran 4–9× slower than the final one | Keep position-tracking code in one function |
+| JSON validator (E30) | number lowering, proofs | A `requires` on a function whose parameters lowering specializes has no restatement and is dropped from the lowered code. `zoni prove --lowered` then reports REFUTED with a counterexample the `requires` excludes (`i = -1`) | The function cannot be proved trap-free, so the C build keeps its checks | Inline the helper |
+| JSON validator (E30) | number lowering, proofs | A parameter specialized to a range (`what` in `[0, 1]`, from calls with constants) gets that range as an inferred loop invariant, but not as a `requires`. The lowered proof cannot show the invariant on entry (REFUTED with `what = 2`, or UNKNOWN) | The function, and every caller, keeps its checks | No mode parameter |
+| JSON validator (E30) | proofs (source Core) | A slice may hold 2^53 − 1 elements on Core, so `i + 5` for `i < data.length` is not provably exact | `i + 5 >= n` leaves an exactness obligation unproved | Write `i >= n - 5` |
+| JSON validator (E30) | Rust and Rattle backend runtime | A byte argument `@file` (or `-`) is not read: any argument without `hex:` becomes its own UTF-8 bytes, so `validateJson @x.json` validates the five bytes `@x.json`. The C executable and `zoni run` read the file | Silently wrong answers on the command line. **Open** | Pass bytes as `hex:` through the batch protocol |
+| JSON validator (E30) | C backend runtime | The batch protocol read lines into a 1 MiB buffer and split longer ones into several cases | Outputs misaligned with inputs (caught by `zoni diff`'s count check). **Fixed:** lines of any length, test `native_batch_lines_of_any_length` | |
 
 ## Caveats
 

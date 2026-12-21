@@ -1,0 +1,205 @@
+// Calls in contract clauses to callees the prover does not follow there
+// (they have a loop or recursion) (review 10). Each `ensures` was reported
+// proved although `zoni run --contracts` fails it.
+
+// The callee's `requires` was skipped: `f` is called with `x <= 1000`.
+fn opt_g(x: u32) -> u32
+    requires x > 1000
+{
+    let mut i: u32 = 0;
+    while i < 1
+        invariant i <= 1
+        decreases 1 - i
+    {
+        i = i + 1;
+    }
+    x
+}
+
+// expect opt_f: refuted
+pub fn opt_f(x: u32) -> u32
+    ensures opt_g(x) >= 0
+{
+    x
+}
+
+// The callee always traps; nothing showed the call returns.
+fn wd_g(x: u32) -> u32 {
+    let mut i: u32 = 0;
+    while i < 1
+        invariant i <= 1
+        decreases 1 - i
+    {
+        i = i + 1;
+    }
+    x / (x - x)
+}
+
+// expect wd_f: not-proved
+pub fn wd_f(x: u32) -> u32
+    ensures wd_g(x) >= 0
+{
+    x
+}
+
+// The interpreter ran the callee with contract arithmetic, so `big(255)`
+// returned 256 while the prover assumed a `u8`. Callees now run with
+// machine arithmetic in both, and `big(255)` overflows.
+fn big(x: u8) -> u8 {
+    let mut i: u32 = 0;
+    while i < 1
+        invariant i <= 1
+        decreases 1 - i
+    {
+        i = i + 1;
+    }
+    x + 1
+}
+
+// expect big_f: not-proved
+pub fn big_f(x: u8) -> u8
+    ensures big(x) <= 255
+{
+    x
+}
+
+// A `requires` that calls its own function, directly or through another,
+// overflowed the prover's stack.
+// expect self_g: not-proved
+fn self_g(x: u32) -> bool
+    requires self_g(x)
+{
+    true
+}
+
+// expect self_f: not-proved
+pub fn self_f(x: u32) -> bool {
+    self_g(x)
+}
+
+// expect mut_a: not-proved
+fn mut_a(x: u32) -> bool
+    requires mut_b(x)
+{
+    true
+}
+
+fn mut_b(x: u32) -> bool
+    requires mut_a(x)
+{
+    true
+}
+
+// expect mut_f: not-proved
+pub fn mut_f(x: u32) -> bool {
+    mut_a(x)
+}
+
+// A constant right shift went through bit-vectors, which wrap an
+// out-of-range clause value first: `(x + 1) >> 1` was 0 for `x == 255`,
+// where the interpreter computes 128.
+fn half(y: u8) -> u8 {
+    y >> 1
+}
+
+// expect shr_call: refuted
+pub fn shr_call(x: u8) -> u8
+    requires x == 255
+    ensures half(x + 1) == 0
+{
+    x
+}
+
+// expect shr_direct: refuted
+pub fn shr_direct(x: u8) -> u8
+    requires x == 255
+    ensures (x + 1) >> 1 == 0
+{
+    x
+}
+
+// expect wshr_direct: refuted
+pub fn wshr_direct(x: u8) -> u8
+    requires x == 255
+    ensures (x + 1).wrapping_shr(1) == 0
+{
+    x
+}
+
+// A clause call past the inlining depth was given a value in its type's
+// range, but clause arguments are mathematical: `h(x + 1)` is 256. In
+// `f`, five frames down, the assumed `ensures` of `deep_g` became false
+// and the omitted bounds check segfaulted.
+fn deep_h(y: u8) -> u8 {
+    y
+}
+
+fn deep_g(x: u8) -> u8
+    requires x == 255
+    ensures deep_h(x + 1) > 255
+{
+    x
+}
+
+fn deep_c4(x: u8) -> u8 {
+    deep_g(255)
+}
+
+fn deep_c3(x: u8) -> u8 {
+    deep_c4(x)
+}
+
+fn deep_c2(x: u8) -> u8 {
+    deep_c3(x)
+}
+
+fn deep_c1(x: u8) -> u8 {
+    deep_c2(x)
+}
+
+// expect deep_f: refuted
+pub fn deep_f(x: u8, xs: &[u8]) -> u8 {
+    let k: u8 = deep_c1(x);
+    xs[100000000]
+}
+
+// `as f64` of an integer out of its type's range is rounded by the
+// interpreter; the prover's exact form now needs |v| <= 2^53.
+fn tof(y: u32) -> f64 {
+    y as f64
+}
+
+// expect tof_call: not-proved
+pub fn tof_call(x: u32) -> u32
+    requires x == 4000000000
+    ensures tof(x * x * x + 1) != tof(x * x * x)
+{
+    x
+}
+
+// expect tof_direct: not-proved
+pub fn tof_direct(x: u32) -> u32
+    requires x == 4000000000
+    ensures (x * x * x + 1) as f64 != (x * x * x) as f64
+{
+    x
+}
+
+// A negative sub-slice start is reachable only in a clause.
+// expect sub_neg: refuted
+pub fn sub_neg(xs: &[u8]) -> u8
+    requires xs.len() >= 2
+    ensures xs[(0 - 1)..2].len() == 3
+{
+    0
+}
+
+// A negative `wrapping_shl` amount (only in a clause) is reduced modulo the
+// width in both the prover and the interpreter (it was `%` there).
+// expect wshl_neg: proved
+pub fn wshl_neg(x: u8) -> u8
+    requires x == 1
+    ensures x.wrapping_shl(0 - 1) == 128
+{
+    x
+}

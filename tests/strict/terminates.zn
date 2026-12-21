@@ -1,0 +1,81 @@
+// Termination proved with `decreases` measures (journal E29). A strict
+// build passes, and the evidence says "proved" for every function.
+
+pub fn countdown(n: u32) -> u32 {
+    let mut i: u32 = n;
+    while i > 0
+        decreases i
+    {
+        i = i - 1;
+    }
+    i
+}
+
+// Recursion: the measure of each recursive call is smaller.
+pub fn gcd(a: u64, b: u64) -> u64
+    decreases b
+{
+    if b == 0 {
+        return a;
+    }
+    gcd(b, a % b)
+}
+
+// Lexicographic: x decreases, or x stays and y decreases.
+pub fn lex(a: u32, b: u32) -> u32 {
+    let mut x: u32 = a;
+    let mut y: u32 = b;
+    while x > 0 || y > 0
+        decreases x, y
+    {
+        if y > 0 {
+            y = y - 1;
+        } else {
+            x = x - 1;
+            y = 10;
+        }
+    }
+    x + y
+}
+
+// Mutual recursion: one measure across the cycle.
+pub fn ev(n: u32) -> bool
+    decreases n
+{
+    if n == 0 { return true }
+    od(n - 1)
+}
+
+pub fn od(n: u32) -> bool
+    decreases n
+{
+    if n == 0 { return false }
+    ev(n - 1)
+}
+
+// A `for` loop needs no written measure.
+pub fn sum(xs: &[u8]) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..xs.len() {
+        s = s + (xs[i] as u64);
+    }
+    s
+}
+
+// The measure relies on a callee's established contract.
+pub fn step(x: u32) -> u32
+    requires x > 0
+    ensures result < x
+{
+    x / 2
+}
+
+pub fn halve(n: u32) -> u32 {
+    let mut i: u32 = n;
+    while i > 0
+        decreases i
+    {
+        i = step(i);
+    }
+    i
+}

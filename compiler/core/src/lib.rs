@@ -14,6 +14,11 @@ pub mod print;
 pub mod span;
 pub mod ty;
 
+/// The call depth at which every engine (the interpreter, C, Rust and
+/// Rattle) traps with "call depth limit exceeded". They must agree, or the
+/// same program traps in one and returns in another.
+pub const MAX_CALL_DEPTH: u32 = 2_000;
+
 pub use diag::{Diagnostic, Severity};
 pub use ir::*;
 pub use span::{SourceFile, Span};

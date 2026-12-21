@@ -1,0 +1,47 @@
+// Regression cases from the adversarial review of strict builds (journal
+// E27). Each guarantee below is stated but not established.
+
+// Recursion can exceed the call-depth limit, which traps.
+pub fn deep(x: u32) -> u32
+    panics never
+{
+    deep(x)
+}
+
+pub fn even(n: u32) -> bool
+    panics never
+{
+    if n == 0 { return true }
+    odd(n - 1)
+}
+
+pub fn odd(n: u32) -> bool {
+    if n == 0 { return false }
+    even(n - 1)
+}
+
+// A trap proof that assumes a refuted callee contract proves nothing.
+pub fn small(x: u32) -> usize
+    ensures result < 4
+{
+    (x % 5) as usize
+}
+
+pub fn pick(b: &[u8], x: u32) -> u8
+    panics never
+{
+    if b.len() != 4 { return 0 }
+    b[small(x)]
+}
+
+// A loop invariant is a stated guarantee even without a contract.
+pub fn count(n: u32) -> u32 {
+    let mut i: u32 = 0;
+    while i < n
+        invariant i <= n
+        invariant i == 7
+    {
+        i = i + 1;
+    }
+    i
+}

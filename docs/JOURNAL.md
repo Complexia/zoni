@@ -569,7 +569,7 @@ The analysis is no longer trusted for these omissions. What is trusted is Z3, zo
 **Benchmark.** See `bench/sniff/README.md`.
 
 **Open.**
-- Proof budgets are wall-clock timeouts, so a heavily loaded machine could prove less and build slower code. Deterministic budgets (Z3 `rlimit`) are next.
+- Proof budgets were wall-clock timeouts, so a heavily loaded machine could prove less and build slower code. **Resolved:** build-time proofs now use Z3's per-query resource limit (`rlimit`, 2,000,000 per obligation), with a 30 s timeout as a backstop only. A budget ten times smaller proves the same functions in every example and conformance file tried. Two builds give byte-identical executables.
 - Exported functions with `number` parameters still get no ranges from callers. Guarded specialization is next.
 
 **Two adversarial reviews (the sixth and seventh).**
@@ -599,7 +599,114 @@ Fuzzing after the fixes: 400 random programs from the reviewer's two generators,
 - Deleting checks raises the price of every prover bug from "a false 'proved'" to undefined behavior. The prover's silent defaults for values of the wrong shape had been harmless guesses until something acted on them.
 - The prover is still not mechanically verified. What the omission rests on is listed in TRUST.md.
 
-## 2026-12-21 · E24: First compatibility work from the scoreboard
+## 2026-12-21 · E24: Specification challenge
+
+**Problem.** A proof shows that the code meets its contract. It does not show that the contract says enough. `readLength`'s contract from E1 only required an integer in `[0, 2^32)` for long inputs, and a `readLength` that always returns `0` proved just as well.
+
+**Built.** `zoni challenge FILE` (`cli/src/challenge.rs`, `cli/src/mutate.rs`). It is a subcommand rather than a `zoni verify` flag: it runs the prover once per mutant and takes minutes on the HTTP parser, and its exit status means "a mutant survived", not "verification failed". For each function with a contract, `panics never`, an allocation budget or declared effects, it plants mistakes in the Core body (mutants) and re-runs the original's obligations on each one.
+- Families: constant returns (one `return` gives `0`, `1`, `-1`, `true`/`false`, `None`, `Some(c)`, `Ok(())`, an `Err` variant or a parameter), always (every `return` gives the same constant), byte order (literal indices into the same slice swapped or reversed), off-by-one literals and comparisons, ignored parameters (a use reads a constant or another parameter of the same type), missing mutations (an assignment dropped), arithmetic (`+`/`-`, `*`/`+`, shifts and bitwise operators exchanged), swapped operands, conditions (negated, `&&`/`||` or `==`/`!=` exchanged), unexpected allocations (a `to_vec` of a slice parameter on entry or in a loop, when there is an allocation budget or declared effects without allocation), and loop termination (the condition negated, `false` or off by one, or the step dropped).
+- At most 100 mutants per function (`--max-mutants`), picked round-robin over the families, in body order within each. Syntactic duplicates and ill-typed mutants are dropped. Runs are deterministic for a given seed; a Z3 timeout under heavy machine load can still turn a "killed (unknown)" into a survivor.
+- A mutant is **killed** when an obligation of the original is refuted, unproved or unknown, or when `zoni verify` rejects its budget or effects. Obligations that the original itself does not prove are tolerated, so a function with one unknown overflow check still gets challenged. The prover stops at the first failed obligation (`Options::early_exit`). A function whose original is refuted, vacuous, unsupported or over its budget is skipped.
+- A mutant that survives is run against the original in the interpreter, on the file's `// @case` inputs and about 400 generated ones (the `zoni diff` generators, with byte strings sampled from the `// @case` inputs, the function's own literals, and index arguments related to the byte lengths). Inputs that break a `requires` are dropped. A survivor that differs is reported with the input and both results: a concrete gap in the specification. One that differs only by not finishing (fuel or stack exhausted) is marked `*`: contracts are partial correctness, so no proof can kill it. One that no input tells apart is **possibly equivalent**.
+- `--json` gives the same report as data.
+
+```
+$ zoni challenge tests/challenge/weak_read_length.ts
+readLength  tests/challenge/weak_read_length.ts:7:8
+  original: 6/6 obligations proved
+  44 mutants (45 candidates, 1 duplicate, 0 ill-typed): 26 killed by proof, 18 survived, 0 possibly equivalent; 358 cases
+  killed: 25 refuted, 1 unproved
+  SURVIVED    [constant-return] `return bytes[0] * 16777216 + bytes[1] * 65536 + bytes[2] ...` returns Some(0)  tests/challenge/weak_read_length.ts:12:3
+              differs on (bytes = hex:313233343536): original returns 825373492, mutant returns 0
+  …
+  SURVIVED    [byte-order] reverse the order of the indices 0..=3 into `bytes`  tests/challenge/weak_read_length.ts:12:16
+              differs on (bytes = hex:313233343536): original returns 825373492, mutant returns 875770417
+  …
+```
+
+**Contracts strengthened by hand.** Each new clause states the intended behavior, from the function's documentation, not from its code. Nothing was weakened.
+- `readLength` (`examples/packet/packet.ts`): the result is `bytes[0] * 16777216 + bytes[1] * 65536 + bytes[2] * 256 + bytes[3]`. The old contract is kept as `tests/challenge/weak_read_length.ts`.
+- `transfer` and `outcome` (`examples/ledger/transfer.zn`): which error each failure returns, and `outcome`'s code for each case. This needed `result.unwrap_err()` in an `ensures`, which the `.zn` frontend now accepts.
+- `bench/http/headers.zn`: every function. `next_line` lands just after a CRLF, at or after `from + 2`, and returns `None` near the end; `field_matches` only accepts a name followed by a colon, with matching first and last bytes; `value_start` lands after a colon and blanks; `value_end` stops at CR; `parse_uint` reads decimal digits (the last digit, and exact one- and two-digit values); `content_length_of` stays below 2^53 and finds nothing in a buffer too short for the name. Loop invariants carry these facts.
+- TypeScript `fieldMatches`, `parseUint` (in `examples/http/headers.ts`, `examples/http/tasks/case-insensitive.ts` and `bench/http/bench.ts`) and `lower`: the colon after the name, `undefined` for an empty range, and ASCII lowercasing (with `NaN` in, `NaN` out).
+- `tests/conformance/zn_loops.zn` (`fnv1a`, `sum`, `find`, `clamp_add`), and `total`, `bumped`, `ob`, `oi` in the Rattle fixtures.
+
+**Results.** Before is `main` at f5aa39e, after is this change. Both columns come from the same `zoni challenge` build (default options, seed 1). Survivors marked `*` differ only by not terminating. "Killed" and "survived" add up to the mutant count with the possibly equivalent ones.
+
+| File | Function | Mutants | Killed | Survived | Possibly equivalent |
+| --- | --- | --- | --- | --- | --- |
+| `examples/packet/packet.ts` | `readLength` | 44 | 26 → 44 | 18 → 0 | 0 |
+| `examples/ledger/transfer.zn` | `transfer` | 58 | 52 → 58 | 6 → 0 | 0 |
+|  | `outcome` | 25 | 7 → 23 | 16 → 0 | 2 |
+| `examples/ledger/mistakes/allocating-helper.zn` | `outcome` | 25 | 7 | 16 | 2 |
+| `examples/ledger/mistakes/omitted-credit.zn` | `outcome` | 25 | 7 | 16 | 2 |
+| `examples/ledger/mistakes/rejects-all.zn` | `outcome` | 25 | 7 | 4 | 14 |
+| `bench/http/headers.zn` | `next_line` | 58 | 24 → 52 | 12 (3*) → 3 (3*) | 22 → 3 |
+|  | `field_matches` | 61 | 34 → 59 | 22 (2*) → 2 (2*) | 5 → 0 |
+|  | `value_start` | 73 | 33 → 67 | 3 (1*) → 4 (4*) | 37 → 2 |
+|  | `value_end` | 26 | 14 → 23 | 12 (3*) → 3 (3*) | 0 |
+|  | `parse_uint` | 89 | 28 → 84 | 48 → 0 | 13 → 5 |
+|  | `content_length_of` | 14 | 5 → 8 | 4 → 6 | 5 → 0 |
+|  | `bench` | 49 | 26 → 34 | 6 (2*) → 1 | 17 → 14 |
+| `examples/http/headers.ts` | `nextLine` | 53 | 4 | 43 (6*) | 6 |
+|  | `fieldMatches` | 65 | 7 → 26 | 44 (3*) → 25 (3*) | 14 |
+|  | `valueStart` | 84 | 15 → 9 | 48 (4*) → 54 (6*) | 21 |
+|  | `valueEnd` | 27 | 2 | 25 (7*) | 0 |
+|  | `parseUint` | 100 | 8 → 33 | 80 (3*) → 55 (3*) | 12 |
+|  | `contentLengthOf` | 23 | 3 | 17 | 3 |
+| `examples/http/tasks/case-insensitive.ts` | `nextLine` | 53 | 4 | 43 (6*) | 6 |
+|  | `lower` | 32 | 0 → 32 | 32 → 0 | 0 |
+|  | `fieldMatches` | 69 | 7 → 26 | 23 (3*) → 8 (3*) | 39 → 35 |
+|  | `valueStart` | 84 | 15 → 9 | 48 (4*) → 54 (6*) | 21 |
+|  | `valueEnd` | 27 | 2 | 25 (7*) | 0 |
+|  | `parseUint` | 100 | 8 → 33 | 79 (3*) → 54 (3*) | 13 |
+|  | `contentLengthOf` | 23 | 3 | 17 | 3 |
+| `examples/http/tasks/case-insensitive-attempt.ts` | `nextLine` | 53 | 4 | 43 (6*) | 6 |
+|  | `valueEnd` | 27 | 2 | 25 (7*) | 0 |
+|  | `parseUint` | 100 | 8 | 79 (3*) | 13 |
+| `bench/http/bench.ts` | `nextLine` | 53 | 4 | 43 (6*) | 6 |
+|  | `fieldMatches` | 65 | 7 → 26 | 49 (3*) → 30 (3*) | 9 |
+|  | `valueStart` | 84 | 15 → 9 | 11 (1*) → 16 (5*) | 58 → 59 |
+|  | `valueEnd` | 27 | 2 | 25 (7*) | 0 |
+|  | `parseUint` | 100 | 8 → 33 | 75 → 52 | 17 → 15 |
+|  | `contentLengthOf` | 23 | 3 | 6 | 14 |
+|  | `bench` | 45 | 7 → 5 | 14 (6*) | 24 → 26 |
+| `tests/conformance/zn_loops.zn` | `fnv1a` | 23 | 9 → 17 | 14 (2*) → 6 | 0 |
+|  | `sum` | 19 | 14 → 19 | 5 → 0 | 0 |
+|  | `find` | 29 | 13 → 26 | 16 (3*) → 3 (3*) | 0 |
+|  | `isqrt` | 35 | 27 | 8 (8*) | 0 |
+|  | `clamp_add` | 71 | 48 → 69 | 21 → 0 | 2 |
+| `tests/rattle/loops.zn` | `total` | 19 | 14 → 19 | 5 → 0 | 0 |
+|  | `count_to` | 19 | 15 | 3 (3*) | 1 |
+|  | `bump_by` | 27 | 27 | 0 | 0 |
+|  | `bumped` | 6 | 0 → 6 | 6 → 0 | 0 |
+|  | `grid` | 40 | 40 | 0 | 0 |
+|  | `no_invariant` | 19 | 4 | 14 (3*) | 1 |
+| `tests/rattle/contracts.zn` | `ob` | 3 | 3 | 0 | 0 |
+|  | `oi` | 6 | 4 → 6 | 2 → 0 | 0 |
+| `tests/rattle/recovery.zn` | `first` | 19 | 15 | 3 (3*) | 1 |
+|  | `dead` | 25 | 6 | 0 | 19 |
+|  | `vb` | 22 | 17 | 3 (3*) | 2 |
+|  | `plain` | 2 | 2 | 0 | 0 |
+| `tests/rattle/ts_contracts.ts` | `readLength` | 44 | 26 | 18 | 0 |
+|  | `readLengthRounding` | 44 | 1 | 43 | 0 |
+
+Over all 55 challenged functions: 2,361 mutants; killed 693 → 1,100; survived 1,238 → 909 (121 → 128 only by not terminating); possibly equivalent 430 → 352. Eleven functions are skipped in both runs because the original is refuted or over budget: the planted mistakes (`readLengthSigned`, the ledger mistakes' `transfer`, `case-insensitive-attempt.ts`'s `valueStart` and `contentLengthOf`, and the refuted Rattle fixtures).
+
+**What is left, and why.**
+- **Contracts without quantifiers cannot say "first" or "every".** `find` can say the byte at the result matches and the first and previous bytes do not, but not that no earlier byte matches. `field_matches` can name the first and last bytes, not every byte. `content_length_of` can bound its result but cannot say which header it parsed (6 survivors). `value_start` states completeness only for a one-byte name on the first header line.
+- **Hashes and sums.** `fnv1a`'s contract states only the empty-input value. Z3 gave up on the one-byte instance (`xor` and `wrapping_mul` in a loop), so 6 survivors remain.
+- **TypeScript loops.** `nextLine`, `valueEnd` and `valueStart` in the three TypeScript copies have budgets but no contract. Clauses about their results need loop invariants over `number` indices, and Z3's floating-point theory timed out on every one tried, even with a 60 s timeout. Those functions stay weak, and the `.zn` port of the same parser carries the strong contracts.
+- **Callers of a newly specified callee prove less.** Once `fieldMatches` has a contract, `valueStart` assumes it instead of inlining the body. In the TypeScript copies this cost 6 kills in `valueStart` (15 → 9), 2 in `bench`, and Z3 exactness obligations that were proved by inlining and are now unknown: two in `valueStart` (`line + name.length`), and `bench` proves 1 of 15 instead of 4 of 24. Those obligations are preconditions of the encoding, not claims: `zoni verify` reports the same claims for `valueStart` as before, from interval analysis.
+- **Non-termination.** Mutants that drop a loop step or loop forever survive any partial-correctness contract (marked `*`). Ruling them out needs termination measures, which Zoni does not have.
+- **Planted mistakes are left as they are.** `examples/ledger/mistakes/*.zn`, `case-insensitive-attempt.ts` and `tests/rattle/ts_contracts.ts` keep their contracts, since tests and READMEs quote them. `readLength` in `ts_contracts.ts` still has 18 survivors, the same as the weak fixture.
+- **Rattle.** The new clauses about byte contents, `%` and division have no Rattle translation. They are proved on Core by Z3 only, and the build report counts them (for example, `total`: 2 proved, 3 untranslated). `next_line`'s `>= from + 2` was split from its byte clause so that Rattle keeps proving the arithmetic part. In the proved builds rerun for this entry (`packet.ts`, `transfer.zn`, `bench/http/headers.zn`, `zn_loops.zn` and the Rattle fixtures), every function that Rattle proved before is still proved, with more clauses where they translate (`transfer` 9, `outcome` 4, `parse_uint` 2). `readLength`'s new clause has no exact integer restatement after number lowering (E19), so Rattle proves the same 2 clauses as before and the report counts the third.
+
+**Regression tests.** `challenge_finds_weak_specifications` in `cli/tests/conformance.rs` runs the challenge twice on the weak `readLength` fixture. It checks that the constant-zero survivor is reported with a differing input, that a byte-order survivor is found, and that the two runs agree. On `examples/packet/packet.ts` it checks that every mutant is killed, none is possibly equivalent, and the main families are represented.
+
+**Lesson.** The challenge found weak contracts in most examples, including those that had already been through five adversarial reviews. The reviews asked whether a proof could be wrong. This asks whether a correct proof says anything. A survivor with a concrete input reads like a counterexample and is as easy to act on. "Possibly equivalent" is often a weak input generator, not an equivalent mutant: sampling bytes from the file's `// @case` lines turned many of the HTTP parser's from equivalent to killed or concrete.
+
+## 2026-12-21 · E25: First compatibility work from the scoreboard
 
 **Setup.** E22's scoreboard suggested the cheapest unlocks: inferred return types (20 clean single-blocker functions), `Uint8Array<ArrayBuffer>` type arguments (67 blocked), and module-level constants. We implemented those and optional and default `number` parameters, one at a time, and measured the corpus after each (`corpus/analyze.sh`, numbers in [COMPATIBILITY.md](COMPATIBILITY.md)).
 
@@ -683,3 +790,300 @@ Each behavior was checked in Node 26.8 before it was written down, which also sh
 **Review of the module kinds.** A second review found six places where Zoni and Node 26.8 disagreed about a file, each checked in Node before it was fixed. Zoni accepted: a class named with a strict-mode reserved word in sloppy CommonJS (`class yield {}`; a class, its name included, is always strict mode code, so every class name is now checked, nested ones and class expressions included); a `"use strict"` after statements that type stripping erases (`type`, `interface`, `declare`, `import type`, `export type`, overload signatures, namespaces of types), which oxc leaves out of the directive prologue but Node sees first (the prologue is now read past erased statements, in files and function bodies; an escaped or parenthesized string still ends it); `var yield` after `import type fs = require("fs")`, which type stripping parses as a module although the file stays CommonJS (it now sets the module goal, not the kind); a symbolic link, judged by its own path where Node uses the real path (extension and `package.json` alike); and a `package.json` Node refuses ("Invalid package config": empty, not UTF-8, not a JSON object, or a non-string `"type"` or `"name"`, duplicates included), where Zoni fell back to syntax detection (it is now rejected with `ZT0001`; one byte order mark is skipped, as Node does). Zoni rejected `export namespace N { export type T = number }`, which is erased entirely and so does not make the file an ES module. `module_kinds_follow_node` now checks Node's error text and Zoni's message for each rejected file (`// node:`, `// message:`), says when it skips Node, and runs a copy of `tests/commonjs` in a temporary directory with its own root `package.json`, adding the package-config and symbolic-link cases there. The output of `check`, `core` and `verify` on the 113 earlier test, example and benchmark files, and the corpus scoreboard (also with `--include-tests`), are byte-identical to the previous binary's. Node's JSON reader does not check values it skips, so Zoni, which parses the whole file, still rejects a few malformed `package.json` files that Node accepts (`{"a": [1,,2]}`). A third review found more disagreements, each again checked in Node 26.8 before it was fixed, and each now a file in `tests/commonjs` (or a generated case in `module_kinds_follow_node`). The strict mode directive: `"use strict" as any`, `"use strict" satisfies string`, `"use strict"!` and `<T>"use strict"` leave only the string once types are stripped, so they are directives to V8 (`has_use_strict` now looks through those, not through parentheses, in files and function bodies, after erased statements too; `strict_as_any.ts`, `strict_satisfies.ts`, `function_strict_non_null.ts`, `strict_wrapped_not_a_directive.ts`); and type stripping (swc) treats code as strict when its first statement starts with the `"use strict"` token, even `"use strict" + 1`, and then checks the names it parses, also those it erases (`swc_strict_first_token.ts`, `swc_strict_dup_params.ts`). Names in TypeScript-only declarations are checked by swc in strict or module code: `declare const eval`, `declare function yield()`, an overload `function eval(): void`, a parameter of a function type, `import { type x as eval }`, `import type eval = require(..)`, `import type await from ".."` (`reserved_*.ts`), while type aliases, interfaces, type parameters, enums, `declare namespace yield {}` and a type-only specifier without `as` are not (`type_only_names.ts`). These checks, and the others below, now run in one walk over the whole program (`compiler/typescript/src/early.rs`), not only the top level: it tracks, for each function and class, whether V8 sees strict code that is kept, whether swc sees strict code, and whether the code is a type, an ambient declaration or a native function (whose names the lowering checks itself), so nested functions and class bodies are checked too (`nested_reserved.ts`, `nested_dup_params.ts`). New checks: a legacy octal literal (`010`, everywhere: swc refuses it even in sloppy code) or octal escape, `"\8"` and `"\9"`, `delete x`, an HTML-like comment in a file type stripping parses as a module, `eval` and `arguments` assigned or used as a label, reserved words used as labels and references, and `with` (everywhere) (`legacy_octal.ts`, `import_type_octal_escape.ts`, `strict_eight_escape.ts`, `strict_delete.ts`, `import_type_html_comment.ts`, `import_type_eval_assign.ts`, `strict_label.ts`, `strict_reference.ts`, `with_statement.ts`, `sloppy_legacy.ts` for what sloppy code may still do). A class expression named `await` is refused in sloppy CommonJS too, the declaration `class await {}` is not (`class_await_expression.ts`). `module N {}`, `declare module M {}` and `export module N {}` are refused, as Node refuses them (`ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`), and `declare module "m" {}` is not (`module_keyword*.ts`, `declare_module_string.ts`). An ES module may not export a name twice, have two `export default`s or export a name it does not declare as a value (`export { T }` of a type alias or of a type-only import) (`export_*.ts`); CommonJS has no such checks, `module.exports` being an object. A byte order mark followed by a hashbang is accepted (generated `bom_hashbang*.ts`). The rest of type stripping's refusals are modeled too: an enum, a namespace with values, `import x = ..` that is not `import type`, `export =`, a parameter property, `<T>x`, and decorators and `accessor` fields, which strip-only mode keeps and V8 cannot run (`strip_*.ts`); like `export { T }` of a type, these are refused by `check` and the commands that compile but not by `analyze`, which scores TypeScript a compiler would translate, so the scoreboard does not change. A file Node does not strip types from (`.tsx`, `.TS`, `.MTS`, `.js` and any extension other than `.ts`, `.mts`, `.cts`) is refused by `check` and the compiling commands, with the reason (`unstripped_extensions_are_refused`). The package config reader is now a model of Node's (`compiler/typescript/src/package.rs`, which says how): it compares keys as written (`{"typ\u0065": "module"}` has no type) but unescapes values, ignores what follows the object as long as the last token is `}`, skips other values by counting brackets without checking them (so the `{"a": [1,,2]}` above is now accepted, as Node does), and, when Node's ES module loader looks a `.ts` file up (to import it, or because it is an ES module), parses `"exports"` and `"imports"` with `JSON.parse`; `module_kinds_follow_node` generates a case for each, and now requires a rejected file to fail both when Node runs it and when the runner imports it (the two errors can differ: Node retries an ambiguous file that fails as CommonJS as an ES module and reports that error when it is imported; one package case, `"exports"` that is not JSON, fails only when imported). The differences that remain are listed in TYPESCRIPT_SUBSET.md, "Early errors": redeclarations in blocks of non-native functions, a catch parameter redeclared in its block, simdjson's limits, `require` of a file in a package whose `"exports"` is not JSON, and the strict mode and swc-only errors not listed there. A battery of 170 small programs, each run by Node and checked by Zoni in eight settings (sloppy, after a type-only import, after an erased statement and `"use strict"`, after `"use strict" + 1`, as `.mts` with and without an export, after `export {}` in a `.ts` file, and as `.cts`; 1,360 files), and about 70 package configs, found no other disagreement. The output of `check` and `core` on the 109 earlier test, example and benchmark files, and the corpus scoreboard (also with `--include-tests`), are byte-identical to the previous binary's; `verify` differs only where the solver's time limit makes it differ between two runs of the same binary (`examples/http/headers.ts` gives five or six warnings with either). An independent review of that commit (ce34229) found five more, all checked in Node 26.8 and fixed with a file each in `tests/commonjs`. Abstract members were not treated as erased, so Zoni refused `abstract accessor x: number`, `protected abstract accessor z` and decorated abstract members, which Node erases whole (`abstract_members_erased.ts`); the same file covers the TypeScript grammar errors oxc's parser reports and swc does not, now dropped: a decorator on an overload, an abstract method or a constructor overload, `static abstract`, `private abstract` and `abstract async` (swc refuses `abstract private` and `async abstract`, `abstract_private_order.ts`), and generator overloads. While checking these, an abstract property or method in a class that is not abstract turned out to be refused by swc and accepted by Zoni (`abstract_member_outside_abstract_class.ts`). The extension check used a symbolic link's own name while the module kind used the real path; both use the real path now, and `module_kinds_follow_node` adds a `.js` link to a `.ts` file (stripped) and a `.ts` link to a `.js` file (not). A reserved word as an index signature's parameter (`{ [yield: string]: number }`) is refused in swc's strict mode code (`index_signature_reserved.ts`). Probing `await` further showed that swc reserves it only from a file's first `import` or `export` statement on, and not in `declare` declarations, where Zoni had reserved it in the whole file (`await_before_import.ts`, `await_after_import.ts`, `strict_before_import.ts`: strict mode errors do apply before that statement); and that swc parses `await` followed by an operator, `(`, `[` or `.` in a function that is not `async` as an `await` expression, even in sloppy code (`await_expression_in_function.ts`). The remaining known gaps are now listed one by one in TYPESCRIPT_SUBSET.md, "Early errors" (`export as namespace`, `arguments` in a class field or static block, duplicate `__proto__`, `if (x) function g() {}`, a labelled function in swc's strict mode code, a `for (var i = 0 in o)` initializer there, and block redeclarations outside native functions). The battery (now 203 programs in eight settings, 1,624 files) and the review's repros agree with Node, apart from three repros that fail only at run time; the corpus scoreboard is unchanged. A review of 7ef2a3e found that swc checks an index signature's parameter only where it reads strict mode code by a `"use strict"` or a class, or after the first `import` or `export` statement, not in all of a file with one, so Zoni refused `type T = { [yield: string]: number }` before an `import type` (`index_signature_before_import.ts`); and that dropping oxc's `static abstract` error everywhere accepted `static abstract constructor()`, which swc refuses (`static_abstract_constructor.ts`). An abstract method with a private name (`static abstract #m(): void`, `abstract #m(): void`, also in a class that is not abstract) runs in Node, so oxc's error for it is dropped too, while an abstract field or `accessor` field with a private name stays refused (`abstract_private_field.ts`). `(await => 1)` in a function, `await + 1` in a static block and `static constructor() {}` are added to the gaps listed in TYPESCRIPT_SUBSET.md. The battery (217 programs, 1,736 files) and both reviews' repros agree with Node, apart from the same three run-time failures, and the corpus scoreboard and the `check` and `core` output are unchanged.
 
 **Open.** Replacing the targeted checks with `oxc_semantic` remains worthwhile once it can be vendored. Non-native code is now walked throughout, but only for the errors listed in TYPESCRIPT_SUBSET.md; redeclarations are still checked only at the top level and in native functions. Type stripping's refusals are modeled for `check` and compiling, not for `analyze`.
+
+## 2026-12-21 · E26: Guarded entries for exported functions
+
+**Problem.** Number lowering specializes a function's `number` parameters only when every call inside the module passes an integer (E9, E23). An exported function can be called with anything, so its parameters stayed `f64`, together with every local derived from them. In `bench/sniff`, the loop counter `i < iterations` stayed a double, and so did everything compared with it.
+
+**Built.** Each exported function with `f64` value parameters gets an integer copy, `name.guarded`. The entry first tests each `f64` argument:
+- it equals its own truncation;
+- it lies within ±(2^47 − 1);
+- it is not −0 (`x != 0 || 1 / x > 0`).
+
+If every argument passes, the entry returns the copy's result. Otherwise the original body runs, unchanged.
+
+The copy's parameters get fixed specialization facts (an integer in ±(2^47 − 1)). Lowering then treats it like an internal function whose callers all pass integers. A parameter the copy's body reassigns with a non-integer is rejected and stays `f64`. If no parameter of a copy ends up specialized, or the copy's lowered code is identical to the original's, the guard is dropped and the module is lowered again without it, since it would only cost a test.
+
+Functions with a contract (`requires` or `ensures`) get no guard. A prover of the compiled code (Rattle) would have to follow the guard's floating-point test to the copy's `requires`, which it cannot. The entry's Rattle-proved contract (`doWhileProved` in `tests/soundness/ts_review2.ts`) would then be lost, and only the copy's would be proved.
+
+On the inputs the guard lets through, the integer copy computes exactly what the double code would. That is the same argument internal specialization already relies on. Every other input runs the original code. Nothing about which values reach which code depends on a heuristic.
+
+**Proofs.** Each copy carries the range its guard establishes as a `requires`, added after lowering and stated over the copy's lowered types. It is a fact about the copy, not a restatement of the source contract, which covers every double. Z3 checks it at the copy's only call, in the entry. A proof of the copy therefore covers exactly the calls the guard lets through. `zoni build`'s check omission now accepts a non-exported function with a `requires` when every function that calls it qualifies too. Each such caller proved the `requires` at its calls, and the executable dispatches only exported functions. Exported functions still qualify only without a `requires`.
+
+Three prover encodings changed so Z3 can follow the guard. Each is exact, and each has a unit test against the interpreter or against plain integer comparisons:
+- `x as T` from `f64` is defined when `x` is integral and `lo <= x < hi + 1`. This is stated in floating point alone; `lo` and `hi + 1` are zero or powers of two, so they are exact. Before, it went through `fp.to_real`, and Z3 gave up on the guard's conversion even with a 120 s timeout.
+- The converted value is `sbv_to_int (fp.to_sbv RTZ x)` (or the unsigned form), not `to_int (fp.to_real x)`. A bound on the result that timed out after 60 s now takes 0.1 s.
+- `1 / x > 0` is `x` positive and not infinite, without the division. Proving `highShare` went from 23 s to 1.4 s.
+
+Builds now give Z3 a resource budget of 10,000,000 per obligation, up from 2,000,000. The `requires` check at the entry's call needs between 2 and 5 million. Builds are slower: `bench/http` takes about 11 s instead of 3 s, because each function that cannot be proved spends its whole budget on its first failing obligation.
+
+**Results.** `zoni core --lower bench/sniff/bench.ts` shows `bench.guarded` with `i64` counters. In `examples/binary/sniff.ts`, `highShare` and `highShare.guarded` are both proved trap-free, and their checks are omitted.
+
+**Independent adversarial review (the eighth).** No wrong result, no −0/NaN/±Infinity or rounding error, and no unsound trap-freedom claim. About 3,500 adversarial cases agreed across Node, Core, lowered Core, C, `rustc` and Rattle. It confirmed the guard matches the copies' facts exactly and that `cast_ok`'s new form is equivalent. It found four problems, all fixed:
+
+| Finding | Fix |
+| --- | --- |
+| The guarded call adds a frame. An exported recursive function (its self-calls go to its `.internal` copy) got a guard, so the call depth trap moved by one frame: Core returned 1999 where lowered Core and C trapped | Only functions whose longest call chain is provably shallow (no reachable recursion, under 256 frames) get a guard (`tests/conformance/zn_guard_depth.zn`) |
+| A parameter rejected in one round got its fixed facts back in the next, so the fixpoint flipped until it gave up. Then no function in the module was guarded. `ts_guarded.ts` was therefore testing no guard at all | Rejections accumulate across rounds. The new `guarded_entries` test checks which functions get a copy |
+| C names: `f.guarded` became `zf_f__guarded`, the same as a user function `f__guarded`. clang rejected it rather than miscompiling | Function names map to C one to one (`_` → `__`, `.` → `_d`, `$` → `_s`), which also keeps `<name>_body` wrappers distinct (`tests/conformance/ts_guard_names.ts`) |
+| `zoni prove --lowered` could not prove an entry's call into its copy (`okInt`: 0/0 before, UNKNOWN after) | The copies' `requires` and the three encodings above. A function with a contract, like `okInt`, now gets no guard at all; `inc` in `tests/conformance/ts_guard_contracts.ts` checks that an entry and its copy are both proved trap-free |
+
+**Also found: the engines disagreed on the call depth limit, which predates this work.** The C runtime and `zoni diff`'s interpreter trapped at 2,000 frames. The Rust and Rattle backends trapped at 1,000, and so did `zoni run`'s interpreter. A recursion 1,000 to 1,999 deep therefore returned in C and trapped in Rust. Every engine now uses `zoni_core::MAX_CALL_DEPTH` (2,000), and a unit test ties the C runtime's `#define` to it.
+
+**Also found when merging E24: inferred invariants a second prover could not use.** The challenge work (E24) added invariants and contracts to `bench/http/headers.zn`. Together with E23's inferred invariants, Rattle could no longer prove `next_line`, `value_start` or `content_length_of`, so their contracts were left out of the proved build. There were two causes:
+- A difference fact between two `usize` locals was stated as `(from as i64) <= (i as i64)`. Rattle cannot show that conversion defined, because a `usize` can exceed 2^63.
+- A bound `at <= 2^47 - 2` came from lowering's own platform assumption (slices shorter than 2^47), which Rattle does not share.
+
+Now a fact between two values of one type is stated in that type. Invariant arithmetic is mathematical, so it cannot overflow. Bounds within a factor of two of the platform limit are left out, and leaving a fact out is always sound. All seven `headers.zn` contracts are proved by Rattle again, including `bench`'s, which was not proved before.
+
+**Open.**
+- Guards are per exported function. Arguments that fail the guard (fractions, huge values, −0) take the double path with no specialization at all.
+- Functions that fail their trap proof spend the whole build budget. Caching proofs by the evidence fingerprint (E7) would make repeated builds cheap.
+- Node's own stack limit is not 2,000 frames, so deep recursion still differs from Node (a documented resource limit, SPEC.md).
+
+## 2026-12-21 · E27: Strict builds and build evidence
+
+**Problem.** Every guarantee Zoni establishes was reported, but only as prose spread over `zoni verify`, `zoni prove` and the build's messages. A build succeeded whatever its proofs said. The proved Rattle build left out a contract it could not prove and retried, which is right for producing an executable but wrong when the user asked for the contract. Nothing told partial correctness from termination, or memory safety from functional correctness.
+
+**Built.** Two options on `zoni build` (`cli/src/strict.rs`):
+- **`--evidence FILE`** writes JSON. At the top level it records the source's and the executable's SHA-256, the backend, whether lowering and trap proofs were on, the Z3 version, and the trusted base for this backend. Per function it records the Core fingerprints (E7) and five separate entries, each with what established it:
+  - **Partial correctness.** Z3 on Core: every call that meets the `requires` and returns satisfies the `ensures`. The contract is established only when every non-trap obligation (clauses, well-definedness, invariants, callee preconditions, exactness) is proved, and every callee contract it assumed is established too, transitively. Each unproved obligation is listed with its line.
+  - **Termination.** Claimed only structurally: no loops or recursion, and every callee terminates. Everything else says "not established; only partial correctness is claimed".
+  - **Trap freedom** on Core, as `zoni verify` reports it.
+  - **Memory safety of the executable.** Proved on the proved Rattle path. In C, "checked at run time", with the functions whose checks a trap proof removed (E23).
+  - **The contract about the compiled code.** Proved only by the proved Rattle path. For the C and Rust backends it is "not proved: the backend's translation is trusted; the contract is proved on Core".
+- **`--strict`** fails the build, and removes the executable, unless every guarantee the source requests is established. Requested means stated: `requires`/`ensures`, `panics never`, declared effects, an allocation budget. The failure kinds are named: refuted, unproved or unknown, unsupported, vacuous, assumed from a callee whose contract is not established, and, on the proved Rattle path, weakened in the compiled code. That covers a clause with no Rattle translation, no exact restatement after lowering, or one Rattle could not prove. A strict build never retries a requested guarantee away. Without Z3, a strict build fails.
+
+The contract proofs in a build use a fixed Z3 resource budget (50,000,000 per obligation, 120 s timeout as a backstop), so the verdict does not depend on machine load. `zoni verify` was refactored so that its report and the build's evidence come from one function.
+
+**Results.**
+- `tests/strict/passes.zn` passes. `clamp` has termination "proved"; `sum_to`, a loop, has "not established".
+- `tests/strict/fails.zn` fails with exactly its five planted problems, each named. Without `--strict` it builds, and its evidence lists the same five.
+- The ledger's `transfer.zn` passes strict on the C and proved Rattle paths. The Rattle evidence says its contract is proved about the compiled code.
+- `bench/http/headers.zn` passes a strict C build, but fails a strict proved Rattle build. Five functions have clauses about byte contents that have no Rattle translation, so they are proved on Core only. That is the intended distinction: a weaker claim is not silently accepted.
+- `examples/packet/packet.ts` fails strict on its deliberately wrong `readLengthSigned`.
+
+**Regression test.** `strict_builds` in `cli/tests/conformance.rs`.
+
+**Adversarial review.** An independent review confirmed that no unproved, unsupported, vacuous or assumed contract got through, and that `zoni verify` was unchanged on 105 files. It also found these defects, now fixed and covered by tests:
+1. **`panics never` and `effects {}` passed on recursion that always traps on the call-depth limit.** Strict passed, the evidence said "no traps", and the executable exited with "call depth limit exceeded". The effect analysis and the proof fixpoint both ignored that trap. Now a call that can recur, or a call chain as long as the limit, is a panic site with the reason (`zoni_verify::effects::depth_can_trap`), and no trap proof covers it. This changes `zoni verify` too: recursive functions no longer claim to have no reachable traps.
+2. **Trap freedom was reported as proved when the proof assumed a refuted callee contract** (`b[small(x)]` with `small`'s `ensures result < 4` refuted). The C build was not affected, because its check omission already required every assumed callee to be fully proved. Now every report requires the assumed contracts to be established (`strict::contracts_established`, the same greatest fixpoint the contracts use).
+3. **The source hash was read from disk after the build,** so an edit during the build was recorded instead of the compiled text. Now the loaded text is hashed.
+4. **A failed strict build left the executable behind when the evidence could not be written.** Now the executable and the C file are removed before the evidence is written, and the evidence records `"removed": true`.
+5. **A refuted loop invariant passed strict when the function had no contract.** Invariants now count as stated guarantees.
+6. **A contract with only `requires` could never pass a strict proved Rattle build.** Without an `ensures`, the compiled code has nothing left to prove, so it now reports "nothing to prove".
+
+A full test run then exposed a pre-existing reporting defect on the proved Rattle path. When Bazel failed with an error that named no function (here, most likely contention between two parallel proved builds on a loaded machine), every contract was left out and labelled "Rattle rejected what was stated". Strict builds still failed, so nothing was overstated, but an ordinary build lost its proved contracts to noise, under a false reason. Such a build is now retried once. If it fails again, it prints the error, and the evidence says the contracts were left out after "an error that names no function".
+
+Smaller fixes: the trusted base names the C compiler that was used. The trap-freedom entry says "proved" or "not established", with the analysis's reachable traps listed separately. Tests: `tests/strict/review.zn` and `tests/strict/requires_only.zn` in `strict_builds`.
+
+**Open.**
+- Termination beyond loop-free code needs `decreases` clauses.
+- `zoni verify --save` and build evidence use two schemas. `zoni evidence` should also check build evidence against the executable's hash.
+- The TypeScript → Core translation is tested, not proved, and the evidence lists it as trusted.
+- On the proved Rattle path, a contract left out of an `.internal` clone does not appear in the evidence: only the Core name is looked up.
+- `strict_builds` returns early, and passes, when Z3 or Clang is missing, as the other tool-dependent tests do. It prints "skipping". Reports from full runs count those lines.
+
+## 2026-12-21 · E28: Node and Bun native addons
+
+**Problem.** Zoni compiled TypeScript to a native executable, but an application written in TypeScript calls functions; it does not spawn a process per call. To be adopted, the compiled code had to be callable from the same program that would otherwise run the TypeScript.
+
+**Built.** `zoni build --target node FILE` writes `FILE.node`, a Node-API addon, and `FILE.d.ts`, its declarations (`backends/c/src/addon.rs`). Node and Bun both implement Node-API, so the same shared library loads in either with `require`. The addon contains the C backend's code, including the checks removed by trap proofs, plus generated glue per exported function:
+- **Arguments are checked, not converted.** A `number` parameter accepts only a number, `boolean` only a boolean, and `Uint8Array` only a Uint8Array (a Buffer is one; a Uint8ClampedArray or DataView is not). A `.zn` integer of at most 32 bits must be an integral number in range. A 64-bit integer must be a BigInt in range. Otherwise the call throws a TypeError or RangeError before running. Extra arguments are ignored and missing ones are `undefined`, as in a JavaScript call.
+- **Results.** The declared JavaScript type comes from the module *before* number lowering. A `number` result that lowering turned into an integer proved equal to it is converted back to a double. A 64-bit `.zn` integer becomes a BigInt, an `Option` becomes `undefined` or the value, and a `Vec<u8>` becomes a fresh Uint8Array copy.
+- **Traps throw.** The thrown value has `code: "ZONI_TRAP"`. The call-depth trap is a RangeError, JavaScript's own class for stack exhaustion; every other trap is an Error.
+- **State is per thread.** The trap target, call depth and arena are `_Thread_local` in addons (`ZN_TLS`), so worker threads can share the library. Running out of memory traps instead of exiting the host.
+- **Shared memory is copied.** A Uint8Array over a SharedArrayBuffer is copied before the call, so the function reads one consistent snapshot. That is one legal behavior of the racy JavaScript. Any other Uint8Array is read in place. Its memory cannot change, be detached or be resized during the call, because no JavaScript runs during it.
+- **No Node headers needed.** The glue declares the Node-API functions it uses itself (version 8). A test compiles it with `-DZN_USE_NODE_API_H -DZN_CHECK_DECLS` against the real `node_api.h`, which requires every declaration to agree with the header's and asserts the enum values. A deliberately wrong declaration fails that compile.
+
+`zoni diff --addon` and `--addon-bun` add the addon, loaded by Node and Bun, as differential engines (`tools/addon-runner.mjs`). A Zoni trap prints as `trap: <kind>`, so `.zn` traps compare with the interpreter.
+
+**Results.**
+- Every conformance program, example and Rattle test file, 33 files in all, agrees across the interpreter, lowered Core, the native executable, the Node addon and the Bun addon, plus Node itself for the TypeScript files. That is 0 mismatches in 11,972 cases.
+- `tests/addon/boundary.cjs` checks the boundary of `tests/addon/zn_boundary.zn`: ranges, BigInts, -0, NaN, detached and shared buffers, views at an offset, extra and missing arguments, traps, and four worker threads. Node and Bun print byte-identical results, recorded in `boundary.expected`.
+- Cost of crossing the boundary: about 76 ns per call in Node and 140 ns in Bun, for a 10-byte buffer (`bench/sniff/README.md`).
+- **Not a speed-up yet for this workload.** Called once per buffer from a JavaScript loop, `looksBinary` runs at about the speed of the JIT-compiled TypeScript (Node 4.9 s for the addon vs 3.8 s for the JIT, over 200,000 calls). Run as a whole native loop, it takes 1.9 s. With a single repeated byte, the two native ways take the same time, so the boundary is not the difference. The benchmark scans one 10 KB buffer over and over, which lets a tight native loop train the branch predictor. That artifact also flatters the earlier native rows. A corpus too large to learn is on the backlog.
+
+**Trust.** TRUST.md has a row for the addon. The glue is tested, not proved, and so is the host's Node-API implementation. An argument whose `length` or `subarray` is overridden by a subclass behaves differently in Node than in Zoni, which reads the built-in values.
+
+**Regression tests.** `addon_boundary` checks the declarations, the boundary script under Node and Bun, and the header. `every_engine_agrees` now passes `--addon` and `--addon-bun` when the hosts are installed.
+
+**Open.**
+- Struct parameters and results, and other typed arrays, have no JavaScript form yet. Those functions are left out with a warning.
+- `usize` crosses as a BigInt, which is exact but awkward for indices.
+- Packaging: a prebuilt-binary layout and a loader that picks the right `.node` file per platform.
+
+**Addendum: defects found by an independent review, and the fixes.**
+- **Shared memory read in place under Bun (memory safety).** The glue copied a Uint8Array only when `napi_is_arraybuffer` said its buffer was not a plain ArrayBuffer. Node answers false for a SharedArrayBuffer, a growable one and shared WebAssembly memory; Bun answers true. So under Bun a shared buffer was read in place while another thread wrote it. Trap proofs assume a slice does not change during the call and omit bounds checks, so a function that checks an index and then reads it again could read out of bounds. `tests/addon/race.zn` does exactly that, and under Bun it returned `table[0xffffffff]` in 121 of 600 calls in one run. Now a buffer is read in place only if two independent checks agree that it is an unshared ArrayBuffer: `napi_is_arraybuffer`, and the brand check of the built-in `ArrayBuffer.prototype.byteLength` getter. ECMA-262 makes that getter throw for any shared buffer, including one whose prototype was set to `ArrayBuffer.prototype`. The getter is captured when the addon loads, from the prototype of a fresh buffer rather than the global `ArrayBuffer`, and is held per environment in instance data. It is tested on a fresh unshared buffer (it must return the length) and on a SharedArrayBuffer (it must throw). If any step fails, for example because user code removed or replaced `SharedArrayBuffer`, every Uint8Array is copied. The review suggested `instanceof SharedArrayBuffer`, but it was not used: `Object.setPrototypeOf` defeats it, and `Symbol.hasInstance` would run user code in the middle of argument checking. Data pointers are now taken in a second phase after every argument is checked, so not even a getter replaced before load could detach a buffer that has already been taken. Regression tests: `addon_shared_memory` runs `race.cjs` (a worker flips the bytes with Atomics; 600 calls, about 0.3 s) under Node and Bun, and fails before the fix under Bun. `boundary.cjs` covers growable, WebAssembly and disguised shared memory and a resizable ArrayBuffer.
+- **Arenas leaked by workers.** The `_Thread_local` arena was never freed, and growing it abandoned the old block. Blocks are now chained. After each call, and before the next, every block is freed except the newest, and that one is kept only if it is at most 256 KiB (`ZN_ARENA_RETAIN`). An env cleanup hook frees the rest when a worker's environment is torn down. The hook runs on the environment's own thread, never during a call, so it frees that thread's arena safely. With retention forced to unlimited, RSS still stayed flat under both Node and Bun, which shows the hook runs on both. Test: `addon_worker_memory` runs 16 workers that each copy 24 MiB. Before the fix the process grew by 386 MiB (Node) and 396 MiB (Bun). After it, growth is 2 MiB (Node) and 13 MiB (Bun), against a bound of 96 MiB.
+- **`__proto__`.** Exports were set with `napi_set_named_property`, so a function named `__proto__` became the exports' prototype. They are now own data properties (`napi_define_properties`, writable, enumerable, configurable), which also means a setter on `Object.prototype` never runs.
+- **Invalid declarations for reserved words.** `pub fn delete(class: i32, new: i32)` produced `export declare function delete(class: number, new: number)`. A reserved parameter name now gets a `_` (deduplicated). A reserved function name is declared under `zoni_<name>`, with more `_` prefixes if that name is taken, and exported with `export { zoni_delete as delete }`. The list covers the reserved words of strict and module code, plus `arguments`, `eval` and `undefined`. `tsc` 5.9 accepts the result and a consumer that imports `delete`; the test checks it with `tsc` if installed, else with Bun's parser, which rejects the old output.
+- **Output paths.** The help said the addon is written to `<output>.node`, but `-o` was used as given. The help now says so: the default is FILE with the extension `.node`. The declarations go next to the output with the extension `.d.ts`. For `foo.ts` that is `foo.d.ts`, which may be the user's own file. Generated declarations start with `// Generated by zoni from `. An existing `.d.ts` without that line is no longer overwritten: the build fails before writing anything.
+- **Argument errors and traps were confusable.** Range errors on arguments were RangeErrors, which `zoni diff` treats as equal to the call-depth trap. They now have `code: "ZONI_ARG"` (TypeError or RangeError as before), and the addon runner prints `argument error: ...`, which matches nothing else. Out of memory while copying an input now throws the same Error (`ZONI_TRAP`, `out of memory`) as running out during the call. Before, it threw a RangeError, the class reserved for call depth.
+- **The runner compared only `String(result)`,** which hides a bigint where a number was declared, or an Array where a Uint8Array was. `tools/addon-runner.mjs` now checks every result against the declared return type: `number`, `boolean`, `bigint`, `void`, a plain `Uint8Array`, or `T | undefined`. On a mismatch it prints `type mismatch: declared T, got ...`. The comparison format the other engines use is unchanged, so -0 and 0 still print the same in every engine.
+- **Call depth.** The addon traps at 2000 nested calls (`ZN_MAX_DEPTH`, shared by every engine), where Node running the TypeScript may go deeper before its own RangeError. A program that recurses more than 2000 deep and works in Node throws `ZONI_TRAP` through the addon.
+- **Cost.** Each Uint8Array argument now costs one call of the captured getter. On this machine, `find` on a 10-byte buffer went from 114 to 243 ns per call in Node and from 160 to 288 ns in Bun. The figures were measured under load, so compare the ratios rather than the earlier 76/140 ns. Since the follow-up below, Node skips the getter.
+
+**Verification of the fixes** (same reviewer). Ship: the race and leak repros, the reserved names, `__proto__`, refusing to overwrite a `.d.ts` and the argument codes all held. So did the attacks: re-entering the addon from a check, detaching or shrinking a resizable buffer during the checks, a trap after the arena grows (under glibc `MALLOC_CHECK_=3`), and the cleanup hook timing. One gap remained, inside the stated trust assumption. A byteLength getter replaced *before* the addon loads, one that throws on the load-time test and accepts shared buffers afterwards, brought Bun's out-of-bounds reads back. Node was not affected, because its `napi_is_arraybuffer` rejects shared memory anyway. The follow-up:
+- **Modes.** When the addon loads, it now builds three probes: a SharedArrayBuffer, a growable one, and a shared `WebAssembly.Memory`'s buffer. Each must be shown shared, positively and negatively. The `byteLength` getter on the probe's own prototype must return the probe's size and throw for a plain ArrayBuffer. The ArrayBuffer getter must throw for the probe. A throw alone shows only "not an unshared ArrayBuffer": a check of the mode change found that faked constructors returning `{}` passed it and put Bun on the fast path.
+  - If the host's `napi_is_arraybuffer` rejects all three (Node), that check alone decides on every call. No getter runs per call, and no user JavaScript either.
+  - If it accepts any (Bun), the getter check stays on every call.
+  - If any probe cannot be built, or is not shown shared, every Uint8Array is copied.
+
+  The reviewer's replaced getter now fails the second and third probes, so everything is copied. Forging the probes now needs forged constructors and forged getters. That remains within the assumption that built-ins are intact when the addon loads (TRUST.md). The decision is per environment, so each worker probes its own globals. A host without `WebAssembly` (for example `node --jitless`) copies everything. Copying everything under Bun would remove that dependency, but it would cost a copy of every buffer: 27 ms per call on 64 MiB. So it is not the default.
+- **Cost.** At load average 2.7, `find` on 10 bytes takes 153 ns per call in Node (243 with the getter) and 273 ns in Bun. `at` on a 64 MiB buffer takes 0.2 µs in Node and 0.3 µs in Bun, so both read in place.
+
+The `.c` file is still written next to the output and removed afterwards unless `--emit-c` is given, as for executables, so a user's `foo.c` next to `foo.ts` would be overwritten. Fixing that, together with the executable target, is on the backlog.
+
+## 2026-12-21 · E29: Termination measures
+
+**Problem.** Build evidence (E27) separated partial correctness from termination, but it could establish termination only for code without loops or recursion. Every loop got "only partial correctness is claimed", even a loop as simple as a countdown. A proved `ensures` on a function that may never return says little.
+
+**Built.**
+- **Syntax.** `.zn` accepts `decreases e1, e2, ..` on `while` loops (next to `invariant`) and on functions. The clauses are integer expressions, under contract semantics (mathematical integers), compared lexicographically. A `for` loop gets the implicit measure `end - i`, which the prover checks like a written one.
+- **Core and checks.** Core carries `While.dec` and `Contract.decreases`, plus `decreases_stated`, which records whether the source wrote any measure (implicit ones do not count). `zoni_core::ir::call_sccs` computes the call graph's cycles (Tarjan). The Core checker requires integer measures, and one length across a recursive cycle.
+- **Proof obligations** (`compiler/prove`). Both kinds are termination obligations, kept apart from trap and partial-correctness obligations:
+  - **`Decreases`** for loops. At each back edge, the measure at the start of the iteration (taken after the invariants are assumed, before the condition is evaluated) is non-negative, and the measure now is lexicographically smaller.
+  - **`DecreasesCall`** for a call within a recursive cycle, inlined or not. The callee's measure on its arguments is smaller than the caller's measure on entry, which is non-negative.
+
+  Well-definedness of a measure is not an obligation. Any total reading of its clauses is a valid measure, and compiled code never evaluates it.
+- **Interpreter.** `zoni run --contracts` checks both kinds at run time and traps with "termination measure did not decrease". A refuted termination obligation is therefore replayed like every other refutation.
+- **What counts as termination** (`strict::terminates`). A function terminates if it, and every function it can reach, are each fine on their own:
+  - every loop has a measure;
+  - a function in a recursive cycle has a measure;
+  - Z3 proved every termination obligation.
+
+  A measure proof may assume loop invariants, callee preconditions and assumed callee contracts. So wherever a measure is involved, here or in any function reachable from here, those must be established too. Loop-free, non-recursive code still terminates structurally.
+- **Strict builds.** A stated measure is a requested guarantee: `--strict` fails unless termination is established, and it names the reason. Termination means every call that meets the `requires` ends, by returning or by trapping, without relying on the call-depth limit. Measures are proved on the source's Core. Number lowering drops them from the lowered code, and Rattle is not asked to prove termination.
+
+**Results.**
+- `tests/strict/terminates.zn` passes strict, with termination "proved" for every function. It covers a countdown, `gcd` by recursion, a lexicographic pair, mutual recursion with one measure, a `for` loop without a written measure, and a loop whose measure relies on a callee's established `ensures`.
+- `tests/strict/terminates_fails.zn` fails with exactly 7 named failures:
+  - `spin`: a measure that does not decrease. It is unproved, not refuted, because without an invariant the loop variable is unconstrained at the head, and the model's input does not fail.
+  - `same`: refuted, and replayed by the interpreter.
+  - `skip`: the measure relies on a refuted invariant.
+  - `uses_grow`: the measure relies on a refuted callee contract.
+  - `ping`: a measured function in a cycle with an unmeasured one.
+  - The remaining two failures are the refuted invariant and the refuted contract themselves.
+- `tests/reject/zn_decreases_bool.zn` rejects a boolean measure (ZN0102).
+
+**Trust.** Unchanged in kind: termination is proved on Core by Z3, under the same encoding as the other proofs (TRUST.md). It says nothing about resource exhaustion, and the call-depth trap is a trap, not non-termination.
+
+**Open.**
+- TypeScript has no `decreases` syntax yet. Its loops get "not established" unless they are loop-free.
+- Measures over `number` (exact-integer `f64`) are not supported.
+- A loop measure could often be inferred from the loop's condition and the range analysis's facts (`n - i` for `i < n` with `i` increasing).
+
+**Review (ninth adversarial review).** Fix first. Three confirmed defects, each with a regression test:
+- **The loop measure was taken after the condition.** A condition with side effects (a call that changes an in-out argument) could move the measure, so a loop that never ends was "proved" to terminate. The prover and the interpreter now take the measure before the condition. `tests/strict/terminates_review.zn` `cond` is refuted.
+- **Relied obligations were checked only for direct callees.** A measured function whose callee's callee had a refuted precondition still counted as terminating. The check is now transitive. Also, a function with no contract at all had unproved callee preconditions ignored by `--strict`; it now fails with "precondition N of `h` is refuted". `f` in the same file.
+- **A call in a contract clause assumed the callee's `ensures`.** This defect is older than measures. In an invariant, measure or `ensures`, a call to a function that never returns made its vacuous `ensures` available, so the invariant became `false` and every obligation after it was "proved". The C build then omitted a bounds check that can fail. `tests/soundness/contract_call_vacuity.zn` segfaulted before the fix. A call in a contract clause is now inlined only if the callee is loop-free and not recursive (`zoni_core::ir::loop_free`), which means it returns or traps. Otherwise it is an unknown value. Its preconditions are obligations either way. The executable now traps with "index out of bounds", and a conformance test checks that. `vac` in `terminates_review.zn` is "unproved".
+
+**Re-review (tenth adversarial review).** No false termination claim and no false trap proof. Three regressions from the contract-call change were confirmed. Each let an `ensures` be reported proved while `zoni run --contracts` fails it. Each has a case in `tests/soundness/contract_call_callees.zn`:
+- **A callee that is not followed** (loops, recursion, depth) skipped its own `requires`. Now its preconditions are obligations, except where evaluating them would recurse.
+- **Traps inside such a callee were no longer checked.** A clause call that is not followed now carries an obligation "the call to `g` returns without failing". It is never sent to Z3 and stays unknown ("not encoded"). So a clause calling a function with a loop is never proved well-defined, and its `ensures` reads "only where the clause is defined". That is weaker than before the change, whose proofs for such calls could be vacuous.
+- **The interpreter ran a callee called from a clause with contract arithmetic,** while the prover assumed its machine-typed result. Callees now run with machine arithmetic in the interpreter too, as the prover inlines them.
+
+The review also found older crashes, now fixed:
+- A `requires` that calls its own function (directly or through another) overflowed the prover's stack. A callee's preconditions are now evaluated with the callee on the prover's stack, so the nested call is opaque.
+- Replaying a counterexample that recurses to the call-depth limit overflowed a prover thread's 2 MiB stack (`zoni verify`, `build --strict`). Prover threads now get 1 GiB, as the main thread does.
+
+A check of those fixes found two more defects, both older than E29:
+- **A clause call past the inlining depth got a value in its type's range.** Clause arithmetic is mathematical, so `h(x + 1)` with `fn h(y: u8) -> u8 { y }` is 256. Five frames down, a callee's assumed `ensures h(x + 1) > 255` therefore became false, the rest of the caller was "proved", and the C build segfaulted on an omitted bounds check. A value standing in for a call in a clause is no longer assumed to fit its type.
+- **A constant right shift in a clause wrapped its operand.** It went through bit-vectors, which wrap an out-of-range value: `(x + 1) >> 1` was 0 for `x == 255`, where the interpreter computes 128. In clauses, and in callees inlined from them, right shifts (`>>` and `wrapping_shr`) are now floor division. Left shifts and bitwise operators keep the bit-vector form, because their low bits depend only on the operands' low bits, as in the interpreter.
+
+Both are cases in `tests/soundness/contract_call_callees.zn`.
+
+A third check found the same kind of mismatch in three more operations, also older than E29. The first again ended in a false trap-freedom claim:
+- **`as f64` trusted the integer's type.** For types up to 32 bits, the prover encodes the conversion as an exact integer with the type's bounds. In a clause the value can be out of range, for example 2^60 + 1 as a `u32`, and the interpreter rounds it. Past the inlining depth, the same clause read a fresh float instead, and both bounds rounded to one double. The callee's `ensures` became contradictory in the caller. `zoni verify` and `--strict` then claimed `panics never` for a function that always traps (`tests/strict/clause_numbers.zn`). In clauses, and in callees inlined from them, the exact form now carries an `Exact` obligation (|v| ≤ 2^53), and its bounds are ±2^53 rather than the type's. So the callee's contract is no longer established. One exception: a converted element read (`xs[i]`, `js_index`) keeps its type's bounds. Every read already assumes its element is in range, and Core has no way to store an out-of-range element. Without the exception, `tests/soundness/ts_loops.ts` `indexOf` lost its proof.
+- **A negative `wrapping_shl` amount** (possible only in a clause): the interpreter used `%`, the prover a Euclidean remainder. Both use the Euclidean remainder now.
+- **A sub-slice's start** was not required to be non-negative. Below zero is possible only in a clause, and the interpreter traps there.
+
+Each is a case in `tests/soundness/contract_call_callees.zn`. The reviewer also checked these against the interpreter, on out-of-range values, and found them to agree:
+- arithmetic, division and remainder;
+- bitwise operators and `<<`;
+- wrapping and saturating arithmetic;
+- integer casts and `f64` → integer;
+- indexing, `unwrap` and comparisons.
+
+Also changed: an interpreter measure whose evaluation traps is skipped rather than reported, matching the prover (well-definedness is not an obligation). `FnProof::all_proved` now includes termination obligations. Trap proofs use `proved_except_termination`, because a trap proof does not depend on termination.
+
+## 2026-12-21 · E30: A strict JSON validator as a demo workload
+
+**Hypothesis.** A realistic, publishable workload, a strict RFC 8259 JSON validator over bytes written as ordinary TypeScript in the native subset, can be shown correct against `JSON.parse` on every engine, proved free of traps by Z3, and compiled to code that competes with a hand-written Rust validator. Where the subset or its analyses get in the way, the workload should say precisely where.
+
+**Built.**
+- `examples/json/json.ts`: `validateJson(data): boolean` and `jsonDepth(data): number` (deepest nesting, or -1). Written independently. One token loop (`scan`) with a `state` for what may come next, strings, numbers and literals scanned inline, and the container stack as a bit stack in eight 32-bit locals (`top`, `s1`…`s7`), one bit per level.
+- `examples/json/corpus.mjs`: a deterministic corpus generator with the oracle, `JSON.parse` behind `new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })`, which accepts exactly RFC 8259 texts in well-formed UTF-8. `examples/json/corpus.tsv` is its fixed corpus (9,562 cases, 883 valid texts), and `examples/json/difftest.py` runs either corpus through every engine.
+- `json_validator_corpus` in `cli/tests/conformance.rs` (Core and lowered Core in-process, then the C build and Node when installed, against the expected answers), and `examples/json` in `every_engine_agrees`.
+- `bench/json`: deterministic inputs (`inputs.py`), a hand-written Rust validator (`reference.rs`), serde_json in two configurations (`serde/`, built offline from the local registry), JSON.parse harnesses for Node and Bun, and `run.py`. `bench/README.md` indexes the three benchmarks.
+
+**Decisions.**
+- *Depth limit 256.* The subset has no arrays and no element assignment, so an explicit stack must live in a fixed set of locals. Recursion would be limited by the 2,000-frame call depth anyway, and any recursion rules out the trap-freedom claim (E27). RFC 8259 section 9 allows a limit. serde_json's default is 128. Node has none, so the oracle rejects texts deeper than 256 itself, with a depth it counts independently.
+- *Byte order mark rejected*, as `JSON.parse` does once `ignoreBOM: true` keeps it (section 8.1 allows ignoring it). *Lone surrogate escapes accepted* (`"\ud800"`): the RFC's grammar allows them, and so does `JSON.parse`. *Duplicate keys accepted.* *Raw UTF-8 validated strictly* per RFC 3629's table.
+- *No value count.* A `jsonValues` counter (incremented per value) stayed a double after lowering, and Z3 could not prove `values++` exact in the full loop even with `invariant values <= i && i <= n`. A reduced loop with the same invariant does prove, so the cause was not isolated. The counter was dropped rather than kept unproved.
+
+**Correctness.**
+
+```sh
+python3 examples/json/difftest.py fixed   # 9,562 cases
+python3 examples/json/difftest.py full    # 368,260 cases
+```
+
+| Corpus | Cases | Valid | All agree | Each matches the oracle |
+| --- | ---: | ---: | --- | --- |
+| fixed | 9,562 | 883 | Node (the TypeScript), Core, lowered Core, C, Rattle dialect via `rustc`, Rattle `-O3`, proved Rattle (`zoni diff --native --rust --rattle --rattle-proved`) | C, Bun, Core and lowered Core (`cargo test`), Node, `bench/json/reference.rs` |
+| full | 368,260 | 40,981 | Node, Core, lowered Core, C, `rustc` | C, Bun, `reference.rs` (on its 354,287 `validateJson` cases) |
+
+The full corpus has every input of one and two bytes, every lead/second-byte pair of a four-byte UTF-8 sequence, every byte after a backslash and in each `\u` position, 1,386 number shapes in three contexts, nesting at every depth to 299 and at 400, 512, 1,000, 5,000 and 100,000 with five container mixes and wrong closers around the 32-level word boundaries, 6,000 generated documents, every prefix of 400 of them, and 240,000 byte mutations. No case disagreed. The full run took 1 min 41 s at load average 8–9.
+
+**Proofs** (Z3 5.5.0).
+
+| Command | `scan` | Every function |
+| --- | --- | --- |
+| `zoni prove examples/json/json.ts` (Core) | 104/104 | all proved |
+| `zoni prove --lowered examples/json/json.ts` | 617/617: 35 bounds, 47 `+` and 39 `-` overflow, 113 conversions, 371 loop invariant (inferred and stated), 12 well-definedness | all proved |
+
+- After lowering, every position, the depth and the stack words are `i64`, and all 35 byte reads are plain indexing that lowering showed in bounds. Z3 proves every trap obligation, so `zoni build` compiles all six functions without their checks: 119 checks become `__builtin_unreachable()`. `--no-trap-proofs` keeps them.
+- `zoni build --strict --evidence` passes on the C backend. Per function the evidence says: trap freedom proved, effects none, allocations 0, `jsonDepth`'s `ensures` (an integer in `[-1, 256]`) proved on Core, memory safety "checked at run time, except where proved" with the checks omitted under the Z3 proof, the compiled-code contract "not proved" (the C backend is trusted), and **termination not established** (loops). The contract says little about correctness, which rests on the differential tests.
+- `--backend rattle --proved`: Rattle proves the executable free of undefined behavior in 28 s. It could not prove `jsonDepth`'s restated `ensures` about the compiled code, so the strict build fails, naming the weakened contract, and a non-strict build leaves the clause out and says so.
+- The source proof needed stated loop invariants (`i >= 0 && i <= n` in all six loops, and `depth <= deepest <= 256`) and guards written `i >= n - 5` rather than `i + 5 >= n`: Core allows slices of 2^53 − 1 bytes, where `i + 5` is not exact. The lowered proof uses lowering's 2^47 platform bound and did not need either.
+
+**Benchmark** (`bench/json/README.md`). On a shared machine at load 6–15, the validator with checks proved away ran at 0.63–1.23× a hand-written Rust validator's throughput in one run, and 0.51–0.96× in another, depending on the input. Keeping every check cost up to 2.5× on the real devtools file (361 vs 891 MB/s). The same TypeScript under Node's or Bun's JIT ran at about 0.4–1.0× the native build. These figures are indicative until rerun on an idle machine.
+
+**Gaps found.** Each is recorded in docs/COMPATIBILITY.md ("Gaps found by workloads"). The first version used `skipWs`, `scanString`, `scanNumber` and `scanKey` helpers returning the next position, a mode parameter `scan(data, what)` and a `utf8Length(data, i)` helper with a `requires`. It translated and was correct, but:
+
+1. **Parameter facts never converge when a result feeds its own argument.** In
+
+   ```typescript
+   function skip(data: Uint8Array, start: number): number {
+     "use native"
+     let i = start
+     while (i < data.length && data[i]! === 32) i++
+     return i
+   }
+   export function words(data: Uint8Array): number {
+     "use native"
+     let i = skip(data, 0)
+     let n = 0
+     while (i < data.length) { n++; i = skip(data, i + 1) }
+     return n
+   }
+   ```
+
+   `skip`'s `start` stays `f64`. `lower_fixpoint` starts from ±(2^47 − 1) and requires the observed facts to equal the assumed ones. Each round the observed lower bound rises by one (`ZONI_DEBUG_NUMBERS=1`), so no round matches, and after 8 rounds nothing in the module is specialized. The helper-based validator ran at 49–121 MB/s against 234–659 MB/s for the final one (single quick runs, load 13–20). Accepting a post-fixpoint (observed within assumed, which the same induction on call depth justifies) made positions `i64` and doubled its speed in a trial, but its reads still were not proved in bounds (the lower bound stayed −2^47), and the change was not kept: it alters number lowering, which needs an adversarial review (STATE.md).
+2. **A `requires` on a specialized function is dropped.** `utf8Length(data, i)` with `"requires i >= 0 && i < data.length"` loses the clause after lowering (restate.rs gives parameters no restatement), and `zoni prove --lowered` reports REFUTED with `i = -1`, an input the `requires` excludes. The function keeps its checks. Reduced: `at(data, i)` called from a `for` loop.
+3. **A specialized parameter's range is an invariant but not a `requires`.** `count(data, what)` called with 0 and 1 gets `invariant 0 <= what <= 1` in its lowered loop, which `zoni prove --lowered` refutes on entry with `what = 2` (UNKNOWN in the full validator). Both 2 and 3 report a refutation for a call no caller can make. Specialized parameters' facts should become `requires` that callers prove, as guarded copies' do (E26).
+4. **ZT0302**: an element read cannot be passed to a `number` parameter, even right after `i < data.length` (`isDigit(data[i]!)`). **ZT0301**: `c !== undefined` narrows a `const`, not a parameter. The validator's byte classes take `number | undefined` and copy the parameter into a `const`.
+5. **No arrays**, so no explicit stack (above).
+
+**Defects found.**
+- *Fixed:* the C executable's batch protocol read lines with `fgets` into a 1 MiB buffer and split longer lines into several cases. The 100,000-deep case (a 2.4 MB line) produced 7 extra answers; `zoni diff` caught it by the result count. It now uses `getline`. Regression test: `native_batch_lines_of_any_length`, which fails before the fix.
+- *Open:* the Rust and Rattle backends' executables do not read `@file` or `-` byte arguments. Any argument without `hex:` becomes its own UTF-8 bytes, so `validateJson @x.json` silently validates the seven bytes `@x.json`, where the C executable and `zoni run` read the file. The benchmark passes its inputs as `hex:` on stdin for every Zoni executable. A fix touches the code Rattle proves, so it is left for its own change.
+- *Not Zoni's:* serde_json 1.0.157's `from_slice::<IgnoredAny>` accepted 13,898 corpus inputs with invalid UTF-8 inside strings (it skips the bytes of an ignored string without checking them). With `str::from_utf8` first, it matches the oracle except for the 70 cases nested deeper than 256, which it accepts with its depth limit disabled.
+
+**Open.**
+- The three lowering and proof gaps above, in that order of payoff. Each has a reduced reproduction here.
+- Termination: the validator's loops all advance `i` or return, but TypeScript has no `decreases` syntax yet (E29), so termination is not established.
+- `jsonDepth`'s contract is weak. A stronger, still checkable one (`2 * result <= data.length`) needs an invariant relating `deepest`, `depth` and `i` across every inner loop.
+- Rattle could not prove the restated `ensures`.

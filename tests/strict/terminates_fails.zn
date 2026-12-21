@@ -1,0 +1,64 @@
+// Stated measures that do not establish termination (journal E29). Each
+// fails a strict build with its reason.
+
+// The measure does not decrease. Z3 cannot refute it without an invariant
+// (the loop variable is unknown at the head), so it is unproved.
+pub fn spin(n: u32) -> u32 {
+    let mut i: u32 = n;
+    while i != 0
+        decreases i
+    {
+        i = i + 0;
+    }
+    i
+}
+
+// Refuted, with a counterexample the interpreter replays.
+pub fn same(n: u32) -> u32
+    decreases n
+{
+    if n == 0 { return 0 }
+    same(n)
+}
+
+// The measure is fine only if the invariant were true.
+pub fn skip(n: u32) -> u32 {
+    let mut i: u32 = 0;
+    while i != n
+        invariant i <= n
+        decreases n - i
+    {
+        i = i + 2;
+    }
+    i
+}
+
+// The measure is fine only if `grow`'s refuted contract were true.
+pub fn grow(x: u32) -> u32
+    ensures result < x
+{
+    x
+}
+
+pub fn uses_grow(n: u32) -> u32 {
+    let mut i: u32 = n;
+    while i > 0
+        decreases i
+    {
+        i = grow(i);
+    }
+    i
+}
+
+// Recursion with a measure, through a helper that has none: the cycle is
+// not measured.
+pub fn ping(n: u32) -> u32
+    decreases n
+{
+    if n == 0 { return 0 }
+    pong(n - 1)
+}
+
+pub fn pong(n: u32) -> u32 {
+    ping(n)
+}

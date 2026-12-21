@@ -2252,7 +2252,7 @@ impl<'s> Lowerer<'s> {
                 cx.loop_depth += 1;
                 let body = self.sub_block(cx, &w.body);
                 cx.loop_depth -= 1;
-                one(StmtKind::While { cond: cond?, body: body?, step: vec![], inv })
+                one(StmtKind::While { cond: cond?, body: body?, step: vec![], inv, dec: vec![] })
             }
             Statement::DoWhileStatement(w) => {
                 // do { body } while (c)  ==>  while (true) { body } step { if (!c) break }
@@ -2267,7 +2267,7 @@ impl<'s> Lowerer<'s> {
                     kind: StmtKind::If { cond: not_c, then_: vec![Stmt { kind: StmtKind::Break, span }], else_: vec![] },
                     span,
                 }];
-                one(StmtKind::While { cond: Expr::lit_bool(true, span), body, step, inv })
+                one(StmtKind::While { cond: Expr::lit_bool(true, span), body, step, inv, dec: vec![] })
             }
             Statement::ForStatement(f) => {
                 cx.scopes.push(Scope::default());
@@ -2546,7 +2546,7 @@ impl<'s> Lowerer<'s> {
         if !ok {
             return None;
         }
-        out.push(Stmt { kind: StmtKind::While { cond, body, step, inv }, span });
+        out.push(Stmt { kind: StmtKind::While { cond, body, step, inv, dec: vec![] }, span });
         Some(out)
     }
 
