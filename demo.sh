@@ -34,6 +34,7 @@ fi
 
 step "Build"
 cargo build --release -q && pass "cargo build --release" || { fail "cargo build"; exit 1; }
+mkdir -p out
 
 step "1. A TypeScript function becomes a native executable"
 expect "readLength is eligible for native compilation" "native +readLength" $zoni check examples/packet/packet.ts
