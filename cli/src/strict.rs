@@ -346,7 +346,7 @@ pub fn assemble(src: &SourceFile, path: &std::path::Path, m: &Module, v: &Verify
                     let detail = if o.stated == 0 {
                         format!("not stated to Rattle: {}", o.why_none.clone().unwrap_or_default())
                     } else if !o.proved {
-                        format!("{} clause(s) left out: Rattle {}", o.stated, if o.rejected { "rejected what was stated" } else { "could not prove all of them" })
+                        format!("{} clause(s) left out: Rattle {}", o.stated, if o.unexplained { "failed with an error that names no function" } else if o.rejected { "rejected what was stated" } else { "could not prove all of them" })
                     } else {
                         format!("Rattle proved {} clause(s); {} have no Rattle translation; {} have no exact restatement after number lowering", o.from_core, o.untranslated, o.unrestated)
                     };
