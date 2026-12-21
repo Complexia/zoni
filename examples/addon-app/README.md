@@ -52,4 +52,12 @@ The same as the executable built from `json.ts` (see [its README](../json/README
 - **API responses**: 1,000 paginated responses of 40 to 160 items, half pretty-printed (about 80 MB);
 - **one large file**: one 16 MB array of generated records.
 
-Results are in journal E33, with the machine load at the time. In short: per byte the addon is faster than the JIT-compiled TypeScript on documents of kilobytes and more, and *slower* on small ones, where crossing the Node-API boundary (argument checks, the buffer's backing store, the call) costs more than validating 160 bytes. `JSON.parse` is listed for context only: it builds the values, decodes the UTF-8 first (with `TextDecoder`), and has no depth limit, so it does different work.
+On a 12-thread i7-10750H at load average 12–18 (a shared machine; compare ratios, not absolute figures), median MB/s:
+
+| Workload | Node 26.8: addon | TypeScript | JSON.parse | addon / TypeScript | Bun 1.3.3: addon | TypeScript | JSON.parse | addon / TypeScript |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| log lines (100,000 × 160 B) | 306 | 380 | 73 | 0.80× | 193 | 398 | 63 | 0.49× |
+| API responses (1,000, 81.7 MB) | 487 | 229 | 46 | 2.13× | 343 | 359 | 39 | 0.96× |
+| one large file (17.0 MB) | 294 | 182 | 21 | 1.62× | 310 | 202 | 34 | 1.53× |
+
+A second Node run gave 0.78×, 1.74× and 1.55×. Journal E33 has the details. In short: the addon is faster than the JIT-compiled TypeScript on the large file under both hosts (about 1.5×) and on the API responses under Node (about 2×), but not under Bun, whose JIT ran the TypeScript about as fast. On small documents it is *slower*: crossing the Node-API boundary (the call, the argument checks, finding the buffer's memory) costs more than validating 160 bytes, and a JIT-compiled loop pays none of that. An app that validates many small values gains nothing from this addon as it is. `JSON.parse` is listed for context only: it builds the values, decodes the UTF-8 first (with `TextDecoder`), and has no depth limit, so it does different work.
