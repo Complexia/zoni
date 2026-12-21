@@ -58,6 +58,12 @@ pub enum ObKind {
     /// A call within a recursive cycle makes the callee's `decreases`
     /// measure smaller than the caller's (termination).
     DecreasesCall(String),
+    /// Where a `decreases` measure must decrease (a loop's back edge, a
+    /// call within a recursive cycle), the measure before is an integer: a
+    /// `number` clause is finite and integral, and the prover's reading of
+    /// every clause, before and after, is its value (each exact-integer
+    /// step in it stays within 2^53). Termination, like `Decreases`.
+    MeasureInteger,
     /// A contract clause calls a function whose body has a loop or
     /// recursion (or lies past the inlining depth). The prover does not
     /// follow such a body in a clause, so it cannot show the call returns
@@ -86,7 +92,7 @@ impl ObKind {
     }
     /// An obligation of a termination proof.
     pub fn is_termination(&self) -> bool {
-        matches!(self, ObKind::Decreases | ObKind::DecreasesCall(_))
+        matches!(self, ObKind::Decreases | ObKind::DecreasesCall(_) | ObKind::MeasureInteger)
     }
     /// An obligation of partial correctness: neither a trap nor termination.
     pub fn is_contract(&self) -> bool {
@@ -110,6 +116,7 @@ impl ObKind {
             ObKind::Exact => "the number stays an exact integer (|v| <= 2^53)".into(),
             ObKind::Decreases => "the loop's `decreases` measure is non-negative and decreases".into(),
             ObKind::DecreasesCall(g) => format!("the recursive call makes `{g}`'s `decreases` measure smaller"),
+            ObKind::MeasureInteger => "the `decreases` measure is an integer where it must decrease (a `number` measure is finite and integral, and computed without rounding)".into(),
             ObKind::Opaque(g) => format!("the call to `{g}` returns without failing (not followed in a clause: `{g}` has a loop, recursion, or lies past the inlining depth)"),
         }
     }
@@ -749,31 +756,114 @@ struct Cx<'m> {
     contract_depth: u32,
 }
 
+/// A termination measure as the prover reads it: one value per clause, an
+/// `SVal::Int` for an integer clause, an `SVal::Num` (exact-integer shadow)
+/// or `SVal::F64` for a `number` clause; and `exact`, the condition under
+/// which that reading is the clause's value: every exact-integer step in it
+/// stayed within 2^53 (the `Exact` conditions its evaluation produced).
+/// Outside `exact`, a `Num` reading is the mathematical result, which the
+/// interpreter's IEEE evaluation need not equal.
+struct Measure {
+    vals: Vec<SVal>,
+    exact: String,
+}
+
+/// One clause of `before`: a non-negative value.
+fn measure_nonneg(b: &SVal) -> String {
+    match b {
+        SVal::Int(y) => format!("(>= {y} 0)"),
+        SVal::Num { nan, int, .. } => and(&not(nan), &format!("(>= {int} 0)")),
+        // `fp.geq` is false for NaN and true for -0.
+        SVal::F64(x) => format!("(fp.geq {x} {})", fp::zero()),
+        _ => {
+            shape_error();
+            "false".into()
+        }
+    }
+}
+
+/// One clause, `after` against `before`: (smaller, equal), comparing values.
+fn measure_cmp(a: &SVal, b: &SVal) -> (String, String) {
+    match (a, b) {
+        (SVal::Int(x), SVal::Int(y)) => (format!("(< {x} {y})"), format!("(= {x} {y})")),
+        (SVal::Num { nan: na, int: x, .. }, SVal::Num { nan: nb, int: y, .. }) => {
+            let ok = and(&not(na), &not(nb));
+            (and(&ok, &format!("(< {x} {y})")), and(&ok, &format!("(= {x} {y})")))
+        }
+        (SVal::Num { .. } | SVal::F64(_), SVal::Num { .. } | SVal::F64(_)) => {
+            let (x, y) = (a.f64(), b.f64());
+            (format!("(fp.lt {x} {y})"), format!("(fp.eq {x} {y})"))
+        }
+        _ => {
+            shape_error();
+            ("false".into(), "false".into())
+        }
+    }
+}
+
 /// `after <lex before`, with `before` non-negative: a termination measure
-/// got smaller in a well-founded order.
-fn measure_lt(before: &[String], after: &[String]) -> String {
+/// got smaller in a well-founded order (given `measure_integer`).
+fn measure_lt(before: &Measure, after: &Measure) -> String {
+    let (before, after) = (&before.vals, &after.vals);
     if before.is_empty() || before.len() != after.len() {
         return "false".into();
     }
     let mut lt = "false".to_string();
     for k in (0..before.len()).rev() {
-        lt = format!("(or (< {a} {b}) (and (= {a} {b}) {lt}))", a = after[k], b = before[k]);
+        let (less, equal) = measure_cmp(&after[k], &before[k]);
+        lt = or(&less, &and(&equal, &lt));
     }
-    let nonneg: Vec<String> = before.iter().map(|b| format!("(>= {b} 0)")).collect();
-    format!("(and {} {lt})", nonneg.join(" "))
+    let nonneg: Vec<String> = before.iter().map(measure_nonneg).collect();
+    and(&and_all(nonneg), &lt)
+}
+
+/// Both readings are the clauses' values, and each clause of `before` is an
+/// integer (for a `number`: not NaN, finite and integral). With
+/// `measure_lt`, the values before then form a descending chain in the
+/// lexicographic order on tuples of natural numbers, which is well-founded.
+fn measure_integer(before: &Measure, after: &Measure) -> String {
+    let mut parts = vec![before.exact.clone(), after.exact.clone()];
+    for b in &before.vals {
+        match b {
+            SVal::Num { nan, .. } => parts.push(not(nan)),
+            SVal::F64(x) => parts.push(fp::is_integral(x)),
+            _ => {}
+        }
+    }
+    and_all(parts)
 }
 
 impl<'m> Cx<'m> {
-    /// A termination measure's value: each clause as an integer term. Its
-    /// well-definedness is not an obligation: any total reading of the
-    /// clauses is a valid measure, and the compiled code never evaluates it.
-    fn measure(&mut self, fr: &mut Frame, dec: &[Expr], reach: &str) -> Vec<String> {
-        let mut out = vec![];
+    /// A termination measure's reading (`Measure`). Its well-definedness
+    /// is not an obligation: any total reading of its clauses is a valid
+    /// measure, and the compiled code never evaluates it. But a `number`
+    /// clause is compared by its IEEE value, as the interpreter evaluates
+    /// it, so the `Exact` conditions of its exact-integer steps are kept, in
+    /// `exact`, for `measure_integer` (journal E32).
+    fn measure(&mut self, fr: &mut Frame, dec: &[Expr], reach: &str) -> Measure {
+        let mut vals = vec![];
+        let mut exact = vec![];
         for d in dec {
-            let v = self.contract_expr(fr, d, reach, false).int();
-            out.push(self.define("Int", &v, "measure"));
+            let before = self.obs.len();
+            self.contract_depth += 1;
+            let v = self.expr_m(fr, d, reach, true);
+            self.contract_depth -= 1;
+            for o in self.obs.drain(before..) {
+                if o.kind == ObKind::Exact {
+                    exact.push(format!("(=> {} {})", o.reach, o.cond));
+                }
+            }
+            let v = match (&d.ty, v) {
+                (Ty::Int(_), v) => SVal::Int(self.define("Int", &v.int(), "measure")),
+                (Ty::F64, v @ (SVal::Num { .. } | SVal::F64(_))) => self.name_val(v, "measure"),
+                (_, v) => {
+                    shape_error();
+                    v
+                }
+            };
+            vals.push(v);
         }
-        out
+        Measure { vals, exact: and_all(exact) }
     }
 
     fn unsupported(&mut self, why: impl Into<String>) {
@@ -1058,7 +1148,7 @@ impl<'m> Cx<'m> {
                 let head = self.define("Bool", &head, "head");
                 // The measure at the head, before the condition runs: a
                 // condition with side effects is part of the iteration.
-                let m0 = if dec.is_empty() { vec![] } else { self.measure(fr, dec, &head) };
+                let m0 = if dec.is_empty() { None } else { Some(self.measure(fr, dec, &head)) };
                 let c = self.expr(fr, cond, &head).bool();
                 let c = self.define("Bool", &c, "loop");
                 let head_env = fr.env.clone();
@@ -1092,9 +1182,10 @@ impl<'m> Cx<'m> {
                             let t = self.contract_expr(fr, i, &a.reach, true).bool();
                             self.ob(fr, ObKind::InvariantPreserved, i.span, &a.reach, t);
                         }
-                        if !dec.is_empty() {
+                        if let Some(m0) = &m0 {
                             let m1 = self.measure(fr, dec, &a.reach);
-                            self.ob(fr, ObKind::Decreases, dec[0].span, &a.reach, measure_lt(&m0, &m1));
+                            self.ob(fr, ObKind::MeasureInteger, dec[0].span, &a.reach, measure_integer(m0, &m1));
+                            self.ob(fr, ObKind::Decreases, dec[0].span, &a.reach, measure_lt(m0, &m1));
                         }
                     }
                     out.ret.extend(after.ret);
@@ -1646,6 +1737,7 @@ impl<'m> Cx<'m> {
                 let before = self.measure(&mut at_entry, &fr.f.contract.decreases, reach);
                 let mut gm = Frame { f: g, env: genv.clone(), entry: genv.clone(), result: None, via: fr.via.clone(), ret_ty: g.ret.clone() };
                 let after = self.measure(&mut gm, &g.contract.decreases, reach);
+                self.ob(fr, ObKind::MeasureInteger, sp, reach, measure_integer(&before, &after));
                 self.ob(fr, ObKind::DecreasesCall(g.name.clone()), sp, reach, measure_lt(&before, &after));
             }
         }
@@ -2014,7 +2106,7 @@ impl Replay {
             ObKind::Implied(_) => *t == T::EnsuresViolated && func == fname,
             ObKind::WellDefined(k) => self.kind_matches(k, span, fname),
             ObKind::Exact | ObKind::Opaque(_) => false,
-            ObKind::Decreases | ObKind::DecreasesCall(_) => trap(T::DecreasesViolated),
+            ObKind::Decreases | ObKind::DecreasesCall(_) | ObKind::MeasureInteger => trap(T::DecreasesViolated),
         }
     }
 }

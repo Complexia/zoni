@@ -243,17 +243,20 @@ impl<'m> Interpreter<'m> {
         Ok((v, finals))
     }
 
-    /// A termination measure: each clause as a mathematical integer, or
-    /// `None` where evaluating it fails. A measure needs no well-definedness
-    /// (the prover reads it totally), so such a point is not checked rather
-    /// than reported as a failure.
-    fn measure(&mut self, frame: &mut Frame, dec: &[Expr]) -> Option<Vec<i128>> {
+    /// A termination measure: each clause as a mathematical integer, or a
+    /// `number` clause as its IEEE value, or `None` where evaluating it
+    /// fails. A measure needs no well-definedness (the prover reads it
+    /// totally), so such a point is not checked rather than reported as a
+    /// failure. A `number` that is NaN, infinite or fractional is a value,
+    /// not a failure: `measure_decreases` rejects it.
+    fn measure(&mut self, frame: &mut Frame, dec: &[Expr]) -> Option<Vec<zoni_core::ir::MeasureValue>> {
         let was = self.math;
         self.math = true;
         let mut out = vec![];
         for d in dec {
             match self.expr(frame, d) {
-                Ok(v) => out.push(v.as_int()),
+                Ok(Value::F64(v)) => out.push(zoni_core::ir::MeasureValue::F64(v)),
+                Ok(v) => out.push(zoni_core::ir::MeasureValue::Int(v.as_int())),
                 Err(_) => {
                     self.math = was;
                     return None;

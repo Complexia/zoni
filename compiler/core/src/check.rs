@@ -25,8 +25,8 @@ pub fn check_module(m: &Module) -> Vec<Diagnostic> {
             }
         });
         for d in measures {
-            if !d.ty.is_int() {
-                diags.push(Diagnostic::error("ZC0001", d.span, format!("invalid Core in `{}`: a `decreases` measure must be an integer, not {}", f.name, d.ty)));
+            if !d.ty.is_int() && d.ty != Ty::F64 {
+                diags.push(Diagnostic::error("ZC0001", d.span, format!("invalid Core in `{}`: a `decreases` measure must be an integer or an f64, not {}", f.name, d.ty)));
             }
         }
         if f.contract.decreases.is_empty() {

@@ -726,6 +726,43 @@ fn strict_builds() {
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
     }
+    // TypeScript measures (journal E32): `number` clauses, proved to be
+    // natural numbers where they must decrease, never assumed to be.
+    let (ok, text) = zoni(&["build", "--strict", "--evidence", ev.to_str().unwrap(), "tests/strict/ts_terminates.ts", "-o", exe.to_str().unwrap()]);
+    assert!(ok && text.contains("strict: every requested guarantee is established"), "{text}");
+    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ev).unwrap()).unwrap();
+    let fns = doc["functions"].as_array().unwrap();
+    assert_eq!(fns.len(), 9, "{doc}");
+    for f in fns {
+        assert_eq!(f["termination"]["status"], "proved", "{f}");
+        assert_eq!(f["termination"]["stated"], true, "{f}");
+        assert_eq!(f["termination"]["by"], "Z3 proved every `decreases` measure it relies on, and every callee terminates", "{f}");
+    }
+    let (ok, text) = zoni(&["build", "--strict", "tests/strict/ts_terminates_fails.ts", "-o", exe.to_str().unwrap()]);
+    assert!(!ok && !exe.exists(), "{text}");
+    let integer = "termination not established: refuted: the `decreases` measure is an integer where it must decrease";
+    for want in [
+        "`noProgress`: termination not established: refuted: the loop's `decreases` measure is non-negative and decreases".to_string(),
+        "`offByOne`: termination not established: refuted: the loop's `decreases` measure is non-negative and decreases".to_string(),
+        format!("`halfSteps`: {integer}"),
+        format!("`infiniteBound`: {integer}"),
+        format!("`nanBound`: {integer}"),
+        format!("`halved`: {integer}"),
+        format!("`down`: {integer}"),
+        "7 requested guarantee(s) not established".to_string(),
+    ] {
+        assert!(text.contains(&want), "missing {want:?} in\n{text}");
+    }
+    // Number lowering drops measures (termination is proved on the
+    // source's Core), and the lowered Core, clones included, is well-formed.
+    let (ok, core) = zoni(&["core", "--lower", "tests/strict/ts_terminates.ts"]);
+    assert!(ok && !core.contains("decreases") && core.contains("fn indexOf.guarded("), "{core}");
+    // The interpreter checks a `number` measure by its IEEE value: past
+    // 2^53 it rounds, and the measure stops decreasing.
+    let (ok, text) = zoni(&["run", "--contracts", "tests/soundness/ts_measures.ts", "rounding", "hex:000000"]);
+    assert!(!ok && text.contains("termination measure did not decrease in `rounding`"), "{text}");
+    let (ok, text) = zoni(&["run", "--contracts", "tests/soundness/ts_measures.ts", "exactSteps", "hex:000000"]);
+    assert!(ok && text.trim() == "3", "{text}");
     // A failed strict build leaves no executable, even when the evidence
     // cannot be written.
     let (ok, text) = zoni(&["build", "--strict", "--evidence", "/nonexistent/evidence.json", "tests/strict/fails.zn", "-o", exe.to_str().unwrap()]);

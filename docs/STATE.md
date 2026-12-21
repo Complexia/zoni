@@ -17,7 +17,7 @@ TypeScript and `.zn` compiled to native code that competes with Rust and C++, wi
 
 | # | Workstream | State |
 | --- | --- | --- |
-| WS1 | Verification integrity: spec challenges, strict builds, evidence | `zoni challenge` (mutants plus Z3, E24); `zoni build --strict` and `--evidence` (E27), with partial correctness, termination, trap freedom and memory safety reported separately. Termination through `decreases` measures proved by Z3 (E29). Four review rounds of that change also fixed older soundness defects: calls in contract clauses and values out of their type's range in clauses. Next: evidence for `zoni verify --save` in the same schema, and TypeScript `decreases` syntax |
+| WS1 | Verification integrity: spec challenges, strict builds, evidence | `zoni challenge` (mutants plus Z3, E24); `zoni build --strict` and `--evidence` (E27), with partial correctness, termination, trap freedom and memory safety reported separately. Termination through `decreases` measures proved by Z3 (E29). Four review rounds of that change also fixed older soundness defects: calls in contract clauses and values out of their type's range in clauses. TypeScript `"decreases .."` directives over `number`, proved finite, integral and non-negative where they must decrease, never assumed (E32, awaiting its adversarial review). Next: evidence for `zoni verify --save` in the same schema |
 | WS2 | Translation verification gaps | Rattle proves the compiled code, and number-lowering restatements are exact (E19). The open gaps are listed in TRUST.md |
 | WS3 | TypeScript compatibility | `zoni analyze` scoreboard over a pinned corpus. Each file's module kind and early errors follow Node 26, including its type stripping and `package.json` reader. A whole-program walk checks agreement over 3,649 corpus files. Merged (E25): inferred return types, module-level literal constants, `Uint8Array<…>` type arguments, optional and default `number` parameters; 57 of 3138 corpus functions eligible |
 | WS4 | Performance | Difference bounds, integer `Math.min`/`max`, exact ratio comparisons, checks omitted where Z3 proves them unreachable (E23), guarded integer entries for exported functions (E26). `bench/http` and `bench/sniff` |
@@ -39,7 +39,7 @@ A binary-content heuristic from a private application is used as a read-only wor
 ## Backlog (priority order)
 
 1. `lowering` branch (in progress): parameter facts that never converge when a helper's result feeds its own argument, plus `requires` lost on specialized parameters. These are gaps found by the JSON workload.
-2. TypeScript `decreases` syntax. A measure could also be inferred for simple counting loops.
+2. Adversarial review of TypeScript measures (E32, branch `tsdec`). Then: measures inferred for counting loops, with the obligations E32 lists, and number lowering's range facts as loop-head facts for source proofs (most E32 measures need `"invariant i >= 0"` only for lack of them).
 3. One evidence schema for `zoni verify --save` and `zoni build --evidence`, and `zoni evidence` checking build evidence against the executable's hash.
 4. TS compatibility: work the top blockers from the `zoni analyze` scoreboard (strings, arrays, objects, closures, classes).
 5. An end-to-end demo importing a compiled addon into a TypeScript app; `zoni.toml`. The addon still writes `foo.c` next to the output, so a user's own `foo.c` is overwritten. Counterexample replay clamps slice elements to 0..255 whatever the element type (affects reports only).

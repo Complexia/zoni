@@ -164,7 +164,9 @@ fn terminates(m: &Module, proofs: &[zoni_prove::FnProof], established: &BTreeMap
                 if p.unsupported.is_some() || p.vacuous {
                     return Err("its proof is unsupported or vacuous".into());
                 }
-                if let Some(o) = p.obligations.iter().find(|o| o.kind.is_termination() && o.status != Ob::Proved) {
+                // A refuted one first: it names the reason, with a replayed input.
+                let open = |o: &&zoni_prove::Obligation| o.kind.is_termination() && o.status != Ob::Proved;
+                if let Some(o) = p.obligations.iter().filter(open).find(|o| matches!(o.status, Ob::Refuted { .. })).or_else(|| p.obligations.iter().find(open)) {
                     return Err(format!("{}: {}", ob_status(&o.status), o.kind.describe()));
                 }
                 let relied = |k: &zoni_prove::ObKind| k.is_contract() && !matches!(k, zoni_prove::ObKind::Ensures(_) | zoni_prove::ObKind::Implied(_));

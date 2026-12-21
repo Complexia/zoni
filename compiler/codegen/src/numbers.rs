@@ -330,6 +330,7 @@ type Observations = Vec<(FnId, usize, Option<Range>)>;
 /// iterated until the assumed facts equal the observed ones; if that does
 /// not happen within a few rounds, nothing is specialized.
 pub fn lower_numbers(m: &Module) -> (Module, Report) {
+    let m = &without_measures(m);
     let internal = clone_internal_entries(m);
     let (guarded, gids) = guard_exported_entries(&internal);
     let (mut out, report, facts) = lower_fixpoint(&guarded, &gids);
@@ -349,6 +350,38 @@ pub fn lower_numbers(m: &Module) -> (Module, Report) {
     }
     state_guard_ranges(&mut out, &gids);
     (out, report)
+}
+
+/// `m` without termination measures, on functions and loops. Termination
+/// is proved on the source's Core (journal E29). A measure over lowered
+/// types would need its own restatement, and a `number` measure kept on a
+/// function whose parameters become `i64` would no longer be well-typed
+/// Core. Clones and guarded copies are made from this module, so none of
+/// them carries one either. `decreases_stated` is kept: it describes the
+/// source.
+fn without_measures(m: &Module) -> Module {
+    fn strip(b: &mut Block) {
+        for s in b {
+            match &mut s.kind {
+                StmtKind::While { body, step, dec, .. } => {
+                    dec.clear();
+                    strip(body);
+                    strip(step);
+                }
+                StmtKind::If { then_, else_, .. } => {
+                    strip(then_);
+                    strip(else_);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = m.clone();
+    for f in &mut out.functions {
+        f.contract.decreases.clear();
+        strip(&mut f.body);
+    }
+    out
 }
 
 /// Give each guarded clone a `requires` for the range its guard

@@ -70,10 +70,11 @@ pub struct Contract {
     pub allocations: Option<u64>,
     /// The function promises that no trap is reachable.
     pub panics_never: bool,
-    /// A termination measure for recursion: integer expressions over the
-    /// parameters (contract semantics), compared lexicographically. Every
-    /// call to a function in the same call-graph cycle must make it smaller,
-    /// and it is never negative where such a call happens.
+    /// A termination measure for recursion: integer or `f64` expressions
+    /// over the parameters (contract semantics), compared lexicographically.
+    /// Every call to a function in the same call-graph cycle must make it
+    /// smaller, and it is a natural number (an `f64` one finite, integral
+    /// and non-negative) where such a call happens.
     pub decreases: Vec<Expr>,
     /// The source states a termination measure (on the function or a loop),
     /// so termination is a requested guarantee. Implicit measures, such as a
@@ -146,9 +147,11 @@ pub enum StmtKind {
     /// the loop. A `for (init; cond; update)` loop lowers to this form.
     /// `inv` are loop invariants: boolean clauses that hold each time the
     /// condition is about to be evaluated (contract semantics: mathematical
-    /// integers). `dec` is a termination measure: integer clauses, compared
-    /// lexicographically, that every iteration makes smaller and that are
-    /// never negative when the body runs. Empty: termination is not claimed.
+    /// integers). `dec` is a termination measure: integer or `f64` clauses,
+    /// compared lexicographically, that every iteration makes smaller and
+    /// that are natural numbers (an `f64` one finite, integral and
+    /// non-negative) at the start of every iteration that goes back to the
+    /// condition. Empty: termination is not claimed.
     While { cond: Expr, body: Block, step: Block, inv: Vec<Expr>, dec: Vec<Expr> },
     Break,
     Continue,
@@ -473,17 +476,40 @@ pub fn walk_expr<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
     }
 }
 
+/// One clause of a termination measure's value: an integer clause's
+/// mathematical integer, or a `number` (`f64`) clause's IEEE value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MeasureValue {
+    Int(i128),
+    F64(f64),
+}
+
+impl MeasureValue {
+    /// A natural number: non-negative, and for an `f64` also finite and
+    /// integral (`-0` is zero). NaN, the infinities and fractions are not.
+    pub fn is_natural(self) -> bool {
+        match self {
+            MeasureValue::Int(v) => v >= 0,
+            MeasureValue::F64(v) => v.is_finite() && v.trunc() == v && v >= 0.0,
+        }
+    }
+}
+
 /// Termination measures: `after` is lexicographically smaller than
-/// `before`, and every component of `before` is non-negative (so the
-/// measures form a well-founded order). Measures of different lengths are
-/// never comparable.
-pub fn measure_decreases(before: &[i128], after: &[i128]) -> bool {
-    if before.len() != after.len() || before.is_empty() || before.iter().any(|&b| b < 0) {
+/// `before`, and every component of `before` is a natural number (so the
+/// measures form a well-founded order). Components are compared by value
+/// (`-0` equals `+0`; NaN is never smaller or equal). Measures of different
+/// lengths are never comparable.
+pub fn measure_decreases(before: &[MeasureValue], after: &[MeasureValue]) -> bool {
+    if before.len() != after.len() || before.is_empty() || !before.iter().all(|b| b.is_natural()) {
         return false;
     }
     for (a, b) in after.iter().zip(before) {
-        if a != b {
-            return a < b;
+        match (a, b) {
+            (MeasureValue::Int(x), MeasureValue::Int(y)) if x != y => return x < y,
+            (MeasureValue::F64(x), MeasureValue::F64(y)) if x != y => return x < y,
+            (MeasureValue::Int(_), MeasureValue::Int(_)) | (MeasureValue::F64(_), MeasureValue::F64(_)) => {}
+            _ => return false,
         }
     }
     false
@@ -645,5 +671,40 @@ mod scc_tests {
         assert_ne!(comp[0], comp[1]);
         assert_ne!(comp[4], comp[0]);
         assert_eq!(cyclic, vec![false, true, true, true, false]);
+    }
+}
+
+#[cfg(test)]
+mod measure_tests {
+    use super::MeasureValue::{F64, Int};
+    use super::*;
+
+    #[test]
+    fn integer_measures() {
+        assert!(measure_decreases(&[Int(3)], &[Int(2)]));
+        assert!(measure_decreases(&[Int(0)], &[Int(-1)]), "the value after may be negative");
+        assert!(!measure_decreases(&[Int(-1)], &[Int(-2)]), "the value before may not");
+        assert!(!measure_decreases(&[Int(2)], &[Int(2)]));
+        assert!(measure_decreases(&[Int(1), Int(0)], &[Int(0), Int(10)]));
+        assert!(!measure_decreases(&[], &[]));
+        assert!(!measure_decreases(&[Int(1)], &[Int(0), Int(0)]));
+    }
+
+    #[test]
+    fn number_measures() {
+        assert!(measure_decreases(&[F64(3.0)], &[F64(2.0)]));
+        assert!(measure_decreases(&[F64(-0.0)], &[F64(-1.0)]), "-0 is zero");
+        assert!(measure_decreases(&[F64(1.0)], &[F64(0.5)]), "only the value before must be a natural number");
+        assert!(measure_decreases(&[F64(1e300)], &[F64(0.0)]), "every finite integral double is an integer");
+        for bad in [0.5, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!measure_decreases(&[F64(bad)], &[F64(-2.0)]), "{bad} is not a natural number");
+        }
+        assert!(!measure_decreases(&[F64(2.0)], &[F64(f64::NAN)]), "NaN is not smaller");
+        assert!(!measure_decreases(&[F64(0.0), F64(1.0)], &[F64(-0.0), F64(1.0)]), "-0 equals +0");
+        assert!(measure_decreases(&[F64(0.0), F64(1.0)], &[F64(-0.0), F64(0.0)]));
+        // 2^53 + 4 - 1 rounds back to 2^53 + 4.
+        let big = 9007199254740996.0;
+        assert!(!measure_decreases(&[F64(big)], &[F64(big - 1.0)]));
+        assert!(!measure_decreases(&[Int(1)], &[F64(0.0)]), "clauses of different types never compare");
     }
 }
