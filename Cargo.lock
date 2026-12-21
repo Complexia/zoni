@@ -1080,8 +1080,10 @@ version = "0.0.1"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
+ "oxc_ast_visit",
  "oxc_parser",
  "oxc_span",
+ "oxc_syntax",
  "zoni-core",
  "zoni-interp",
 ]

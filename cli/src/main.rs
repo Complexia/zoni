@@ -60,6 +60,13 @@ enum Cmd {
         /// Also compare a proved Rattle build (Bazel; slow the first time).
         #[arg(long)]
         rattle_proved: bool,
+        /// Also build the Node-API addon (`--target node`) and compare it
+        /// loaded in Node.
+        #[arg(long)]
+        addon: bool,
+        /// Also compare the addon loaded in Bun (needs `bun`).
+        #[arg(long)]
+        addon_bun: bool,
     },
     /// Check effect and resource budgets, and print the evidence report.
     Verify {
@@ -129,6 +136,13 @@ enum Cmd {
         /// plus the source and executable hashes and the trusted base.
         #[arg(long)]
         evidence: Option<PathBuf>,
+        /// `exe` (an executable) or `node` (with `--backend c`: a Node-API
+        /// addon that Node and Bun load with `require`, written to `-o`
+        /// exactly as given, by default FILE with the extension `.node`;
+        /// plus TypeScript declarations next to it with the extension
+        /// `.d.ts`, which never replace a `.d.ts` that zoni did not write).
+        #[arg(long, default_value = "exe")]
+        target: String,
     },
     /// Prove contracts and trap freedom with Z3 (`$ZONI_Z3` or `z3` on PATH).
     ///
@@ -324,12 +338,25 @@ fn real_main() -> ExitCode {
             }
             if violated || diags.iter().any(|d| d.is_error()) { ExitCode::FAILURE } else { ExitCode::SUCCESS }
         }
-        Cmd::Build { file, output, no_lower, emit_c, cc, opt, backend, proved, no_trap_proofs, strict, evidence } => {
+        Cmd::Build { file, output, no_lower, emit_c, cc, opt, backend, proved, no_trap_proofs, strict, evidence, target } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
-            let output = output.unwrap_or_else(|| file.with_extension(""));
+            let node = match (target.as_str(), backend.as_str()) {
+                ("exe", _) => false,
+                ("node", "c") => true,
+                ("node", _) => {
+                    eprintln!("error: `--target node` needs `--backend c`");
+                    return ExitCode::from(2);
+                }
+                (other, _) => {
+                    eprintln!("error: unknown target `{other}` (exe, node)");
+                    return ExitCode::from(2);
+                }
+            };
+            let output = output.unwrap_or_else(|| if node { file.with_extension("node") } else { file.with_extension("") });
             let trap_proofs = !no_trap_proofs && !no_lower;
             let mut info = strict::Built::default();
             let built = match backend.as_str() {
+                "c" if node => build_addon(&src, !no_lower, &output, emit_c, &cc, &opt, trap_proofs).map(|t| info.trap_free = Some(t)),
                 "c" => build_native(&src, !no_lower, &output, emit_c, &cc, &opt, trap_proofs).map(|t| info.trap_free = Some(t)),
                 "rust" => build_rust(&src, !no_lower, &output, emit_c),
                 "rattle" if proved => build_rattle_proved(&src, !no_lower, &output, false).map(|o| info.rattle = Some(o)),
@@ -349,14 +376,18 @@ fn real_main() -> ExitCode {
                     info.ranges = Some(ranges_established(&zoni_codegen::numbers::lower_numbers(&out.module).0));
                 }
                 let v = verify_module(&src, &out.module, prove_options_build());
-                let settings = strict::Settings { backend: &backend, proved, lowered: !no_lower, trap_proofs: trap_proofs && backend == "c", output: &output, strict, cc: &cc };
+                let settings = strict::Settings { backend: &backend, proved, lowered: !no_lower, trap_proofs: trap_proofs && backend == "c", output: &output, strict, cc: &cc, target: &target };
                 let (mut doc, failures) = strict::assemble(&src, &file, &out.module, &v, &info, &settings);
                 // A failed strict build leaves nothing behind that could be
-                // mistaken for its output: not the executable, not the C.
+                // mistaken for its output: not the executable or addon, not
+                // the C, not the addon's declarations (which this build wrote).
                 let failed = strict && !failures.is_empty();
                 if failed {
                     let _ = std::fs::remove_file(&output);
                     let _ = std::fs::remove_file(output.with_extension("c"));
+                    if node {
+                        let _ = std::fs::remove_file(output.with_extension("d.ts"));
+                    }
                     doc["output"]["removed"] = serde_json::json!(true);
                 }
                 if let Some(p) = &evidence {
@@ -364,6 +395,9 @@ fn real_main() -> ExitCode {
                         eprintln!("error: cannot write {}: {e}", p.display());
                         if strict {
                             let _ = std::fs::remove_file(&output);
+                            if node {
+                                let _ = std::fs::remove_file(output.with_extension("d.ts"));
+                            }
                         }
                         return ExitCode::from(2);
                     }
@@ -383,7 +417,7 @@ fn real_main() -> ExitCode {
             eprintln!("built {}", output.display());
             ExitCode::SUCCESS
         }
-        Cmd::Diff { file, cases, seed, no_node, native, rust, rattle, rattle_proved } => {
+        Cmd::Diff { file, cases, seed, no_node, native, rust, rattle, rattle_proved, addon, addon_bun } => {
             let Some(src) = load(&file) else { return ExitCode::from(2) };
             let out = frontend(&src);
             report(&src, &out.diagnostics, false);
@@ -419,6 +453,19 @@ fn real_main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 engines.push(Box::new(diff::Process { label: "native".into(), program: exe, args: vec![] }));
+            }
+            if addon || addon_bun {
+                let lib = tmp.join("addon.node");
+                let _ = std::fs::create_dir_all(&tmp);
+                if let Err(e) = build_addon(&src, true, &lib, false, "clang", "-O2", true) {
+                    eprintln!("{e}");
+                    return ExitCode::FAILURE;
+                }
+                for (on, host) in [(addon, "node"), (addon_bun, "bun")] {
+                    if on {
+                        engines.push(Box::new(diff::addon_engine(host, &lib, &lib.with_extension("d.ts"))));
+                    }
+                }
             }
             if rust {
                 let exe = tmp.join("rust");
@@ -786,6 +833,50 @@ fn build_native(src: &SourceFile, lower: bool, output: &std::path::Path, emit_c:
     if !status.success() {
         return Err(format!("{cc} failed with {status}"));
     }
+    Ok(trap_free.iter().map(|&i| module.functions[i as usize].name.clone()).collect())
+}
+
+/// Like `build_native`, but a Node-API addon and its TypeScript declarations.
+fn build_addon(src: &SourceFile, lower: bool, output: &std::path::Path, emit_c: bool, cc: &str, opt: &str, trap_proofs: bool) -> Result<Vec<String>, String> {
+    let module = lowered_module(src, lower)?;
+    let source = frontend(src).module;
+    let trap_free = if trap_proofs { proved_trap_free(&module) } else { Default::default() };
+    for &i in &trap_free {
+        eprintln!("`{}`: Z3 proved the lowered code free of traps; its run-time checks are omitted", module.functions[i as usize].name);
+    }
+    let a = zoni_backend_c::emit_addon(&module, &source, &trap_free).map_err(|e| format!("error: {}", e.0))?;
+    for (f, why) in &a.skipped {
+        eprintln!("warning: `{f}` is not in the addon: {why}");
+    }
+    if a.exported.is_empty() {
+        return Err("error: no exported function can cross the Node-API boundary".into());
+    }
+    // `foo.node` next to `foo.ts`: `foo.d.ts` may be the user's own.
+    let dts = output.with_extension("d.ts");
+    match std::fs::read(&dts) {
+        Ok(old) if !old.starts_with(zoni_backend_c::DTS_HEADER.as_bytes()) => {
+            return Err(format!("error: {} exists and was not generated by zoni; not overwriting it (choose another output with -o)", dts.display()));
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("cannot read {}: {e}", dts.display())),
+        _ => {}
+    }
+    let c_path = output.with_extension("c");
+    std::fs::write(&c_path, &a.c).map_err(|e| format!("cannot write {}: {e}", c_path.display()))?;
+    std::fs::write(&dts, &a.dts).map_err(|e| format!("cannot write {}: {e}", dts.display()))?;
+    let mut cmd = std::process::Command::new(cc);
+    cmd.args([opt, "-std=gnu11", "-fwrapv", "-w", "-shared", "-fPIC", "-fvisibility=hidden", "-o"]).arg(output).arg(&c_path).arg("-lm");
+    if cfg!(target_os = "macos") {
+        // Node-API symbols resolve against the host process at load time.
+        cmd.args(["-undefined", "dynamic_lookup"]);
+    }
+    let status = cmd.status().map_err(|e| format!("cannot run {cc}: {e}"))?;
+    if !emit_c {
+        let _ = std::fs::remove_file(&c_path);
+    }
+    if !status.success() {
+        return Err(format!("{cc} failed with {status}"));
+    }
+    eprintln!("exports {}; declarations in {}", a.exported.join(", "), dts.display());
     Ok(trap_free.iter().map(|&i| module.functions[i as usize].name.clone()).collect())
 }
 

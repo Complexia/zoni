@@ -3,3 +3,4 @@
 *.o
 /benchmarks/results/*.tmp
 /corpus/src/
+__pycache__/

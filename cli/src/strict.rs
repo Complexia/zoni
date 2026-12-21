@@ -51,6 +51,8 @@ pub struct Settings<'a> {
     pub trap_proofs: bool,
     pub output: &'a std::path::Path,
     pub strict: bool,
+    /// `exe` or `node` (a Node-API addon).
+    pub target: &'a str,
     /// The C compiler, for the trusted base.
     pub cc: &'a str,
 }
@@ -442,6 +444,9 @@ pub fn assemble(src: &SourceFile, path: &std::path::Path, m: &Module, v: &Verify
             ("rust", _) => t.push("the Rattle backend's translation, and rustc"),
             _ => t.push("the Rattle backend's translation"),
         }
+        if s.target == "node" {
+            t.push("the Node-API glue (argument checks and result conversions) and the host's Node-API implementation (Node or Bun)");
+        }
         if s.lowered {
             t.push("number lowering's specializations, checked by differential tests; on the Rattle path, Rattle re-proves the bounds they rely on");
         }
@@ -454,6 +459,7 @@ pub fn assemble(src: &SourceFile, path: &std::path::Path, m: &Module, v: &Verify
         "source": {"path": path.display().to_string(), "sha256": sha256_bytes(src.text.as_bytes())},
         "output": {"path": s.output.display().to_string(), "sha256": sha256_file(s.output)},
         "backend": if s.backend == "rattle" && s.proved { "rattle-proved" } else { s.backend },
+        "target": s.target,
         "number_lowering": s.lowered,
         "trap_proofs": s.trap_proofs,
         "z3": z3_version(),

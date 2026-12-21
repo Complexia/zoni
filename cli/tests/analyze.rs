@@ -202,6 +202,14 @@ fn agrees_with_check() {
         let text = std::fs::read_to_string(&p).unwrap();
         let want: Vec<&str> = text.lines().filter_map(|l| l.trim().strip_prefix("// expect: ")).map(str::trim).collect();
         let d = analyze(&[p.to_str().unwrap()]);
+        // A module-level early error rejects the whole file, as a syntax
+        // error does: its functions are not counted.
+        let syntax = d["roots"][0]["syntax_errors"].as_array().unwrap();
+        if !syntax.is_empty() {
+            assert_eq!(want, ["ZT0001"], "{}: {syntax:?}", p.display());
+            assert_eq!(d["totals"]["functions"], 0, "{}", p.display());
+            continue;
+        }
         assert!(d["totals"]["eligible"].as_u64() < d["totals"]["functions"].as_u64(), "{}", p.display());
         let codes: Vec<String> = d["functions"].as_array().unwrap().iter().flat_map(|f| f["blockers"].as_array().unwrap().iter().map(|b| b["code"].as_str().unwrap().to_string())).collect();
         for w in want {
