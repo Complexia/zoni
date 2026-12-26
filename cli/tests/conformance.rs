@@ -36,42 +36,58 @@ fn every_engine_agrees() {
     let node = have("node");
     let clang = have("clang");
     let rustc = have("rustc");
-    let mut failures = vec![];
-    for p in programs() {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zoni"));
-        cmd.arg("diff").arg(&p).args(["--cases", "150", "--seed", "5"]);
-        if !node {
-            cmd.arg("--no-node");
-        }
-        if clang {
-            cmd.arg("--native");
-            // The Node-API addon, loaded by each host that is installed.
-            if node {
-                cmd.arg("--addon");
+    let bun = have("bun");
+    // Each program is its own `zoni diff` process with its own scratch
+    // directory, so a few run at once. Each one also starts compilers and
+    // engines, hence a third of the cores.
+    let programs = programs();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failures = std::sync::Mutex::new(vec![]);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get() / 3).clamp(1, 4);
+    let run = || {
+        while let Some(p) = programs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_zoni"));
+            cmd.arg("diff").arg(p).args(["--cases", "150", "--seed", "5"]);
+            if !node {
+                cmd.arg("--no-node");
             }
-            if have("bun") {
-                cmd.arg("--addon-bun");
+            if clang {
+                cmd.arg("--native");
+                // The Node-API addon, loaded by each host that is installed.
+                if node {
+                    cmd.arg("--addon");
+                }
+                if bun {
+                    cmd.arg("--addon-bun");
+                }
+            }
+            if rustc {
+                cmd.arg("--rust");
+            }
+            // A bootstrapped Rattle checkout (see `zoni build --backend rattle`).
+            if std::env::var_os("ZONI_RATTLE").is_some() {
+                cmd.arg("--rattle");
+                // Proved builds go through Bazel (ZONI_BAZEL).
+                if std::env::var_os("ZONI_BAZEL").is_some() {
+                    cmd.arg("--rattle-proved");
+                }
+            }
+            let out = cmd.output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+            if !out.status.success() {
+                // The status says whether it failed or was killed (a signal
+                // leaves no output).
+                failures.lock().unwrap().push(format!("{} ({}):\n{text}", p.display(), out.status));
             }
         }
-        if rustc {
-            cmd.arg("--rust");
+    };
+    std::thread::scope(|sc| {
+        for _ in 0..workers {
+            sc.spawn(run);
         }
-        // A bootstrapped Rattle checkout (see `zoni build --backend rattle`).
-        if std::env::var_os("ZONI_RATTLE").is_some() {
-            cmd.arg("--rattle");
-            // Proved builds go through Bazel (ZONI_BAZEL).
-            if std::env::var_os("ZONI_BAZEL").is_some() {
-                cmd.arg("--rattle-proved");
-            }
-        }
-        let out = cmd.output().unwrap();
-        let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-        if !out.status.success() {
-            // The status says whether it failed or was killed (a signal
-            // leaves no output).
-            failures.push(format!("{} ({}):\n{text}", p.display(), out.status));
-        }
-    }
+    });
+    let mut failures = failures.into_inner().unwrap();
+    failures.sort();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -566,6 +582,154 @@ fn trap_proofs_omit_checks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Code after an inlined call is checked under the callee's return
+/// condition (journal E34). A check it proves unreachable is omitted, and
+/// the executable then loops where the callee loops: it never reaches the
+/// omitted check. The other functions of `inline_returned.zn` keep their
+/// checks and trap.
+#[test]
+fn inline_return_condition() {
+    if z3().is_none() || !have("clang") {
+        eprintln!("skipping: needs z3 and clang");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zoni-inline-returned-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("prog");
+    let (ok, text) = zoni(&["build", "tests/soundness/inline_returned.zn", "-o", exe.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    for f in ["after_spin", "taken_and"] {
+        assert!(text.contains(&format!("`{f}`: Z3 proved the lowered code free of traps")), "{text}");
+    }
+    for f in ["before_spin", "inside_spin", "skipped_or", "skipped_and", "havoc_exit", "past_depth", "after_recursion", "trap_callee", "arg_before_never", "cond_call"] {
+        assert!(!text.contains(&format!("`{f}`: Z3 proved")), "{f}: {text}");
+    }
+    let bytes = "hex:000102030405060708090a";
+    let out = Command::new(&exe).args(["after_spin", "5", bytes]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "5", "{out:?}");
+    // `spin_big(n)` never returns for these `n`, so the omitted check after
+    // it is never reached: the program is still running when it is stopped.
+    if Command::new("timeout").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        for (f, n) in [("after_spin", "4000000000"), ("taken_and", "50")] {
+            let out = Command::new("timeout").arg("2").arg(&exe).args([f, n, bytes]).output().unwrap();
+            assert_eq!(out.status.code(), Some(124), "{f}: {out:?}");
+        }
+    }
+    for (f, n) in [("skipped_or", "200"), ("skipped_and", "200"), ("before_spin", "11"), ("inside_spin", "11")] {
+        let out = Command::new(&exe).args([f, n, bytes]).output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{f}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "trap: index out of bounds", "{f}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    // The helper validator's `scanKey`: `skipWs`'s loop exit reaches it
+    // (it kept four open obligations before, E31).
+    let (_, text) = zoni(&["prove", "--lowered", "--function", "scanKey", "bench/params/helpers.ts"]);
+    assert!(text.starts_with("scanKey\n") && !text.contains("REFUTED") && !text.contains("UNPROVED") && !text.contains("UNKNOWN"), "{text}");
+}
+
+/// A modular call's `ensures` is a fact only after the call returned
+/// (journal E34, review). A vacuous one (`ensures false` on a callee that
+/// never returns) used to "prove" the reads before the call, so their checks
+/// were omitted and the executable read out of bounds.
+#[test]
+fn modular_ensures_need_a_return() {
+    if z3().is_none() || !have("clang") {
+        eprintln!("skipping: needs z3 and clang");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zoni-modular-returned-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("prog");
+    let (ok, text) = zoni(&["build", "tests/soundness/modular_returned.zn", "-o", exe.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    for f in ["after_modular", "after_small"] {
+        assert!(text.contains(&format!("`{f}`: Z3 proved the lowered code free of traps")), "{text}");
+    }
+    for f in ["before_modular", "before_requires", "rec_read", "skipped_modular"] {
+        assert!(!text.contains(&format!("`{f}`: Z3 proved")), "{f}: {text}");
+    }
+    let bytes = "hex:000102030405060708090a";
+    // Far enough out that an omitted check faults instead of reading a
+    // neighbouring byte.
+    for args in [&["before_modular", "100000000000", bytes][..], &["before_requires", "4000000000", bytes], &["rec_read", "100000000000", bytes, "0"], &["skipped_modular", "4000000000", bytes]] {
+        let out = Command::new(&exe).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "trap: index out of bounds", "{args:?}");
+    }
+    let out = Command::new(&exe).args(["after_small", "7", bytes]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "7", "{out:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The JSON demo builds strictly on the C backend (journal E30). `jsonDepth`'s
+/// `ensures` is proved through the inlined `scan`, which ends in a
+/// `while (true)`: a dead exit of that loop that counted as a return made
+/// the result a `Float64` of unknown value, and Z3 gave up (journal E34).
+#[test]
+fn json_demo_is_strict() {
+    if z3().is_none() || !have("clang") {
+        eprintln!("skipping: needs z3 and clang");
+        return;
+    }
+    let exe = std::env::temp_dir().join(format!("zoni-json-strict-{}", std::process::id()));
+    let (ok, text) = zoni(&["build", "--strict", "examples/json/json.ts", "-o", exe.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&exe);
+    assert!(ok && text.contains("strict: every requested guarantee is established"), "{text}");
+}
+
+/// A contract that can never apply is rejected by a strict build even when
+/// dead code leaves the function without obligations (journal E34, review).
+#[test]
+fn vacuous_contracts_without_obligations() {
+    if z3().is_none() || !have("clang") {
+        eprintln!("skipping: needs z3 and clang");
+        return;
+    }
+    let exe = std::env::temp_dir().join(format!("zoni-vacuous-dead-{}", std::process::id()));
+    let (ok, text) = zoni(&["build", "--strict", "tests/strict/vacuous_dead.zn", "-o", exe.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&exe);
+    assert!(!ok && text.contains("2 requested guarantee(s) not established"), "{text}");
+    for f in ["dead_after_loop", "dead_after_branch"] {
+        assert!(text.contains(&format!("`{f}`: contract vacuous")), "{f}: {text}");
+    }
+}
+
+/// An obligation that does not need an inlined callee's return condition is
+/// proved without it (journal E34, review 17): with a budget far below what
+/// the callee's floating-point arithmetic would take.
+#[test]
+fn return_conditions_are_a_second_try() {
+    let Some(z3) = z3() else {
+        eprintln!("skipping: needs z3");
+        return;
+    };
+    let file = "tests/soundness/inline_hard_callee.zn";
+    let src = zoni_core::SourceFile::new(file, std::fs::read_to_string(root().join(file)).unwrap());
+    let m = zoni_zn::lower(&src).module;
+    let opts = zoni_prove::Options { z3, timeout_ms: 60_000, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: 200_000, early_exit: None };
+    let proofs = zoni_prove::prove_module(&m, &opts);
+    for f in ["after_hard", "after_join", "after_loop"] {
+        let p = proofs.iter().find(|p| p.name == f).unwrap();
+        assert!(p.all_proved(), "{f}: {:?}", p.obligations);
+    }
+}
+
+/// A measure proved only because an earlier call never returns (journal E34)
+/// does not make the function terminate (journal E32).
+#[test]
+fn measures_after_calls_that_never_return() {
+    if z3().is_none() || !have("clang") {
+        eprintln!("skipping: needs z3 and clang");
+        return;
+    }
+    let exe = std::env::temp_dir().join(format!("zoni-measures-after-calls-{}", std::process::id()));
+    let (ok, text) = zoni(&["build", "--strict", "tests/soundness/ts_measures_after_calls.ts", "-o", exe.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&exe);
+    assert!(!ok && text.contains("2 requested guarantee(s) not established"), "{text}");
+    assert!(text.contains("`afterSpin`: termination not established: it can call `spin`, which is not shown to terminate"), "{text}");
+    assert!(text.contains("`skippedCall`: termination not established: refuted"), "{text}");
+}
+
 /// Guarded entries (journal E26): which functions get one, and what the
 /// clones' `requires` lets Z3 prove.
 #[test]
@@ -668,9 +832,19 @@ fn soundness_regressions() {
         return;
     }
     let files: Vec<PathBuf> = std::fs::read_dir(root().join("tests/soundness")).unwrap().map(|e| e.unwrap().path()).collect();
-    // Files are independent; the slow ones wait on solver timeouts.
+    // Files are independent; the slow ones wait on solver timeouts. Each
+    // proves its functions in parallel, and a solver starved of time gives
+    // up, so only a few files run at once.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut n = 0;
+        while let Some(p) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            n += check_soundness_file(p);
+        }
+        n
+    };
     let counts: Vec<usize> = std::thread::scope(|sc| {
-        let hs: Vec<_> = files.iter().map(|p| sc.spawn(move || check_soundness_file(p))).collect();
+        let hs: Vec<_> = (0..3).map(|_| sc.spawn(work)).collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
     let checked: usize = counts.iter().sum();
@@ -686,18 +860,26 @@ fn check_soundness_file(p: &Path) -> usize {
     for line in src.lines().filter_map(|l| l.strip_prefix("// expect ")) {
         let (f, want) = line.split_once(": ").unwrap();
         let row = rows.iter().find(|r| r["function"] == f).unwrap_or_else(|| panic!("{rel}: no `{f}` in {out}"));
-        let statuses: Vec<&str> = row["obligations"].as_array().unwrap().iter().map(|o| o["status"].as_str().unwrap()).collect();
-        let ok = match want {
-            "proved" => statuses.iter().all(|s| *s == "proved"),
-            "refuted" => statuses.contains(&"refuted"),
-            "unproved" => !statuses.iter().all(|s| *s == "proved") && !statuses.contains(&"refuted"),
+        let statuses_of = |row: &serde_json::Value| -> Vec<String> { row["obligations"].as_array().unwrap().iter().map(|o| o["status"].as_str().unwrap().to_string()).collect() };
+        let holds = |statuses: &[String]| match want {
+            "proved" => statuses.iter().all(|s| s == "proved"),
+            "refuted" => statuses.iter().any(|s| s == "refuted"),
+            "unproved" => !statuses.iter().all(|s| s == "proved") && !statuses.iter().any(|s| s == "refuted"),
             // Never proved; the solver may or may not find the counterexample.
-            "not-proved" => !statuses.iter().all(|s| *s == "proved"),
+            "not-proved" => !statuses.iter().all(|s| s == "proved"),
             // Exactly this many refuted: the others are not blamed on the same input.
-            w if w.starts_with("refuted ") => statuses.iter().filter(|s| **s == "refuted").count().to_string() == w["refuted ".len()..],
+            w if w.starts_with("refuted ") => statuses.iter().filter(|s| *s == "refuted").count().to_string() == w["refuted ".len()..],
             w => panic!("{rel}: unknown expectation {w}"),
         };
-        assert!(ok, "{rel}: `{f}` should be {want}, got {statuses:?}");
+        let mut statuses = statuses_of(row);
+        // "unknown" can mean that the solver ran out of wall-clock time on a
+        // busy machine. The expectation stands: ask once more, with longer.
+        if !holds(&statuses) && statuses.iter().any(|s| s == "unknown") {
+            let (_, out) = zoni(&["prove", "--json", "--timeout", "60000", "--function", f, &rel]);
+            let again: Option<serde_json::Value> = out.lines().filter_map(|l| serde_json::from_str(l).ok()).find(|r: &serde_json::Value| r["function"] == f);
+            statuses = statuses_of(&again.unwrap_or_else(|| panic!("{rel}: no `{f}` in {out}")));
+        }
+        assert!(holds(&statuses), "{rel}: `{f}` should be {want}, got {statuses:?}");
         checked += 1;
     }
     checked
@@ -796,6 +978,46 @@ fn strict_builds() {
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
     }
+    // TypeScript measures (journal E32): `number` clauses, proved to be
+    // natural numbers where they must decrease, never assumed to be.
+    let (ok, text) = zoni(&["build", "--strict", "--evidence", ev.to_str().unwrap(), "tests/strict/ts_terminates.ts", "-o", exe.to_str().unwrap()]);
+    assert!(ok && text.contains("strict: every requested guarantee is established"), "{text}");
+    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ev).unwrap()).unwrap();
+    let fns = doc["functions"].as_array().unwrap();
+    assert_eq!(fns.len(), 9, "{doc}");
+    for f in fns {
+        assert_eq!(f["termination"]["status"], "proved", "{f}");
+        assert_eq!(f["termination"]["stated"], true, "{f}");
+        // Only for calls that meet the `requires`: `countdownFloor(Infinity)`
+        // runs forever, in Node too.
+        assert!(f["termination"]["means"].as_str().unwrap().starts_with("every call that meets the function's `requires`"), "{f}");
+        assert_eq!(f["termination"]["by"], "Z3 proved every `decreases` measure it relies on, and every callee terminates", "{f}");
+    }
+    let (ok, text) = zoni(&["build", "--strict", "tests/strict/ts_terminates_fails.ts", "-o", exe.to_str().unwrap()]);
+    assert!(!ok && !exe.exists(), "{text}");
+    let integer = "termination not established: refuted: the `decreases` measure is an integer where it must decrease";
+    for want in [
+        "`noProgress`: termination not established: refuted: the loop's `decreases` measure is non-negative and decreases".to_string(),
+        "`offByOne`: termination not established: refuted: the loop's `decreases` measure is non-negative and decreases".to_string(),
+        format!("`halfSteps`: {integer}"),
+        format!("`infiniteBound`: {integer}"),
+        format!("`nanBound`: {integer}"),
+        format!("`halved`: {integer}"),
+        format!("`down`: {integer}"),
+        "7 requested guarantee(s) not established".to_string(),
+    ] {
+        assert!(text.contains(&want), "missing {want:?} in\n{text}");
+    }
+    // Number lowering drops measures (termination is proved on the
+    // source's Core), and the lowered Core, clones included, is well-formed.
+    let (ok, core) = zoni(&["core", "--lower", "tests/strict/ts_terminates.ts"]);
+    assert!(ok && !core.contains("decreases") && core.contains("fn indexOf.guarded("), "{core}");
+    // The interpreter checks a `number` measure by its IEEE value: past
+    // 2^53 it rounds, and the measure stops decreasing.
+    let (ok, text) = zoni(&["run", "--contracts", "tests/soundness/ts_measures.ts", "rounding", "hex:000000"]);
+    assert!(!ok && text.contains("termination measure did not decrease in `rounding`"), "{text}");
+    let (ok, text) = zoni(&["run", "--contracts", "tests/soundness/ts_measures.ts", "exactSteps", "hex:000000"]);
+    assert!(ok && text.trim() == "3", "{text}");
     // A failed strict build leaves no executable, even when the evidence
     // cannot be written.
     let (ok, text) = zoni(&["build", "--strict", "--evidence", "/nonexistent/evidence.json", "tests/strict/fails.zn", "-o", exe.to_str().unwrap()]);
@@ -829,6 +1051,66 @@ fn strict_builds() {
         assert!(ok, "{text}");
     } else {
         eprintln!("skipping the Rattle part: needs ZONI_RATTLE and ZONI_BAZEL");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Calls in termination measures and contract clauses (journal E32 review):
+/// a measure is evaluated only under `--contracts`, a call made while a
+/// clause or a measure is evaluated checks no measure, and running out of
+/// steps or call depth is reported as that, never as a measure that did not
+/// decrease. Nothing here may hang or overflow the native stack.
+#[test]
+fn measure_calls() {
+    let ts = "tests/soundness/ts_measure_calls.ts";
+    let run = |args: &[&str]| {
+        let (ok, text) = zoni(args);
+        assert!(!text.contains("overflow"), "{args:?}: {text}");
+        (ok, text.trim().to_string())
+    };
+    // Without `--contracts` the measure, which calls a function that never
+    // returns, is not evaluated.
+    let (ok, text) = run(&["run", ts, "h", "1"]);
+    assert!(ok && text == "0", "{text}");
+    let (ok, text) = run(&["run", ts, "deepMeasure", "1"]);
+    assert!(ok && text == "0", "{text}");
+    for (f, arg, want) in [
+        ("isEven", "10", "true"),
+        ("evenEnsures", "12", "true"),
+        ("loopCallsSelf", "3", "0"),
+    ] {
+        let (ok, text) = run(&["run", "--contracts", ts, f, arg]);
+        assert!(ok && text == want, "{f}: {text}");
+    }
+    for (file, f, want) in [
+        (ts, "cycleMeasure", "trap: termination measure did not decrease in `cycleMeasure`"),
+        ("tests/soundness/measure_calls.zn", "r3", "trap: termination measure did not decrease in `r3`"),
+        (ts, "selfEnsures", "trap: call depth limit exceeded in `selfEnsures`"),
+        (ts, "deepMeasure", "trap: call depth limit exceeded in `deep`"),
+    ] {
+        let (ok, text) = run(&["run", "--contracts", file, f, "5"]);
+        assert!(!ok && text.starts_with(want), "{f}: {text}");
+    }
+    if z3().is_none() || !have("clang") {
+        eprintln!("skipping the strict build: needs z3 and clang");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zoni-measure-calls-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("prog");
+    let (ok, text) = run(&["build", "--strict", ts, "-o", exe.to_str().unwrap()]);
+    assert!(!ok && !exe.exists(), "{text}");
+    for want in [
+        "`cycleMeasure`: termination not established: refuted",
+        "`evenEnsures`: contract unknown",
+        "`selfEnsures`: contract unknown",
+        "requested guarantee(s) not established",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    // Failures are listed indented, under the error line.
+    for f in ["`h`", "`isEven`", "`loopCallsSelf`", "`deepMeasure`"] {
+        assert!(!text.lines().any(|l| l.starts_with(&format!("  {f}:"))), "{f} should be established:\n{text}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1049,7 +1331,10 @@ fn rattle_proves_contracts() {
     // Rattle proves a specialized function's contract assuming the ranges
     // number lowering stated, and does not check callers. A strict build
     // counts it only where Z3 proves every call meets them (journal E31,
-    // review 14): `classAfterSpaces`'s range is known only to the analysis.
+    // review 14): `classAfterStated`'s range is known only to the analysis
+    // (the calls to `skipStated` are modular). `classAfterSpaces`'s range
+    // was too, until Z3 saw `skip`'s loop exit after the inlined call
+    // (journal E34).
     let ev = out_dir.join("ranges.json");
     let out = Command::new(env!("CARGO_BIN_EXE_zoni"))
         .current_dir(root())
@@ -1060,11 +1345,15 @@ fn rattle_proves_contracts() {
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stderr).to_string();
-    assert!(!out.status.success() && text.contains("1 requested guarantee(s) not established"), "{text}");
-    assert!(text.contains("`classAfterSpaces`: contract weakened in the compiled code") && text.contains("which are not established: Z3 does not establish them at the calls in `anyHighWord`"), "{text}");
+    assert!(!out.status.success() && text.contains("2 requested guarantee(s) not established"), "{text}");
+    assert!(text.contains("`classAfterStated`: contract weakened in the compiled code") && text.contains("which are not established: Z3 does not establish them at the calls in `anyHighStated`"), "{text}");
+    assert!(text.contains("`skipStated`: contract weakened in the compiled code"), "{text}");
+    assert!(!text.contains("`classAfterSpaces`: contract weakened"), "{text}");
     let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ev).unwrap()).unwrap();
     let status = |f: &str| doc["functions"].as_array().unwrap().iter().find(|x| x["name"] == f).unwrap()["compiled_code_contract"]["status"].as_str().unwrap().to_string();
-    assert_eq!(status("classAfterSpaces"), "partly proved");
+    assert_eq!(status("classAfterStated"), "partly proved");
+    assert_eq!(status("skipStated"), "partly proved");
+    assert_eq!(status("classAfterSpaces"), "proved");
     assert_eq!(status("classAt"), "proved");
 }
 

@@ -332,6 +332,7 @@ type Observations = Vec<(FnId, usize, Option<Range>)>;
 /// few rounds, nothing is specialized. Each specialized parameter's range
 /// is then stated as a `requires` of its function (`state_param_facts`).
 pub fn lower_numbers(m: &Module) -> (Module, Report) {
+    let m = &without_measures(m);
     let internal = clone_internal_entries(m);
     let (guarded, gids) = guard_exported_entries(&internal);
     let (mut out, report, facts) = lower_fixpoint(&guarded, &gids);
@@ -353,6 +354,38 @@ pub fn lower_numbers(m: &Module) -> (Module, Report) {
     state_param_facts(&mut out, &facts, &gids);
     state_guard_ranges(&mut out, &gids);
     (out, report)
+}
+
+/// `m` without termination measures, on functions and loops. Termination
+/// is proved on the source's Core (journal E29). A measure over lowered
+/// types would need its own restatement, and a `number` measure kept on a
+/// function whose parameters become `i64` would no longer be well-typed
+/// Core. Clones and guarded copies are made from this module, so none of
+/// them carries one either. `decreases_stated` is kept: it describes the
+/// source.
+fn without_measures(m: &Module) -> Module {
+    fn strip(b: &mut Block) {
+        for s in b {
+            match &mut s.kind {
+                StmtKind::While { body, step, dec, .. } => {
+                    dec.clear();
+                    strip(body);
+                    strip(step);
+                }
+                StmtKind::If { then_, else_, .. } => {
+                    strip(then_);
+                    strip(else_);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = m.clone();
+    for f in &mut out.functions {
+        f.contract.decreases.clear();
+        strip(&mut f.body);
+    }
+    out
 }
 
 /// The bounds of a specialized parameter's range that are stated as a

@@ -1236,8 +1236,11 @@ struct FnCx {
     /// Narrowing established by the statement just lowered, for the rest
     /// of its block.
     narrowed_after: Vec<Narrow>,
-    /// `"invariant .."` directives already read by their loop.
+    /// `"invariant .."` and `"decreases .."` directives already read by
+    /// their loop.
     invariants_seen: HashSet<u32>,
+    /// A loop in the body states a `"decreases .."` measure.
+    decreases_stated: bool,
     /// Analysis: the return type could not be read, so `return` values are
     /// checked for blockers but not converted.
     ret_unknown: bool,
@@ -1307,11 +1310,10 @@ fn has_defaults(f: &FnLike) -> bool {
     f.params.items.iter().any(|p| p.initializer.is_some())
 }
 
+/// The function states a clause over its arguments: `requires`, `ensures`
+/// or `decreases`, read as `contract` reads them (the first word).
 fn has_clauses(f: &FnLike) -> bool {
-    f.directives().iter().any(|d| {
-        let t = d.directive.as_str().trim_start();
-        t.starts_with("requires ") || t.starts_with("ensures ")
-    })
+    f.directives().iter().any(|d| matches!(d.directive.as_str().split_whitespace().next(), Some("requires" | "ensures" | "decreases")))
 }
 
 /// A fresh context for the body of `f`, with its parameters bound
@@ -1343,6 +1345,7 @@ fn new_cx(lw: &Lowerer, f: &FnLike, param_tys: &[Option<TsTy>], ret: Option<TsTy
         narrowed: vec![],
         narrowed_after: vec![],
         invariants_seen: HashSet::new(),
+        decreases_stated: false,
         ret_unknown: ret.is_none(),
         returns: None,
         order: f.order,
@@ -1886,7 +1889,7 @@ impl<'s> Lowerer<'s> {
         let sig_ret = cx.ret;
         let contract = if has_defaults(f) && has_clauses(f) {
             // Clauses speak of the arguments on entry, before defaults apply.
-            self.unsupported(f.span, "a `requires` or `ensures` clause on a function with a default parameter");
+            self.unsupported(f.span, "a `requires`, `ensures` or `decreases` clause on a function with a default parameter");
             None
         } else {
             self.contract(&mut cx, f.directives(), &params, sig_ret)
@@ -1910,7 +1913,8 @@ impl<'s> Lowerer<'s> {
                 (r, sp(e.span()))
             }
         };
-        let contract = contract?;
+        let mut contract = contract?;
+        contract.decreases_stated |= cx.decreases_stated;
         let mut stmts = prologue?.into_iter().chain(stmts?).collect::<Vec<_>>();
         if cx.ret_unknown {
             return None;
@@ -1958,9 +1962,9 @@ impl<'s> Lowerer<'s> {
 
     /// Read the contract directives that follow `"use native"`:
     /// `"allocations N"`, `"effects { alloc, panic }"`, `"panics never"`,
-    /// `"requires <expr>"` and `"ensures <expr>"`. Contract expressions are
-    /// TypeScript expressions over the parameters (their values on entry)
-    /// and, in `ensures`, `result`.
+    /// `"requires <expr>"`, `"ensures <expr>"` and `"decreases <expr>, .."`.
+    /// Contract expressions are TypeScript expressions over the parameters
+    /// (their values on entry) and, in `ensures`, `result`.
     fn contract(&mut self, cx: &mut FnCx, directives: &[ast::Directive], params: &[VarId], ret: TsTy) -> Option<Contract> {
         let mut c = Contract::default();
         let mut ok = true;
@@ -1976,7 +1980,9 @@ impl<'s> Lowerer<'s> {
                 c.span = span;
                 continue;
             }
-            let (word, rest) = text_trim.split_once(char::is_whitespace).unwrap_or((text_trim, ""));
+            // Without a clause (`"requires"` alone), `rest` is the empty end
+            // of the directive, so its offset is still in the file.
+            let (word, rest) = text_trim.split_once(char::is_whitespace).unwrap_or((text_trim, &text_trim[text_trim.len()..]));
             let rest_offset = rest.as_ptr() as usize - self.file.text.as_ptr() as usize;
             match word {
                 "allocations" => match rest.trim().parse::<u64>() {
@@ -2001,6 +2007,18 @@ impl<'s> Lowerer<'s> {
                         }
                     }
                     c.effects = Some(effs);
+                }
+                "decreases" => {
+                    if c.decreases_stated {
+                        self.err(codes::CONTRACT, d.span, "a function states at most one `decreases` measure (list its clauses in one: \"decreases a, b\")");
+                        ok = false;
+                        continue;
+                    }
+                    c.decreases_stated = true;
+                    match self.measure_clauses(cx, rest, rest_offset, d.span) {
+                        Some(m) => c.decreases = m,
+                        None => ok = false,
+                    }
                 }
                 "requires" | "ensures" => {
                     let is_ensures = word == "ensures";
@@ -2040,7 +2058,7 @@ impl<'s> Lowerer<'s> {
                 _ => {
                     self.diags.push(
                         Diagnostic::warning(codes::CONTRACT, span, format!("unknown directive \"{text_trim}\" is ignored"))
-                            .with_note("contract directives: allocations N, effects { .. }, panics never, requires <expr>, ensures <expr>"),
+                            .with_note("contract directives: allocations N, effects { .. }, panics never, requires <expr>, ensures <expr>, decreases <expr>, .."),
                     );
                 }
             }
@@ -2210,9 +2228,10 @@ impl<'s> Lowerer<'s> {
             Statement::EmptyStatement(_) => Some(vec![]),
             Statement::BlockStatement(b) => self.block(cx, &b.body),
             Statement::VariableDeclaration(d) => self.var_decl(cx, d),
-            Statement::ExpressionStatement(e) if invariant_text(&e.expression).is_some() => {
+            Statement::ExpressionStatement(e) if loop_directive(&e.expression).is_some() => {
                 if !cx.invariants_seen.contains(&e.span.start) {
-                    self.err(codes::CONTRACT, e.span, "an `invariant` directive must come first in a loop body")?;
+                    let what = if loop_directive(&e.expression).is_some_and(|d| d.0 == "decreases") { "a `decreases`" } else { "an `invariant`" };
+                    self.err(codes::CONTRACT, e.span, format!("{what} directive must come first in a loop body"))?;
                 }
                 Some(vec![])
             }
@@ -2244,7 +2263,7 @@ impl<'s> Lowerer<'s> {
                 one(StmtKind::If { cond, then_, else_ })
             }
             Statement::WhileStatement(w) => {
-                let inv = self.loop_invariants(cx, &w.body)?;
+                let (inv, dec) = self.loop_invariants(cx, &w.body)?;
                 let cond = self.loop_cond(cx, &w.test);
                 if cond.is_none() && !self.collect {
                     return None;
@@ -2252,11 +2271,11 @@ impl<'s> Lowerer<'s> {
                 cx.loop_depth += 1;
                 let body = self.sub_block(cx, &w.body);
                 cx.loop_depth -= 1;
-                one(StmtKind::While { cond: cond?, body: body?, step: vec![], inv, dec: vec![] })
+                one(StmtKind::While { cond: cond?, body: body?, step: vec![], inv, dec })
             }
             Statement::DoWhileStatement(w) => {
                 // do { body } while (c)  ==>  while (true) { body } step { if (!c) break }
-                let inv = self.loop_invariants(cx, &w.body)?;
+                let (inv, dec) = self.loop_invariants(cx, &w.body)?;
                 cx.loop_depth += 1;
                 let body = self.sub_block(cx, &w.body);
                 let c = self.loop_cond(cx, &w.test);
@@ -2267,7 +2286,7 @@ impl<'s> Lowerer<'s> {
                     kind: StmtKind::If { cond: not_c, then_: vec![Stmt { kind: StmtKind::Break, span }], else_: vec![] },
                     span,
                 }];
-                one(StmtKind::While { cond: Expr::lit_bool(true, span), body, step, inv, dec: vec![] })
+                one(StmtKind::While { cond: Expr::lit_bool(true, span), body, step, inv, dec })
             }
             Statement::ForStatement(f) => {
                 cx.scopes.push(Scope::default());
@@ -2415,18 +2434,76 @@ impl<'s> Lowerer<'s> {
         cx.pre.clear();
     }
 
-    /// `"invariant <expr>"` directives at the start of a loop body: facts
-    /// that hold each time the loop is about to test its condition.
-    fn loop_invariants(&mut self, cx: &mut FnCx, body: &Statement) -> Option<Vec<Expr>> {
-        let Statement::BlockStatement(b) = body else { return Some(vec![]) };
+    /// `"invariant <expr>"` and `"decreases <expr>, .."` directives at the
+    /// start of a loop body, in any order: facts that hold each time the
+    /// loop is about to test its condition, and the loop's termination
+    /// measure (at most one).
+    fn loop_invariants(&mut self, cx: &mut FnCx, body: &Statement) -> Option<(Vec<Expr>, Vec<Expr>)> {
+        let Statement::BlockStatement(b) = body else { return Some((vec![], vec![])) };
         let mut out = vec![];
+        let mut dec: Option<Vec<Expr>> = None;
         for st in &b.body {
             let Statement::ExpressionStatement(e) = st else { break };
-            let Some((text, offset)) = invariant_text(&e.expression) else { break };
+            let Some((word, text, offset)) = loop_directive(&e.expression) else { break };
             cx.invariants_seen.insert(e.span.start);
-            out.push(self.clause(cx, text, offset as usize, e.span, "invariant")?);
+            if word == "invariant" {
+                out.push(self.clause(cx, text, offset as usize, e.span, "invariant")?);
+            } else if dec.is_some() {
+                self.err(codes::CONTRACT, e.span, "a loop states at most one `decreases` measure (list its clauses in one: \"decreases a, b\")")?;
+            } else {
+                cx.decreases_stated = true;
+                dec = Some(self.measure_clauses(cx, text, offset as usize, e.span)?);
+            }
         }
-        Some(out)
+        Some((out, dec.unwrap_or_default()))
+    }
+
+    /// The clauses of a `"decreases e1, e2, .."` directive written at
+    /// `offset` in the file: `number` expressions under contract semantics
+    /// (IEEE doubles, as in every TypeScript clause), compared
+    /// lexicographically. Where the measure must decrease, each clause must
+    /// be a natural number: the prover proves it finite, integral and
+    /// non-negative, and never assumes it.
+    fn measure_clauses(&mut self, cx: &mut FnCx, text: &str, offset: usize, span: oxc_span::Span) -> Option<Vec<Expr>> {
+        let allocator = Allocator::default();
+        let parsed = if text.trim().is_empty() {
+            Err(())
+        } else {
+            let mut padded = " ".repeat(offset);
+            padded.push_str(text);
+            Parser::new(&allocator, allocator.alloc_str(&padded), SourceType::ts()).parse_expression().map_err(|_| ())
+        };
+        let Ok(expr) = parsed else {
+            self.err(codes::CONTRACT, span, "cannot parse the `decreases` clauses as a list of expressions")?;
+            return None;
+        };
+        // `a, b` is the list; `(a, b)` would be one comma expression.
+        let items: Vec<&Expression> = match &expr {
+            Expression::SequenceExpression(q) => q.expressions.iter().collect(),
+            e => vec![e],
+        };
+        let mut out = vec![];
+        let mut ok = true;
+        for e in items {
+            cx.conditional_depth += 1;
+            let lowered = self.expr(cx, e);
+            cx.conditional_depth -= 1;
+            let Some((x, t)) = lowered else {
+                ok = false;
+                continue;
+            };
+            if t != TsTy::Number || x.ty != Ty::F64 {
+                let mut d = Diagnostic::error(codes::CONTRACT, sp(e.span()), format!("a `decreases` measure must be a `number`, not `{}`", t.describe()));
+                if matches!(t, TsTy::NumberOrUndefined | TsTy::ByteOrUndefined) {
+                    d = d.with_help("narrow it first, or give the missing case a value (`?? 0`)");
+                }
+                self.diags.push(d);
+                ok = false;
+                continue;
+            }
+            out.push(x);
+        }
+        ok.then_some(out)
     }
 
     /// Parse and lower a contract clause written in a string at `offset`
@@ -2519,7 +2596,7 @@ impl<'s> Lowerer<'s> {
                 }
             }
         }
-        let inv = self.loop_invariants(cx, &f.body)?;
+        let (inv, dec) = self.loop_invariants(cx, &f.body)?;
         let cond = match &f.test {
             Some(t) => {
                 let c = self.loop_cond(cx, t);
@@ -2546,7 +2623,7 @@ impl<'s> Lowerer<'s> {
         if !ok {
             return None;
         }
-        out.push(Stmt { kind: StmtKind::While { cond, body, step, inv, dec: vec![] }, span });
+        out.push(Stmt { kind: StmtKind::While { cond, body, step, inv, dec }, span });
         Some(out)
     }
 
@@ -3437,13 +3514,24 @@ fn narrowed(e: Expr, t: TsTy, span: Span) -> TExpr {
     }
 }
 
-/// The clause of an `"invariant <expr>"` directive and its offset in the file.
-fn invariant_text<'a>(e: &'a Expression) -> Option<(&'a str, u32)> {
+/// A loop directive, `"invariant <expr>"` or `"decreases <expr>, .."`: its
+/// word, its clause and the clause's offset in the file. `"invariant x"`
+/// is one, and so are `"decreases"` alone, `" decreases x"` and
+/// `"decreases\tx"`, so a measure is never ignored for its spacing (one
+/// that cannot be read is an error).
+fn loop_directive<'a>(e: &'a Expression) -> Option<(&'static str, &'a str, u32)> {
     let Expression::StringLiteral(l) = e else { return None };
     let raw = l.raw.as_ref()?.as_str();
     let inner = &raw[1..raw.len().saturating_sub(1)];
-    let rest = inner.strip_prefix("invariant ")?;
-    Some((rest, l.span.start + 1 + "invariant ".len() as u32))
+    if let Some(rest) = inner.strip_prefix("invariant ") {
+        return Some(("invariant", rest, l.span.start + 1 + "invariant ".len() as u32));
+    }
+    let lead = inner.len() - inner.trim_start().len();
+    let rest = inner[lead..].strip_prefix("decreases")?;
+    if !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
+        return None;
+    }
+    Some(("decreases", rest, l.span.start + 1 + (lead + "decreases".len()) as u32))
 }
 
 /// A statement after which control never continues to the next one.

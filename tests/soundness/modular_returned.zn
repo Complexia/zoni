@@ -1,0 +1,92 @@
+// A modular call's `ensures` holds only where the call returned (journal
+// E34, review). It was asserted for the whole proof, as `pre => ensures`
+// with `pre` the call's reach and the callee's `requires`. For a callee
+// whose `ensures false` is proved vacuously, because it never returns, that
+// made `not reach` a global fact: every obligation under the same reach,
+// including reads before the call, was "proved". `zoni build` then omitted
+// their checks, and the executable segfaulted where the interpreter traps.
+
+// Never returns, so its `ensures false` is proved.
+fn never_c(x: u32) -> u32
+    ensures false
+{
+    while true {
+    }
+    x
+}
+
+// expect before_modular: refuted
+pub fn before_modular(n: usize, xs: &[u8]) -> u8 {
+    let s = xs[n]
+    if n >= xs.len() {
+        let k = never_c(1)
+    }
+    s
+}
+
+// The same with the callee's `requires` in the assumption.
+fn never_req(x: u32) -> u32
+    requires x > 5
+    ensures false
+{
+    while true {
+    }
+    x
+}
+
+// expect before_requires: refuted
+pub fn before_requires(n: u32, xs: &[u8]) -> u8 {
+    let mut s: u8 = 0
+    if n > 5 {
+        s = xs[n as usize]
+        let k = never_req(n)
+    }
+    s
+}
+
+// Its own `ensures false`, assumed at its recursive call (the recursion
+// ends at the call-depth limit). The read's value feeds the call.
+// expect rec_read: refuted
+pub fn rec_read(n: usize, xs: &[u8], acc: u8) -> u8
+    ensures false
+{
+    let s = xs[n]
+    rec_read(n, xs, s ^ acc)
+}
+
+// After the call the `ensures` still holds: nothing after `never_c`
+// is reachable.
+// expect after_modular: proved
+pub fn after_modular(n: u32, xs: &[u8]) -> u8 {
+    let k = never_c(n)
+    xs[1000000]
+}
+
+// And an ordinary `ensures` still bounds what follows.
+fn small(x: u32) -> u32
+    ensures result <= 10
+{
+    if x > 10 {
+        return 10
+    }
+    x
+}
+
+// expect after_small: proved
+pub fn after_small(n: u32, xs: &[u8]) -> u8 {
+    if xs.len() < 11 {
+        return 0
+    }
+    let k = small(n)
+    xs[k as usize]
+}
+
+// Under `or`, the call's `ensures` counts only where the call ran.
+// expect skipped_modular: refuted
+pub fn skipped_modular(n: u32, xs: &[u8]) -> u8 {
+    if xs.len() < 11 {
+        return 0
+    }
+    let b = n > 100 or never_c(n) == 0
+    xs[n as usize]
+}

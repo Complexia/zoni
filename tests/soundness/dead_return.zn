@@ -1,0 +1,38 @@
+// A `return` that no execution reaches, in a function with an `ensures`
+// (journal E34, review 17): the prover panicked, since no return point was
+// left to check the `ensures` at.
+
+fn never(x: u32) -> u32 {
+    while true {
+    }
+    x
+}
+
+// expect only_dead: proved
+pub fn only_dead(n: u32) -> u32
+    ensures result == 0
+{
+    never(n)
+}
+
+// expect all_dead: proved
+pub fn all_dead(n: u32) -> u32
+    ensures result <= 9
+{
+    if n > 3 {
+        return never(n)
+    }
+    let k = never(n)
+    k
+}
+
+// The live return is still checked.
+// expect one_live: refuted
+pub fn one_live(n: u32) -> u32
+    ensures result <= 9
+{
+    if n > 3 {
+        return never(n)
+    }
+    n + 7
+}
