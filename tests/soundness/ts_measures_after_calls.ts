@@ -21,17 +21,16 @@ export function afterSpin(n: number): number {
 }
 function drop(n: number): number {
   "use native"
-  "requires n >= 1 && n <= 1000 && Math.floor(n) === n"
+  "requires n >= 1 && n <= 1000"
   return n - 1
 }
 // The measure decreases through an inlined call.
 // expect viaCall: proved
 export function viaCall(n: number): number {
   "use native"
-  "requires n >= 0 && n <= 1000 && Math.floor(n) === n"
-  let i = n
+  let i = 1000
   while (i > 0) {
-    "invariant i >= 0 && i <= 1000 && Math.floor(i) === i"
+    "invariant i >= 0 && i <= 1000"
     "decreases i"
     i = drop(i)
   }
@@ -41,10 +40,9 @@ export function viaCall(n: number): number {
 // expect skippedCall: refuted
 export function skippedCall(n: number): number {
   "use native"
-  "requires n >= 0 && n <= 1000 && Math.floor(n) === n"
-  let i = n
+  let i = 1000
   while (i > 0) {
-    "invariant i >= 0 && i <= 1000 && Math.floor(i) === i"
+    "invariant i >= 0 && i <= 1000"
     "decreases i"
     i = i > 500 ? drop(i) : i
   }

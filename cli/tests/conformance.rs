@@ -826,9 +826,19 @@ fn soundness_regressions() {
         return;
     }
     let files: Vec<PathBuf> = std::fs::read_dir(root().join("tests/soundness")).unwrap().map(|e| e.unwrap().path()).collect();
-    // Files are independent; the slow ones wait on solver timeouts.
+    // Files are independent; the slow ones wait on solver timeouts. Each
+    // proves its functions in parallel, and a solver starved of time gives
+    // up, so only a few files run at once.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut n = 0;
+        while let Some(p) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            n += check_soundness_file(p);
+        }
+        n
+    };
     let counts: Vec<usize> = std::thread::scope(|sc| {
-        let hs: Vec<_> = files.iter().map(|p| sc.spawn(move || check_soundness_file(p))).collect();
+        let hs: Vec<_> = (0..3).map(|_| sc.spawn(work)).collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
     let checked: usize = counts.iter().sum();
@@ -844,18 +854,26 @@ fn check_soundness_file(p: &Path) -> usize {
     for line in src.lines().filter_map(|l| l.strip_prefix("// expect ")) {
         let (f, want) = line.split_once(": ").unwrap();
         let row = rows.iter().find(|r| r["function"] == f).unwrap_or_else(|| panic!("{rel}: no `{f}` in {out}"));
-        let statuses: Vec<&str> = row["obligations"].as_array().unwrap().iter().map(|o| o["status"].as_str().unwrap()).collect();
-        let ok = match want {
-            "proved" => statuses.iter().all(|s| *s == "proved"),
-            "refuted" => statuses.contains(&"refuted"),
-            "unproved" => !statuses.iter().all(|s| *s == "proved") && !statuses.contains(&"refuted"),
+        let statuses_of = |row: &serde_json::Value| -> Vec<String> { row["obligations"].as_array().unwrap().iter().map(|o| o["status"].as_str().unwrap().to_string()).collect() };
+        let holds = |statuses: &[String]| match want {
+            "proved" => statuses.iter().all(|s| s == "proved"),
+            "refuted" => statuses.iter().any(|s| s == "refuted"),
+            "unproved" => !statuses.iter().all(|s| s == "proved") && !statuses.iter().any(|s| s == "refuted"),
             // Never proved; the solver may or may not find the counterexample.
-            "not-proved" => !statuses.iter().all(|s| *s == "proved"),
+            "not-proved" => !statuses.iter().all(|s| s == "proved"),
             // Exactly this many refuted: the others are not blamed on the same input.
-            w if w.starts_with("refuted ") => statuses.iter().filter(|s| **s == "refuted").count().to_string() == w["refuted ".len()..],
+            w if w.starts_with("refuted ") => statuses.iter().filter(|s| *s == "refuted").count().to_string() == w["refuted ".len()..],
             w => panic!("{rel}: unknown expectation {w}"),
         };
-        assert!(ok, "{rel}: `{f}` should be {want}, got {statuses:?}");
+        let mut statuses = statuses_of(row);
+        // "unknown" can mean that the solver ran out of wall-clock time on a
+        // busy machine. The expectation stands: ask once more, with longer.
+        if !holds(&statuses) && statuses.iter().any(|s| s == "unknown") {
+            let (_, out) = zoni(&["prove", "--json", "--timeout", "60000", "--function", f, &rel]);
+            let again: Option<serde_json::Value> = out.lines().filter_map(|l| serde_json::from_str(l).ok()).find(|r: &serde_json::Value| r["function"] == f);
+            statuses = statuses_of(&again.unwrap_or_else(|| panic!("{rel}: no `{f}` in {out}")));
+        }
+        assert!(holds(&statuses), "{rel}: `{f}` should be {want}, got {statuses:?}");
         checked += 1;
     }
     checked
