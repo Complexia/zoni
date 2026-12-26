@@ -58,6 +58,8 @@ pub struct Settings<'a> {
     pub target: &'a str,
     /// The C compiler, for the trusted base.
     pub cc: &'a str,
+    /// The optimization flag given to it.
+    pub opt: &'a str,
 }
 
 fn sha256_file(p: &std::path::Path) -> Option<String> {
@@ -470,6 +472,8 @@ pub fn assemble(src: &SourceFile, path: &std::path::Path, m: &Module, v: &Verify
         "target": s.target,
         "number_lowering": s.lowered,
         "trap_proofs": s.trap_proofs,
+        "cc": if s.backend == "c" { json!(s.cc) } else { json!(null) },
+        "opt": if s.backend == "c" { json!(s.opt) } else { json!(null) },
         "z3": z3_version(),
         "strict": s.strict,
         "established": failures.is_empty(),

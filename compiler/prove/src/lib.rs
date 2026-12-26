@@ -2244,14 +2244,20 @@ fn model_value(z: &mut z3::Z3, m: &Module, t: &Ty, v: &SVal) -> Option<zoni_inte
                 Value::Opt(None)
             }
         }
-        (Ty::Slice(_) | Ty::Vec(_), SVal::Slice { arr, off, len }) => {
+        (Ty::Slice(elem) | Ty::Vec(elem), SVal::Slice { arr, off, len }) => {
+            // Slices are encoded as arrays of integers; any other element
+            // type has no model to replay.
+            let Ty::Int(it) = **elem else { return None };
             let n = z3::parse_int(z.values(std::slice::from_ref(len)).first()?)?;
             if n > 4096 {
                 return None;
             }
             let terms: Vec<String> = (0..n).map(|k| format!("(select {arr} (+ {off} {k}))")).collect();
             let vals = z.values(&terms);
-            let elems: Vec<Value> = vals.iter().map(|s| Value::Int(z3::parse_int(s).unwrap_or(0).clamp(0, 255))).collect();
+            // Elements the solver left out of its model, or gave a value
+            // outside the element type, are replayed as the nearest value
+            // of that type (never as a byte unless the elements are bytes).
+            let elems: Vec<Value> = vals.iter().map(|s| Value::Int(z3::parse_int(s).unwrap_or(0).clamp(it.min_value(), it.max_value()))).collect();
             let len = elems.len();
             Value::Slice(std::rc::Rc::new(elems), 0, len)
         }
@@ -2382,6 +2388,12 @@ pub fn show_typed(m: &Module, t: &Ty, v: &zoni_interp::Value) -> String {
             format!("{} {{ {} }}", sd.name, fields.join(", "))
         }
         (Ty::Option(inner), Value::Opt(Some(x))) => format!("Some({})", show_typed(m, inner, x)),
+        // Bytes print as hex; wider elements as a list of numbers.
+        (Ty::Slice(e) | Ty::Vec(e), Value::Slice(b, s, l)) if **e != Ty::Int(zoni_core::IntTy::U8) => {
+            let shown = (*l).min(32);
+            let items: Vec<String> = b[*s..s + shown].iter().map(|x| show_typed(m, e, x)).collect();
+            if shown < *l { format!("[{}, …] ({l} elements)", items.join(", ")) } else { format!("[{}]", items.join(", ")) }
+        }
         _ => show_value(m, v),
     }
 }

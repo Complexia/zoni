@@ -1,0 +1,27 @@
+// Counterexample replay gives slice elements values of their own type.
+// It used to clamp every element to 0..255, so a failure that needs a
+// negative (or large) i32 element was replayed on 0, did not fail, and was
+// reported as unproved instead of refuted.
+// expect negative_first: refuted
+pub fn negative_first(xs: &[i32]) -> i32
+    requires xs.len() > 0
+    ensures result >= 0
+{
+    xs[0]
+}
+
+// expect large_first: refuted
+pub fn large_first(xs: &[u32]) -> u32
+    requires xs.len() > 0
+    ensures result < 1000
+{
+    xs[0]
+}
+
+// expect bytes_still_work: refuted
+pub fn bytes_still_work(xs: &[u8]) -> u8
+    requires xs.len() > 1
+    ensures result != 7
+{
+    xs[1]
+}
