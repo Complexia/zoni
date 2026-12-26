@@ -438,6 +438,11 @@ fn hidden_allocation_is_caught() {
     assert!(text.contains("buf.slice(at, at + name.length)"), "{text}");
 }
 
+/// `zoni prove`'s limit per obligation, in milliseconds, where a test
+/// requires the proof. The default (10 s of wall-clock time) can run out on a
+/// busy machine for a proof that takes two seconds on an idle one.
+const PATIENT: &str = "60000";
+
 fn z3() -> Option<String> {
     if let Ok(p) = std::env::var("ZONI_Z3") {
         return Some(p);
@@ -488,7 +493,7 @@ fn zn_loop_proofs() {
         eprintln!("skipping: z3 not available (set ZONI_Z3)");
         return;
     }
-    let (_, text) = zoni(&["prove", "tests/conformance/zn_loops.zn"]);
+    let (_, text) = zoni(&["prove", "--timeout", PATIENT, "tests/conformance/zn_loops.zn"]);
     for f in ["fnv1a", "sum", "find", "isqrt", "clamp_add"] {
         let block = text.split("\n\n").find(|b| b.starts_with(f)).unwrap_or_else(|| panic!("no {f} in {text}"));
         assert!(!block.contains("UNPROVED") && !block.contains("REFUTED"), "{block}");
@@ -617,7 +622,7 @@ fn inline_return_condition() {
     let _ = std::fs::remove_dir_all(&dir);
     // The helper validator's `scanKey`: `skipWs`'s loop exit reaches it
     // (it kept four open obligations before, E31).
-    let (_, text) = zoni(&["prove", "--lowered", "--function", "scanKey", "bench/params/helpers.ts"]);
+    let (_, text) = zoni(&["prove", "--timeout", PATIENT, "--lowered", "--function", "scanKey", "bench/params/helpers.ts"]);
     assert!(text.starts_with("scanKey\n") && !text.contains("REFUTED") && !text.contains("UNPROVED") && !text.contains("UNKNOWN"), "{text}");
 }
 
@@ -744,7 +749,7 @@ fn guarded_entries() {
     }
     let (ok, core) = zoni(&["core", "--lower", "tests/conformance/ts_guard_contracts.ts"]);
     assert!(ok && core.contains("fn inc.guarded(") && !core.contains("okInt.guarded"), "{core}");
-    let (ok, text) = zoni(&["prove", "--lowered", "tests/conformance/ts_guard_contracts.ts"]);
+    let (ok, text) = zoni(&["prove", "--timeout", PATIENT, "--lowered", "tests/conformance/ts_guard_contracts.ts"]);
     assert!(ok, "{text}");
     let (ok, text) = zoni(&["build", "tests/conformance/ts_guard_contracts.ts", "-o", &std::env::temp_dir().join(format!("zoni-guard-{}", std::process::id())).to_string_lossy()]);
     assert!(ok, "{text}");
@@ -804,7 +809,7 @@ fn param_facts() {
         assert!(ok && text.contains("`readTwo`: Z3 proved the lowered code free of traps"), "{text}");
         let _ = std::fs::remove_file(&exe);
     }
-    let (_, text) = zoni(&["prove", "--lowered", file]);
+    let (_, text) = zoni(&["prove", "--timeout", PATIENT, "--lowered", file]);
     // `total` keeps one open obligation about its `f64` sum, which no
     // parameter fact bounds; nothing may be refuted.
     for f in ["skip", "back", "at", "total", "count", "spaces"] {
@@ -869,7 +874,7 @@ fn check_soundness_file(p: &Path) -> usize {
         // "unknown" can mean that the solver ran out of wall-clock time on a
         // busy machine. The expectation stands: ask once more, with longer.
         if !holds(&statuses) && statuses.iter().any(|s| s == "unknown") {
-            let (_, out) = zoni(&["prove", "--json", "--timeout", "60000", "--function", f, &rel]);
+            let (_, out) = zoni(&["prove", "--json", "--timeout", PATIENT, "--function", f, &rel]);
             let again: Option<serde_json::Value> = out.lines().filter_map(|l| serde_json::from_str(l).ok()).find(|r: &serde_json::Value| r["function"] == f);
             statuses = statuses_of(&again.unwrap_or_else(|| panic!("{rel}: no `{f}` in {out}")));
         }
