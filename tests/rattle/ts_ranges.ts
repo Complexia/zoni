@@ -12,9 +12,10 @@ function skip(data: Uint8Array, start: number): number {
 }
 
 // True for every double. Its index comes from `skip`'s results, whose lower
-// bound (0) only the lowering's analysis knows: Z3 cannot see past the
-// inlined loop to prove `0 <= i` at the call (E31, "Open"), so the
-// compiled-code contract is not established.
+// bound (0) Z3 sees through `skip`'s loop exit, since the caller's code
+// after an inlined call is checked under the callee's return condition
+// (journal E34): the compiled-code contract is established. (Before E34
+// only the lowering's analysis knew the bound, and it was not.)
 function classAfterSpaces(data: Uint8Array, i: number): number {
   "use native"
   "ensures result === 1 || result === 2"
@@ -46,4 +47,34 @@ export function firstHigh(data: Uint8Array): number {
     if (classAt(data, i) === 2) return i
   }
   return -1
+}
+
+
+// The same with a `skip` that has a contract. Calls to it are modular, so
+// Z3 knows only its `ensures` (which says nothing), while the lowering's
+// analysis still knows its results are at least 0: the compiled-code
+// contract is not established.
+function skipStated(data: Uint8Array, start: number): number {
+  "use native"
+  "ensures result === result || result !== result"
+  let i = start
+  while (i < data.length && data[i]! === 32) i++
+  return i
+}
+
+function classAfterStated(data: Uint8Array, i: number): number {
+  "use native"
+  "ensures result === 1 || result === 2"
+  return data[i]! < 128 ? 1 : 2
+}
+
+export function anyHighStated(data: Uint8Array): number {
+  "use native"
+  let i = skipStated(data, 0)
+  let found = 0
+  while (i < data.length) {
+    if (classAfterStated(data, i) === 2) found = 1
+    i = skipStated(data, i + 1)
+  }
+  return found
 }

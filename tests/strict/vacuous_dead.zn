@@ -1,0 +1,29 @@
+// Contracts whose `requires` can never hold, on functions with no obligation
+// left because everything after the loop is dead (journal E34, review 17).
+// A strict build must still reject them.
+
+fn dead_after_loop(n: u32) -> u32
+    requires n < 3 and n > 5
+    ensures result == 1
+{
+    while true {
+    }
+    n
+}
+
+fn dead_after_branch(n: u32) -> u32
+    requires n < 3 and n > 5
+    ensures result == 1
+{
+    if n == 0 {
+        while true {
+        }
+    }
+    while true {
+    }
+    n
+}
+
+pub fn top(n: u32) -> u32 {
+    n
+}

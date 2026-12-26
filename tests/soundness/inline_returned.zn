@@ -1,0 +1,198 @@
+// Code after an inlined call runs only if the callee returned, so the
+// prover checks it under the callee's return condition: the disjunction of
+// the reach conditions of its return points (journal E34). Each function
+// below is a way of getting that condition wrong. A naive version proves a
+// reachable trap unreachable in every `refuted` case here; the `proved`
+// cases are what the condition is for.
+
+// Loops forever when `x > 10`, otherwise returns `x`.
+fn spin_big(x: u32) -> u32 {
+    while x > 10 {
+    }
+    x
+}
+
+// Traps when `x > 10`, then would loop forever.
+fn trap_then_spin(xs: &[u8], x: u32) -> u8 {
+    let mut v: u8 = 0
+    if x > 10 {
+        v = xs[1000000]
+    }
+    while x > 10 {
+    }
+    v
+}
+
+// The return condition holds after the call, not before it, and not
+// everywhere the call is reached: assuming `reach => returned` made the
+// earlier read unreachable for `n > 10`.
+// expect before_spin: refuted
+pub fn before_spin(n: u32, xs: &[u8]) -> u8 {
+    let mut s: u8 = 0
+    if n > 10 {
+        s = xs[1000000]
+    }
+    let k = spin_big(n)
+    s
+}
+
+// A trap inside the callee, on a path that never returns, is still an
+// obligation of the caller.
+// expect inside_spin: refuted
+pub fn inside_spin(n: u32, xs: &[u8]) -> u8 {
+    trap_then_spin(xs, n)
+}
+
+// Where the callee returned, `k <= 10`.
+// expect after_spin: proved
+pub fn after_spin(n: u32, xs: &[u8]) -> u8 {
+    if xs.len() < 11 {
+        return 0
+    }
+    let k = spin_big(n)
+    xs[k as usize]
+}
+
+// The right side of `or` runs only when the left is false: for `n > 100`,
+// `spin_big` is never called and nothing bounds `n`.
+// expect skipped_or: refuted
+pub fn skipped_or(n: u32, xs: &[u8]) -> u8 {
+    if xs.len() < 11 {
+        return 0
+    }
+    let ok = n > 100 or spin_big(n) == n
+    xs[n as usize]
+}
+
+// Likewise for `and`.
+// expect skipped_and: refuted
+pub fn skipped_and(n: u32, xs: &[u8]) -> u8 {
+    if xs.len() < 11 {
+        return 0
+    }
+    let ok = n <= 100 and spin_big(n) == n
+    xs[n as usize]
+}
+
+// Where `and` ran its right side, the call returned.
+// expect taken_and: proved
+pub fn taken_and(n: u32, xs: &[u8]) -> u8 {
+    if xs.len() < 11 {
+        return 0
+    }
+    if n <= 100 and spin_big(n) == n {
+        return xs[n as usize]
+    }
+    0
+}
+
+// A loop's exit is its head with the condition false, over the values the
+// loop writes, havocked: `i >= 5` says nothing about `start`.
+fn count_up(start: u32) -> u32 {
+    let mut i: u32 = start
+    while i < 5 {
+        i = i + 1
+    }
+    i
+}
+
+// expect havoc_exit: refuted
+pub fn havoc_exit(n: u32, xs: &[u8]) -> u8 {
+    let k = count_up(n)
+    if n < 5 {
+        return xs[1000000]
+    }
+    0
+}
+
+// Past the inlining depth a call is not followed, so nothing says whether
+// or how it returned. Treating it as a callee without return points made
+// the rest of the caller unreachable.
+fn d0(x: u32) -> u32 {
+    x
+}
+fn d1(x: u32) -> u32 {
+    d0(x)
+}
+fn d2(x: u32) -> u32 {
+    d1(x)
+}
+fn d3(x: u32) -> u32 {
+    d2(x)
+}
+fn d4(x: u32) -> u32 {
+    d3(x)
+}
+fn d5(x: u32) -> u32 {
+    d4(x)
+}
+fn d6(x: u32) -> u32 {
+    d5(x)
+}
+
+// expect past_depth: refuted
+pub fn past_depth(n: u32, xs: &[u8]) -> u8 {
+    let k = d6(n)
+    xs[1000000]
+}
+
+// A recursive call is not followed either: inlined once, `down`'s only
+// return for `n >= 1` is through the recursive call.
+fn down(n: u32) -> u32 {
+    if n == 0 {
+        return 0
+    }
+    down(n - 1)
+}
+
+// expect after_recursion: refuted
+pub fn after_recursion(n: u32, xs: &[u8]) -> u8 {
+    let k = down(n % 3 + 1)
+    xs[1000000]
+}
+
+// A trap in a callee that otherwise returns is the callee's obligation,
+// reported in the caller, not a fact the caller may assume.
+fn div_big(x: u32) -> u32 {
+    if x > 10 {
+        return 100 / (x - x)
+    }
+    x
+}
+
+// expect trap_callee: refuted
+pub fn trap_callee(n: u32, xs: &[u8]) -> u8 {
+    if xs.len() < 11 {
+        return 0
+    }
+    let k = div_big(n)
+    xs[k as usize]
+}
+
+// A callee with no return point at all: everything after the call is
+// unreachable, but not anything before it, nor its arguments.
+fn never(x: u32) -> u32 {
+    while true {
+    }
+    x
+}
+
+// expect arg_before_never: refuted
+pub fn arg_before_never(n: u32, xs: &[u8]) -> u32 {
+    never(xs[1000000] as u32)
+}
+
+// A loop condition's calls returned in the body and at the exit, not
+// before the loop.
+// expect cond_call: refuted
+pub fn cond_call(n: u32, xs: &[u8]) -> u8 {
+    let mut s: u8 = 0
+    if n > 10 {
+        s = xs[1000000]
+    }
+    let mut j: u32 = 0
+    while spin_big(n) > j and j < 3 {
+        j = j + 1
+    }
+    s
+}
