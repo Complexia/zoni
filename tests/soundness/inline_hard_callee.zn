@@ -1,11 +1,15 @@
 // The callees return on every path, and nothing after the calls depends on
 // how (journal E34, review 17). With their return conditions in every later
 // query, Z3 had to reason about their floating-point arithmetic, and gave up
-// on the loop.
+// on the loop. `return_conditions_are_a_second_try` proves this with a
+// small solver budget, which does not depend on the machine's load.
 
 fn hard(a: f64, b: f64) -> u32 {
     if a * b / (a + b) > a / b * 3.7 {
         return 1
+    }
+    if a * a * b / (a - b) > b / (a * 3.3) {
+        return 3
     }
     2
 }
@@ -14,8 +18,8 @@ fn hard(a: f64, b: f64) -> u32 {
 pub fn after_hard(a: f64, b: f64, xs: &[u8]) -> u32 {
     let r = hard(a, b)
     let q = hard(b, a)
-    let w = hard(a + 1.5, b)
-    let v = hard(a, b + 2.5)
+    let w = hard(a + 1.5, b * a)
+    let v = hard(a / b, b + 2.5)
     let u = hard(a * 1.1, b / 3.3)
     let mut i: usize = 0
     let mut s: u32 = 0

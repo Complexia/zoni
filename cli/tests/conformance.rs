@@ -688,6 +688,24 @@ fn vacuous_contracts_without_obligations() {
     }
 }
 
+/// An obligation that does not need an inlined callee's return condition is
+/// proved without it (journal E34, review 17): with a budget far below what
+/// the callee's floating-point arithmetic would take.
+#[test]
+fn return_conditions_are_a_second_try() {
+    let Some(z3) = z3() else {
+        eprintln!("skipping: needs z3");
+        return;
+    };
+    let file = "tests/soundness/inline_hard_callee.zn";
+    let src = zoni_core::SourceFile::new(file, std::fs::read_to_string(root().join(file)).unwrap());
+    let m = zoni_zn::lower(&src).module;
+    let opts = zoni_prove::Options { z3, timeout_ms: 60_000, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: 200_000, early_exit: None };
+    let proofs = zoni_prove::prove_module(&m, &opts);
+    let p = proofs.iter().find(|p| p.name == "after_hard").unwrap();
+    assert!(p.all_proved(), "{:?}", p.obligations);
+}
+
 /// Guarded entries (journal E26): which functions get one, and what the
 /// clones' `requires` lets Z3 prove.
 #[test]
