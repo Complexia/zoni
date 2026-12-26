@@ -18,7 +18,9 @@
 //! `requires`, assume `ensures`); calls to other functions are inlined up
 //! to a fixed depth, with their `requires` proved at the call. Code after an
 //! inlined call is reached only if the callee returned, so it is checked
-//! under the callee's return condition (`Cx::returned`).
+//! under the callee's return condition (`Cx::returned`). A modular callee's
+//! `ensures` is assumed only under a fresh condition that the code after the
+//! call, and nothing else, is conditioned on.
 //!
 //! The encoding is sound with respect to the reference interpreter for the
 //! supported fragment (integers, bools, structs, options, byte slices).
@@ -765,10 +767,12 @@ struct Cx<'m> {
     /// obligation is checked under it (`ob`), and the statement's
     /// continuation is conditioned on it (`take_returned`). Only calls that
     /// are executed add to it: never one in a contract clause, invariant or
-    /// measure (`contract_depth > 0`), and never a modular call (recursion,
-    /// the inlining depth, a callee with `ensures`), whose body is not
-    /// followed. A branch of `?:`, `&&` or `||` adds only under its own
-    /// condition. See journal E34.
+    /// measure (`contract_depth > 0`). An inlined call adds its return
+    /// points' reach; a modular call to a callee with an `ensures` adds a
+    /// fresh condition under which (with the callee's `requires`) that
+    /// `ensures` is assumed; a modular call without one (recursion, the
+    /// inlining depth) adds nothing. A branch of `?:`, `&&` or `||` adds
+    /// only under its own condition. See journal E34.
     returned: String,
 }
 
@@ -1707,8 +1711,8 @@ impl<'m> Cx<'m> {
     /// The call is reached only if the calls before it in the statement
     /// returned, so it runs under `reach` and `returned`, with `returned`
     /// reset while the callee's own code is followed. Afterwards `returned`
-    /// is what it was, and, for an inlined call outside clauses, also that
-    /// this callee returned (`inline`).
+    /// is what it was, and, outside clauses, also that this callee returned
+    /// (`call_at`).
     fn call(&mut self, fr: &Frame, fid: FnId, args: Vec<SVal>, sp: Span, reach: &str) -> (SVal, Vec<SVal>) {
         let before = std::mem::replace(&mut self.returned, "true".into());
         let reach = and(reach, &before);
@@ -1723,10 +1727,13 @@ impl<'m> Cx<'m> {
         (r, finals)
     }
 
-    /// `call` under the reach at the call. The third result is, for a call
-    /// whose body was inlined outside a clause, the condition under which
-    /// it returned; `None` otherwise (nothing is learned from a modular or
-    /// clause call's returning).
+    /// `call` under the reach at the call. The third result is the
+    /// condition under which the call returned: for a call whose body was
+    /// inlined outside a clause, the disjunction of its return points'
+    /// reach; for a modular call to a callee with an `ensures`, a fresh
+    /// condition, the only one under which that `ensures` is assumed.
+    /// `None` otherwise: nothing is learned from a clause call, or from a
+    /// modular call without an `ensures`.
     fn call_at(&mut self, fr: &Frame, fid: FnId, args: Vec<SVal>, sp: Span, reach: &str) -> (SVal, Vec<SVal>, Option<String>) {
         let g = &self.m.functions[fid as usize];
         // A callee without `ensures` (only a `requires`, such as the
@@ -1780,13 +1787,24 @@ impl<'m> Cx<'m> {
                 }
             }
             gf.result = Some(result.clone());
+            // The `ensures` holds only where the call returned. That is a
+            // fresh condition `r`, true only on paths that continue after
+            // the call (`returned`). Asserting `pre => ensures` instead made
+            // a vacuous `ensures` (`false`, for a callee that never returns)
+            // a global fact, `not pre`, which also "proved" every obligation
+            // before the call under the same reach (journal E34, review).
+            let ret = (!g.contract.ensures.is_empty()).then(|| self.sym("Bool", &format!("{}.returned", g.name)));
+            let cond = match &ret {
+                Some(r) => and(&pre, r),
+                None => pre.clone(),
+            };
             let saved = std::mem::replace(&mut self.float_exact, true);
             for e in &g.contract.ensures {
                 let t = self.contract_expr(&mut gf, e, &pre, false).bool();
-                self.assert(&format!("(=> {pre} {t})"));
+                self.assert(&format!("(=> {cond} {t})"));
             }
             self.float_exact = saved;
-            return (result, finals, None);
+            return (result, finals, ret);
         }
         if !g.contract.requires.is_empty() {
             // Checked here, not assumed: the inlined body is reasoned about

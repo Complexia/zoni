@@ -605,6 +605,40 @@ fn inline_return_condition() {
     assert!(text.starts_with("scanKey\n") && !text.contains("REFUTED") && !text.contains("UNPROVED") && !text.contains("UNKNOWN"), "{text}");
 }
 
+/// A modular call's `ensures` is a fact only after the call returned
+/// (journal E34, review). A vacuous one (`ensures false` on a callee that
+/// never returns) used to "prove" the reads before the call, so their checks
+/// were omitted and the executable read out of bounds.
+#[test]
+fn modular_ensures_need_a_return() {
+    if z3().is_none() || !have("clang") {
+        eprintln!("skipping: needs z3 and clang");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zoni-modular-returned-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("prog");
+    let (ok, text) = zoni(&["build", "tests/soundness/modular_returned.zn", "-o", exe.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    for f in ["after_modular", "after_small"] {
+        assert!(text.contains(&format!("`{f}`: Z3 proved the lowered code free of traps")), "{text}");
+    }
+    for f in ["before_modular", "before_requires", "rec_read", "skipped_modular"] {
+        assert!(!text.contains(&format!("`{f}`: Z3 proved")), "{f}: {text}");
+    }
+    let bytes = "hex:000102030405060708090a";
+    // Far enough out that an omitted check faults instead of reading a
+    // neighbouring byte.
+    for args in [&["before_modular", "100000000000", bytes][..], &["before_requires", "4000000000", bytes], &["rec_read", "100000000000", bytes, "0"], &["skipped_modular", "4000000000", bytes]] {
+        let out = Command::new(&exe).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "trap: index out of bounds", "{args:?}");
+    }
+    let out = Command::new(&exe).args(["after_small", "7", bytes]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "7", "{out:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Guarded entries (journal E26): which functions get one, and what the
 /// clones' `requires` lets Z3 prove.
 #[test]
