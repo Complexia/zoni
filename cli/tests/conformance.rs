@@ -1932,7 +1932,10 @@ fn proved_needs_the_rattle_backend() {
 /// compiler runs removes its private directory, and still ends by the signal.
 #[test]
 fn interrupted_build_removes_its_directory() {
-    use std::os::unix::process::ExitStatusExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    unsafe extern "C" {
+        fn signal(sig: std::os::raw::c_int, handler: usize) -> usize;
+    }
     let dir = review_dir("interrupt");
     let tmp = dir.join("tmp");
     std::fs::create_dir_all(&tmp).unwrap();
@@ -1942,7 +1945,19 @@ fn interrupted_build_removes_its_directory() {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755)).unwrap();
     for sig in ["INT", "TERM"] {
-        let mut child = Command::new(zoni_bin())
+        let mut cmd = Command::new(zoni_bin());
+        // A shell's background job ignores SIGINT, and so does what it
+        // starts; zoni then rightly ignores it too. The test is about a
+        // signal with its default action (0, SIG_DFL).
+        // SAFETY: `signal` is async-signal-safe.
+        unsafe {
+            cmd.pre_exec(|| {
+                signal(2, 0);
+                signal(15, 0);
+                Ok(())
+            });
+        }
+        let mut child = cmd
             .args(["build", "--no-trap-proofs", "s.ts", "-o", "s", "--cc"])
             .arg(&cc)
             .current_dir(&dir)
