@@ -21,6 +21,7 @@ Every diagnostic has a stable code, a primary location, and optional notes, help
 | ZT0301 | Type mismatch in the run-time type model |
 | ZT0302 | A value that may be `undefined` where a `number` is required |
 | ZT0303 | A function that can fall off its end without returning its declared type |
+| ZT0401 | A malformed contract directive: a clause that does not parse, an `invariant` or `decreases` directive that is not at the start of a loop body, a `decreases` measure that is not a `number` (a boolean, an element read), or a second measure on one loop or function. An unknown directive is a warning |
 
 ## `.zn` frontend (`ZN`)
 

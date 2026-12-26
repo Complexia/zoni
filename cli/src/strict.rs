@@ -30,6 +30,9 @@ use zoni_verify::report::Status;
 
 use crate::{RattleOutcome, VerifyOut};
 
+/// What a termination proof claims: the same calls as partial correctness.
+const TERMINATION_MEANS: &str = "every call that meets the function's `requires` finishes (returns or traps) rather than running forever";
+
 /// What the backend established, as returned by the build.
 #[derive(Default)]
 pub struct Built {
@@ -168,7 +171,9 @@ fn terminates(m: &Module, proofs: &[zoni_prove::FnProof], established: &BTreeMap
                 if p.unsupported.is_some() || p.vacuous {
                     return Err("its proof is unsupported or vacuous".into());
                 }
-                if let Some(o) = p.obligations.iter().find(|o| o.kind.is_termination() && o.status != Ob::Proved) {
+                // A refuted one first: it names the reason, with a replayed input.
+                let open = |o: &&zoni_prove::Obligation| o.kind.is_termination() && o.status != Ob::Proved;
+                if let Some(o) = p.obligations.iter().filter(open).find(|o| matches!(o.status, Ob::Refuted { .. })).or_else(|| p.obligations.iter().find(open)) {
                     return Err(format!("{}: {}", ob_status(&o.status), o.kind.describe()));
                 }
                 let relied = |k: &zoni_prove::ObKind| k.is_contract() && !matches!(k, zoni_prove::ObKind::Ensures(_) | zoni_prove::ObKind::Implied(_));
@@ -425,9 +430,12 @@ pub fn assemble(src: &SourceFile, path: &std::path::Path, m: &Module, v: &Verify
                 "assumes": proof.map(|p| p.assumed.clone()).unwrap_or_default(),
                 "obligations": obligations,
             },
+            // Like partial correctness, termination is claimed only for calls
+            // that meet the `requires`: outside it (an argument of `Infinity`,
+            // say) the function may run forever, as it does in Node.
             "termination": match &term[i] {
-                Ok(by) => json!({"status": "proved", "by": by, "stated": f.contract.decreases_stated}),
-                Err(why) => json!({"status": "not established", "by": format!("{why}; only partial correctness is claimed"), "stated": f.contract.decreases_stated}),
+                Ok(by) => json!({"status": "proved", "means": TERMINATION_MEANS, "by": by, "stated": f.contract.decreases_stated}),
+                Err(why) => json!({"status": "not established", "means": TERMINATION_MEANS, "by": format!("{why}; only partial correctness is claimed"), "stated": f.contract.decreases_stated}),
             },
             "trap_freedom": traps.map(|c| json!({"status": if traps_none { "proved" } else { "not established" }, "reachable_traps": c.value, "analysis": c.status.name(), "by": c.by})),
             "memory_safety": {"status": mem, "by": mem_by, "checks_omitted_in": omitted},

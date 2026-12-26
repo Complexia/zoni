@@ -23,12 +23,12 @@ A function opts in by starting its body with the directive `"use native"`. Every
 | Math | `Math.floor`, `Math.trunc`, `Math.abs`, `Math.min(a, b)`, `Math.max(a, b)` |
 | Calls | Other `"use native"` functions in the same file, including recursion. Missing trailing arguments for optional and default parameters are `undefined` |
 | Narrowing | `x !== undefined && ..x..`, `x === undefined \|\| ..x..`, `x !== undefined ? ..x.. : ..`, and `if (x === undefined) return ..` before uses of `x`. These narrow a `const` or, in `ensures`, `result` |
-| Contracts | Directives after `"use native"`: `"requires <expr>"`, `"ensures <expr>"` (with `result`), `"allocations N"`, `"effects { .. }"`, `"panics never"`. `zoni prove` checks them with Z3 under exact IEEE-754 semantics |
-| Loop invariants | `"invariant <expr>"` directives at the start of a loop body: they hold each time the loop tests its condition. Plain TypeScript ignores them |
+| Contracts | Directives after `"use native"`: `"requires <expr>"`, `"ensures <expr>"` (with `result`), `"decreases <expr>, .."` (below), `"allocations N"`, `"effects { .. }"`, `"panics never"`. `zoni prove` checks them with Z3 under exact IEEE-754 semantics |
+| Loop invariants and measures | `"invariant <expr>"` and `"decreases <expr>, .."` directives at the start of a loop body, in any order: invariants hold each time the loop tests its condition, and the measure shows the loop ends (below). Plain TypeScript ignores them |
 
 ## Rejected (for now)
 
-Strings and template literals, objects, arrays, classes, closures, `null`, BigInt, `**`, loose equality (`==`, `!=`), `switch`, `try`/`throw`, `for…in`/`for…of`, labels, `var`, destructuring, rest parameters, optional and default parameters other than `number`, contracts on functions with a default parameter, module-level bindings other than literal `const`s, imported names, generics, `async`/generators, calls to functions without `"use native"`, assignments used as values, and `&&`/`||` on non-booleans (they return an operand, not a boolean). Each produces a diagnostic. See [DIAGNOSTICS.md](DIAGNOSTICS.md).
+Strings and template literals, objects, arrays, classes, closures, `null`, BigInt, `**`, loose equality (`==`, `!=`), `switch`, `try`/`throw`, `for…in`/`for…of`, labels, `var`, destructuring, rest parameters, optional and default parameters other than `number`, contracts (`requires`, `ensures`, `decreases`) on functions with a default parameter, module-level bindings other than literal `const`s, imported names, generics, `async`/generators, calls to functions without `"use native"`, assignments used as values, and `&&`/`||` on non-booleans (they return an operand, not a boolean). Each produces a diagnostic. See [DIAGNOSTICS.md](DIAGNOSTICS.md).
 
 ## Notable translations
 
@@ -79,6 +79,31 @@ Otherwise the read is rejected (`ZT0201`).
 `zoni prove file.ts` encodes `number` exactly, as IEEE-754 binary64 in Z3's floating-point theory, together with JavaScript's conversions (`ToInt32`, `ToUint32`, integer-indexed reads, `subarray` clamping, `%` as `fmod`, `Math.min`/`max` with `-0 < +0`). Counterexamples use real doubles (NaN, infinities, `-0`) and are replayed in the interpreter before they are reported.
 
 The encoding keeps a value that is provably an exact integer (|v| ≤ 2^53, never `-0`, possibly NaN behind a flag) in linear integer arithmetic. Byte arithmetic and comparisons, such as the four-byte reader, therefore prove in milliseconds. A loop-carried `number` that enters a loop as an exact integer stays one at the loop head. That is not assumed: every sum, difference or product that could pass 2^53, and every back edge that brings a non-integer, adds an obligation "the number stays an exact integer". FNV-1a written with `*` instead of `Math.imul` fails it, correctly: the product reaches 2^56, and JavaScript rounds it. Floating-point division and products of arbitrary doubles are bit-blasted and can time out. They are reported as unknown, never as proved. `tests/soundness/ts_numbers.ts` collects the edges.
+
+## Termination measures
+
+A `"decreases e1, e2, .."` directive states a termination measure: a list of `number` expressions, compared lexicographically. In a loop body, next to the loop's `"invariant"` directives, it is over the variables in scope at the loop head; a loop states at most one. After `"use native"`, next to `"requires"`, it is the function's measure for recursion, over its parameters' values on entry, and every function in a recursive cycle needs one of the same length.
+
+A measure is a contract expression, so it means what JavaScript computes: IEEE doubles, with NaN, the infinities and rounding. Where the measure must decrease, it must be a natural number. Wherever an iteration goes back to the loop's condition, and wherever a function in a recursive cycle calls one in the same cycle, Z3 must prove:
+- each clause's value at the start of the iteration (on entry to the caller) is finite, integral and non-negative (`-0` counts as zero; NaN, `Infinity` and `0.5` do not);
+- the value after the iteration (the callee's on its arguments) is lexicographically smaller, compared as numbers;
+- the prover's reading of both is the value JavaScript computes: wherever it reads a `number` as an exact integer, every step stays within 2^53.
+
+Nothing about a measure is assumed: a `number` is never taken to be an integer without that proof. A proved measure means what a proved contract does, for every call that meets the function's `requires`: such a call finishes (it returns or traps) rather than running forever. Outside the `requires` nothing is claimed; `countdownFloor` in `tests/strict/ts_terminates.ts` is proved, yet `countdownFloor(Infinity)` runs forever, in Node too. Measures are claims only, never part of the program: JavaScript never evaluates the directive, number lowering drops it, and the compiled code never evaluates it. The reference interpreter evaluates measures only under `zoni run --contracts`, where it checks the same thing as the proof ("termination measure did not decrease"); plain `zoni run` does not, so a measure that is slow or never returns changes nothing there. A call made while a measure or a contract clause is evaluated checks no measure itself, neither a loop's nor a recursive call's: it is not a call of the program, and checking it would evaluate measures inside measures without end when a measure calls a function of its own cycle. Running out of steps or call depth while evaluating a measure is reported as that, not as a measure that did not decrease. A measure's own failures (an index out of range, a callee's `requires`) are not checked: any total reading of it is a valid measure.
+
+```typescript
+export function indexOf(data: Uint8Array, b: number): number {
+  "use native"
+  for (let i = 0; i < data.length; i++) {
+    "invariant i >= 0"
+    "decreases data.length - i"
+    if (data[i] === b) return i
+  }
+  return -1
+}
+```
+
+The invariant is needed. The proof does not know that `i` only grows, so at the loop head `i` could be any exact integer, down to -2^53, where `data.length - i` rounds and stops decreasing. Likewise `n - i` over a `number` parameter `n` needs `n` to be finite and integral (`"requires"`), and `Math.floor(n)` is an integer for any finite `n`. A measure that is a mixture of exact integers and other `number`s is bit-blasted by Z3 and may come back unknown, never proved. There is no implicit measure for `for` loops (as `.zn` has): with doubles, `for (let i = a; i < b; i++)` need not end (`b = Infinity`, or `a = 2^53`, where `i++` no longer changes `i`), and a measure inferred from it would need the same obligations a written one has. `zoni build --strict` treats a stated measure as a requested guarantee, and the build evidence reports termination per function. Measures that cannot be read, a second measure on a loop or function, and measures of other types (`boolean`, an element read) are rejected (`ZT0401`).
 
 ## Temporal dead zone and shadowing
 

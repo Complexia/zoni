@@ -438,6 +438,11 @@ fn hidden_allocation_is_caught() {
     assert!(text.contains("buf.slice(at, at + name.length)"), "{text}");
 }
 
+/// `zoni prove`'s limit per obligation, in milliseconds, where a test
+/// requires the proof. The default (10 s of wall-clock time) can run out on a
+/// busy machine for a proof that takes two seconds on an idle one.
+const PATIENT: &str = "60000";
+
 fn z3() -> Option<String> {
     if let Ok(p) = std::env::var("ZONI_Z3") {
         return Some(p);
@@ -488,7 +493,7 @@ fn zn_loop_proofs() {
         eprintln!("skipping: z3 not available (set ZONI_Z3)");
         return;
     }
-    let (_, text) = zoni(&["prove", "tests/conformance/zn_loops.zn"]);
+    let (_, text) = zoni(&["prove", "--timeout", PATIENT, "tests/conformance/zn_loops.zn"]);
     for f in ["fnv1a", "sum", "find", "isqrt", "clamp_add"] {
         let block = text.split("\n\n").find(|b| b.starts_with(f)).unwrap_or_else(|| panic!("no {f} in {text}"));
         assert!(!block.contains("UNPROVED") && !block.contains("REFUTED"), "{block}");
@@ -617,7 +622,7 @@ fn inline_return_condition() {
     let _ = std::fs::remove_dir_all(&dir);
     // The helper validator's `scanKey`: `skipWs`'s loop exit reaches it
     // (it kept four open obligations before, E31).
-    let (_, text) = zoni(&["prove", "--lowered", "--function", "scanKey", "bench/params/helpers.ts"]);
+    let (_, text) = zoni(&["prove", "--timeout", PATIENT, "--lowered", "--function", "scanKey", "bench/params/helpers.ts"]);
     assert!(text.starts_with("scanKey\n") && !text.contains("REFUTED") && !text.contains("UNPROVED") && !text.contains("UNKNOWN"), "{text}");
 }
 
@@ -708,6 +713,22 @@ fn return_conditions_are_a_second_try() {
     }
 }
 
+/// A measure proved only because an earlier call never returns (journal E34)
+/// does not make the function terminate (journal E32).
+#[test]
+fn measures_after_calls_that_never_return() {
+    if z3().is_none() || !have("clang") {
+        eprintln!("skipping: needs z3 and clang");
+        return;
+    }
+    let exe = std::env::temp_dir().join(format!("zoni-measures-after-calls-{}", std::process::id()));
+    let (ok, text) = zoni(&["build", "--strict", "tests/soundness/ts_measures_after_calls.ts", "-o", exe.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&exe);
+    assert!(!ok && text.contains("2 requested guarantee(s) not established"), "{text}");
+    assert!(text.contains("`afterSpin`: termination not established: it can call `spin`, which is not shown to terminate"), "{text}");
+    assert!(text.contains("`skippedCall`: termination not established: refuted"), "{text}");
+}
+
 /// Guarded entries (journal E26): which functions get one, and what the
 /// clones' `requires` lets Z3 prove.
 #[test]
@@ -728,7 +749,7 @@ fn guarded_entries() {
     }
     let (ok, core) = zoni(&["core", "--lower", "tests/conformance/ts_guard_contracts.ts"]);
     assert!(ok && core.contains("fn inc.guarded(") && !core.contains("okInt.guarded"), "{core}");
-    let (ok, text) = zoni(&["prove", "--lowered", "tests/conformance/ts_guard_contracts.ts"]);
+    let (ok, text) = zoni(&["prove", "--timeout", PATIENT, "--lowered", "tests/conformance/ts_guard_contracts.ts"]);
     assert!(ok, "{text}");
     let (ok, text) = zoni(&["build", "tests/conformance/ts_guard_contracts.ts", "-o", &std::env::temp_dir().join(format!("zoni-guard-{}", std::process::id())).to_string_lossy()]);
     assert!(ok, "{text}");
@@ -788,11 +809,14 @@ fn param_facts() {
         assert!(ok && text.contains("`readTwo`: Z3 proved the lowered code free of traps"), "{text}");
         let _ = std::fs::remove_file(&exe);
     }
-    let (_, text) = zoni(&["prove", "--lowered", file]);
     // `total` keeps one open obligation about its `f64` sum, which no
     // parameter fact bounds; nothing may be refuted.
     for f in ["skip", "back", "at", "total", "count", "spaces"] {
-        let block = text.split("\n\n").find(|b| b.starts_with(&format!("{f}\n"))).unwrap_or_else(|| panic!("no {f} in {text}"));
+        // One function at a time: other functions of the file have open
+        // obligations, which would each wait out the longer limit.
+        let limit = if f == "total" { "10000" } else { PATIENT };
+        let (_, block) = zoni(&["prove", "--timeout", limit, "--lowered", "--function", f, file]);
+        assert!(block.starts_with(&format!("{f}\n")) && block.contains("obligations proved"), "no {f} in {block}");
         assert!(!block.contains("REFUTED"), "{block}");
         if f != "total" {
             assert!(!block.contains("UNPROVED") && !block.contains("UNKNOWN"), "{block}");
@@ -810,9 +834,19 @@ fn soundness_regressions() {
         return;
     }
     let files: Vec<PathBuf> = std::fs::read_dir(root().join("tests/soundness")).unwrap().map(|e| e.unwrap().path()).collect();
-    // Files are independent; the slow ones wait on solver timeouts.
+    // Files are independent; the slow ones wait on solver timeouts. Each
+    // proves its functions in parallel, and a solver starved of time gives
+    // up, so only a few files run at once.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut n = 0;
+        while let Some(p) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            n += check_soundness_file(p);
+        }
+        n
+    };
     let counts: Vec<usize> = std::thread::scope(|sc| {
-        let hs: Vec<_> = files.iter().map(|p| sc.spawn(move || check_soundness_file(p))).collect();
+        let hs: Vec<_> = (0..3).map(|_| sc.spawn(work)).collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
     let checked: usize = counts.iter().sum();
@@ -828,18 +862,26 @@ fn check_soundness_file(p: &Path) -> usize {
     for line in src.lines().filter_map(|l| l.strip_prefix("// expect ")) {
         let (f, want) = line.split_once(": ").unwrap();
         let row = rows.iter().find(|r| r["function"] == f).unwrap_or_else(|| panic!("{rel}: no `{f}` in {out}"));
-        let statuses: Vec<&str> = row["obligations"].as_array().unwrap().iter().map(|o| o["status"].as_str().unwrap()).collect();
-        let ok = match want {
-            "proved" => statuses.iter().all(|s| *s == "proved"),
-            "refuted" => statuses.contains(&"refuted"),
-            "unproved" => !statuses.iter().all(|s| *s == "proved") && !statuses.contains(&"refuted"),
+        let statuses_of = |row: &serde_json::Value| -> Vec<String> { row["obligations"].as_array().unwrap().iter().map(|o| o["status"].as_str().unwrap().to_string()).collect() };
+        let holds = |statuses: &[String]| match want {
+            "proved" => statuses.iter().all(|s| s == "proved"),
+            "refuted" => statuses.iter().any(|s| s == "refuted"),
+            "unproved" => !statuses.iter().all(|s| s == "proved") && !statuses.iter().any(|s| s == "refuted"),
             // Never proved; the solver may or may not find the counterexample.
-            "not-proved" => !statuses.iter().all(|s| *s == "proved"),
+            "not-proved" => !statuses.iter().all(|s| s == "proved"),
             // Exactly this many refuted: the others are not blamed on the same input.
-            w if w.starts_with("refuted ") => statuses.iter().filter(|s| **s == "refuted").count().to_string() == w["refuted ".len()..],
+            w if w.starts_with("refuted ") => statuses.iter().filter(|s| *s == "refuted").count().to_string() == w["refuted ".len()..],
             w => panic!("{rel}: unknown expectation {w}"),
         };
-        assert!(ok, "{rel}: `{f}` should be {want}, got {statuses:?}");
+        let mut statuses = statuses_of(row);
+        // "unknown" can mean that the solver ran out of wall-clock time on a
+        // busy machine. The expectation stands: ask once more, with longer.
+        if !holds(&statuses) && statuses.iter().any(|s| s == "unknown") {
+            let (_, out) = zoni(&["prove", "--json", "--timeout", PATIENT, "--function", f, &rel]);
+            let again: Option<serde_json::Value> = out.lines().filter_map(|l| serde_json::from_str(l).ok()).find(|r: &serde_json::Value| r["function"] == f);
+            statuses = statuses_of(&again.unwrap_or_else(|| panic!("{rel}: no `{f}` in {out}")));
+        }
+        assert!(holds(&statuses), "{rel}: `{f}` should be {want}, got {statuses:?}");
         checked += 1;
     }
     checked
@@ -938,6 +980,46 @@ fn strict_builds() {
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
     }
+    // TypeScript measures (journal E32): `number` clauses, proved to be
+    // natural numbers where they must decrease, never assumed to be.
+    let (ok, text) = zoni(&["build", "--strict", "--evidence", ev.to_str().unwrap(), "tests/strict/ts_terminates.ts", "-o", exe.to_str().unwrap()]);
+    assert!(ok && text.contains("strict: every requested guarantee is established"), "{text}");
+    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ev).unwrap()).unwrap();
+    let fns = doc["functions"].as_array().unwrap();
+    assert_eq!(fns.len(), 9, "{doc}");
+    for f in fns {
+        assert_eq!(f["termination"]["status"], "proved", "{f}");
+        assert_eq!(f["termination"]["stated"], true, "{f}");
+        // Only for calls that meet the `requires`: `countdownFloor(Infinity)`
+        // runs forever, in Node too.
+        assert!(f["termination"]["means"].as_str().unwrap().starts_with("every call that meets the function's `requires`"), "{f}");
+        assert_eq!(f["termination"]["by"], "Z3 proved every `decreases` measure it relies on, and every callee terminates", "{f}");
+    }
+    let (ok, text) = zoni(&["build", "--strict", "tests/strict/ts_terminates_fails.ts", "-o", exe.to_str().unwrap()]);
+    assert!(!ok && !exe.exists(), "{text}");
+    let integer = "termination not established: refuted: the `decreases` measure is an integer where it must decrease";
+    for want in [
+        "`noProgress`: termination not established: refuted: the loop's `decreases` measure is non-negative and decreases".to_string(),
+        "`offByOne`: termination not established: refuted: the loop's `decreases` measure is non-negative and decreases".to_string(),
+        format!("`halfSteps`: {integer}"),
+        format!("`infiniteBound`: {integer}"),
+        format!("`nanBound`: {integer}"),
+        format!("`halved`: {integer}"),
+        format!("`down`: {integer}"),
+        "7 requested guarantee(s) not established".to_string(),
+    ] {
+        assert!(text.contains(&want), "missing {want:?} in\n{text}");
+    }
+    // Number lowering drops measures (termination is proved on the
+    // source's Core), and the lowered Core, clones included, is well-formed.
+    let (ok, core) = zoni(&["core", "--lower", "tests/strict/ts_terminates.ts"]);
+    assert!(ok && !core.contains("decreases") && core.contains("fn indexOf.guarded("), "{core}");
+    // The interpreter checks a `number` measure by its IEEE value: past
+    // 2^53 it rounds, and the measure stops decreasing.
+    let (ok, text) = zoni(&["run", "--contracts", "tests/soundness/ts_measures.ts", "rounding", "hex:000000"]);
+    assert!(!ok && text.contains("termination measure did not decrease in `rounding`"), "{text}");
+    let (ok, text) = zoni(&["run", "--contracts", "tests/soundness/ts_measures.ts", "exactSteps", "hex:000000"]);
+    assert!(ok && text.trim() == "3", "{text}");
     // A failed strict build leaves no executable, even when the evidence
     // cannot be written.
     let (ok, text) = zoni(&["build", "--strict", "--evidence", "/nonexistent/evidence.json", "tests/strict/fails.zn", "-o", exe.to_str().unwrap()]);
@@ -971,6 +1053,66 @@ fn strict_builds() {
         assert!(ok, "{text}");
     } else {
         eprintln!("skipping the Rattle part: needs ZONI_RATTLE and ZONI_BAZEL");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Calls in termination measures and contract clauses (journal E32 review):
+/// a measure is evaluated only under `--contracts`, a call made while a
+/// clause or a measure is evaluated checks no measure, and running out of
+/// steps or call depth is reported as that, never as a measure that did not
+/// decrease. Nothing here may hang or overflow the native stack.
+#[test]
+fn measure_calls() {
+    let ts = "tests/soundness/ts_measure_calls.ts";
+    let run = |args: &[&str]| {
+        let (ok, text) = zoni(args);
+        assert!(!text.contains("overflow"), "{args:?}: {text}");
+        (ok, text.trim().to_string())
+    };
+    // Without `--contracts` the measure, which calls a function that never
+    // returns, is not evaluated.
+    let (ok, text) = run(&["run", ts, "h", "1"]);
+    assert!(ok && text == "0", "{text}");
+    let (ok, text) = run(&["run", ts, "deepMeasure", "1"]);
+    assert!(ok && text == "0", "{text}");
+    for (f, arg, want) in [
+        ("isEven", "10", "true"),
+        ("evenEnsures", "12", "true"),
+        ("loopCallsSelf", "3", "0"),
+    ] {
+        let (ok, text) = run(&["run", "--contracts", ts, f, arg]);
+        assert!(ok && text == want, "{f}: {text}");
+    }
+    for (file, f, want) in [
+        (ts, "cycleMeasure", "trap: termination measure did not decrease in `cycleMeasure`"),
+        ("tests/soundness/measure_calls.zn", "r3", "trap: termination measure did not decrease in `r3`"),
+        (ts, "selfEnsures", "trap: call depth limit exceeded in `selfEnsures`"),
+        (ts, "deepMeasure", "trap: call depth limit exceeded in `deep`"),
+    ] {
+        let (ok, text) = run(&["run", "--contracts", file, f, "5"]);
+        assert!(!ok && text.starts_with(want), "{f}: {text}");
+    }
+    if z3().is_none() || !have("clang") {
+        eprintln!("skipping the strict build: needs z3 and clang");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zoni-measure-calls-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("prog");
+    let (ok, text) = run(&["build", "--strict", ts, "-o", exe.to_str().unwrap()]);
+    assert!(!ok && !exe.exists(), "{text}");
+    for want in [
+        "`cycleMeasure`: termination not established: refuted",
+        "`evenEnsures`: contract unknown",
+        "`selfEnsures`: contract unknown",
+        "requested guarantee(s) not established",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    // Failures are listed indented, under the error line.
+    for f in ["`h`", "`isEven`", "`loopCallsSelf`", "`deepMeasure`"] {
+        assert!(!text.lines().any(|l| l.starts_with(&format!("  {f}:"))), "{f} should be established:\n{text}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
