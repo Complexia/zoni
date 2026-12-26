@@ -36,42 +36,58 @@ fn every_engine_agrees() {
     let node = have("node");
     let clang = have("clang");
     let rustc = have("rustc");
-    let mut failures = vec![];
-    for p in programs() {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zoni"));
-        cmd.arg("diff").arg(&p).args(["--cases", "150", "--seed", "5"]);
-        if !node {
-            cmd.arg("--no-node");
-        }
-        if clang {
-            cmd.arg("--native");
-            // The Node-API addon, loaded by each host that is installed.
-            if node {
-                cmd.arg("--addon");
+    let bun = have("bun");
+    // Each program is its own `zoni diff` process with its own scratch
+    // directory, so a few run at once. Each one also starts compilers and
+    // engines, hence a third of the cores.
+    let programs = programs();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failures = std::sync::Mutex::new(vec![]);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get() / 3).clamp(1, 4);
+    let run = || {
+        while let Some(p) = programs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_zoni"));
+            cmd.arg("diff").arg(p).args(["--cases", "150", "--seed", "5"]);
+            if !node {
+                cmd.arg("--no-node");
             }
-            if have("bun") {
-                cmd.arg("--addon-bun");
+            if clang {
+                cmd.arg("--native");
+                // The Node-API addon, loaded by each host that is installed.
+                if node {
+                    cmd.arg("--addon");
+                }
+                if bun {
+                    cmd.arg("--addon-bun");
+                }
+            }
+            if rustc {
+                cmd.arg("--rust");
+            }
+            // A bootstrapped Rattle checkout (see `zoni build --backend rattle`).
+            if std::env::var_os("ZONI_RATTLE").is_some() {
+                cmd.arg("--rattle");
+                // Proved builds go through Bazel (ZONI_BAZEL).
+                if std::env::var_os("ZONI_BAZEL").is_some() {
+                    cmd.arg("--rattle-proved");
+                }
+            }
+            let out = cmd.output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+            if !out.status.success() {
+                // The status says whether it failed or was killed (a signal
+                // leaves no output).
+                failures.lock().unwrap().push(format!("{} ({}):\n{text}", p.display(), out.status));
             }
         }
-        if rustc {
-            cmd.arg("--rust");
+    };
+    std::thread::scope(|sc| {
+        for _ in 0..workers {
+            sc.spawn(run);
         }
-        // A bootstrapped Rattle checkout (see `zoni build --backend rattle`).
-        if std::env::var_os("ZONI_RATTLE").is_some() {
-            cmd.arg("--rattle");
-            // Proved builds go through Bazel (ZONI_BAZEL).
-            if std::env::var_os("ZONI_BAZEL").is_some() {
-                cmd.arg("--rattle-proved");
-            }
-        }
-        let out = cmd.output().unwrap();
-        let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-        if !out.status.success() {
-            // The status says whether it failed or was killed (a signal
-            // leaves no output).
-            failures.push(format!("{} ({}):\n{text}", p.display(), out.status));
-        }
-    }
+    });
+    let mut failures = failures.into_inner().unwrap();
+    failures.sort();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
