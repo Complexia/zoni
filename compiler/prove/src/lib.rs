@@ -16,7 +16,11 @@
 //! havocked, the invariant is assumed at the head and re-proved after the
 //! step. Calls to functions with an `ensures` are modular (prove
 //! `requires`, assume `ensures`); calls to other functions are inlined up
-//! to a fixed depth, with their `requires` proved at the call.
+//! to a fixed depth, with their `requires` proved at the call. Code after an
+//! inlined call is reached only if the callee returned, so it is checked
+//! under the callee's return condition (`Cx::returned`). A modular callee's
+//! `ensures` is assumed only under a fresh condition that the code after the
+//! call, and nothing else, is conditioned on.
 //!
 //! The encoding is sound with respect to the reference interpreter for the
 //! supported fragment (integers, bools, structs, options, byte slices).
@@ -227,7 +231,7 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
     let mut proof = FnProof { name: f.name.clone(), span: f.span, unsupported: None, vacuous: false, obligations: vec![], assumed: vec![] };
     let sccs = zoni_core::ir::call_sccs(m).0;
     let loop_free = zoni_core::ir::loop_free(m);
-    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new(), float_exact: false, sccs, loop_free, contract_depth: 0 };
+    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new(), float_exact: false, sccs, loop_free, contract_depth: 0, returned: "true".into(), return_conds: Default::default() };
     // Parameters.
     let mut env: Env = vec![None; f.locals.len()];
     let mut param_vals = vec![];
@@ -253,6 +257,8 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
             rets.push((n, SVal::Unit));
         }
     }
+    // A `return` after a call that never returns is dead (journal E34).
+    rets.retain(|(st, _)| st.reach != "false");
     // One state for all return points: the result is an `ite` over them.
     if !rets.is_empty() && !f.contract.ensures.is_empty() {
         let mut result = rets[0].1.clone();
@@ -300,10 +306,13 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
     let mut obs = std::mem::take(&mut cx.obs);
     dedup(&mut obs);
     let slicer = Slicer::new(&cx.s);
-    // Vacuity: the precondition (with the facts it depends on) is unsatisfiable.
-    if !obs.is_empty() && requires != "true" {
+    let none = std::collections::HashSet::new();
+    // Vacuity: the precondition (with the facts it depends on) is
+    // unsatisfiable. Asked even with no obligation left: one that vanished
+    // as dead code must not make the contract look established.
+    if requires != "true" {
         z.send("(push 1)");
-        z.send(&slicer.slice(&[&requires]));
+        z.send(&slicer.slice(&[&requires], &none));
         z.send(&format!("(assert {requires})"));
         proof.vacuous = z.check() == z3::Sat::Unsat;
         z.send("(pop 1)");
@@ -324,7 +333,23 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
         // First the obligation's cone of influence; the full context only
         // if that is not enough. Dropping facts is sound: it can only turn
         // a proof into a failure.
-        let sliced = slicer.slice(&[&ob.reach, &ob.cond]);
+        let sliced = slicer.slice(&[&ob.reach, &ob.cond], &none);
+        // Before that, without the definitions of inlined callees' return
+        // conditions (journal E34). Few obligations need one, and it brings
+        // every path of the callee into the query, on which Z3 can give up.
+        let lean = slicer.slice(&[&ob.reach, &ob.cond], &cx.return_conds);
+        if lean.len() < sliced.len() {
+            z.send("(push 1)");
+            z.send(&lean);
+            z.send(&format!("(assert {})", ob.reach));
+            z.send(&format!("(assert (not {}))", ob.cond));
+            let answer = z.check();
+            z.send("(pop 1)");
+            if answer == z3::Sat::Unsat {
+                ob.status = Status::Proved;
+                continue;
+            }
+        }
         z.send("(push 1)");
         z.send(&sliced);
         z.send(&format!("(assert {})", ob.reach));
@@ -465,8 +490,9 @@ impl<'a> Slicer<'a> {
         sl
     }
 
-    /// The declarations and facts the terms depend on, in their original order.
-    fn slice(&self, terms: &[&str]) -> String {
+    /// The declarations and facts the terms depend on, in their original
+    /// order. The symbols in `free` are left without their definitions.
+    fn slice(&self, terms: &[&str], free: &std::collections::HashSet<String>) -> String {
         let mut keep = BTreeSet::new();
         let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut work: Vec<&str> = terms.iter().flat_map(|t| symbols(t)).collect();
@@ -474,7 +500,8 @@ impl<'a> Slicer<'a> {
             if !seen.insert(x) {
                 continue;
             }
-            let lines = self.decl.get(x).into_iter().chain(self.def.get(x)).copied().chain(self.facts.get(x).into_iter().flatten().copied());
+            let def = self.def.get(x).filter(|_| !free.contains(x));
+            let lines = self.decl.get(x).into_iter().chain(def).copied().chain(self.facts.get(x).into_iter().flatten().copied());
             for i in lines {
                 if keep.insert(i) {
                     work.extend(self.syms[i].iter().copied());
@@ -642,7 +669,13 @@ fn ite(c: &str, a: &SVal, b: &SVal) -> SVal {
     }
 }
 
+/// A conjunction with `false` is `false`: the exit of a `while true` must be
+/// seen as dead (`merge`, `inline`), or its unknown values are joined with
+/// the real ones.
 fn and(a: &str, b: &str) -> String {
+    if a == "false" || b == "false" {
+        return "false".into();
+    }
     if a == "true" {
         return b.into();
     }
@@ -658,6 +691,15 @@ fn and_all(v: Vec<String>) -> String {
         0 => "true".into(),
         1 => v[0].clone(),
         _ => format!("(and {})", v.join(" ")),
+    }
+}
+
+fn or_all(v: Vec<String>) -> String {
+    let v: Vec<String> = v.into_iter().filter(|s| s != "false").collect();
+    match v.len() {
+        0 => "false".into(),
+        1 => v[0].clone(),
+        _ => format!("(or {})", v.join(" ")),
     }
 }
 
@@ -747,6 +789,23 @@ struct Cx<'m> {
     /// traps) it holds vacuously, and assuming it would make everything
     /// after it vacuous too.
     contract_depth: u32,
+    /// The calls evaluated so far in the current statement returned: the
+    /// disjunction of the return points' reach conditions of each callee
+    /// inlined since the statement began (`"true"` when there is none).
+    /// Code after a call runs only if the call returned, so every
+    /// obligation is checked under it (`ob`), and the statement's
+    /// continuation is conditioned on it (`take_returned`). Only calls that
+    /// are executed add to it: never one in a contract clause, invariant or
+    /// measure (`contract_depth > 0`). An inlined call adds its return
+    /// points' reach; a modular call to a callee with an `ensures` adds a
+    /// fresh condition under which (with the callee's `requires`) that
+    /// `ensures` is assumed; a modular call without one (recursion, the
+    /// inlining depth) adds nothing. A branch of `?:`, `&&` or `||` adds
+    /// only under its own condition. See journal E34.
+    returned: String,
+    /// The symbols that name inlined calls' return conditions. A proof is
+    /// tried without their definitions first (`prove_function`).
+    return_conds: std::collections::HashSet<String>,
 }
 
 /// `after <lex before`, with `before` non-negative: a termination measure
@@ -931,7 +990,31 @@ impl<'m> Cx<'m> {
         if cond == "true" || reach == "false" {
             return;
         }
-        self.obs.push(Obligation { kind, span, via: fr.via.clone(), reach: reach.to_string(), cond, status: Status::Unknown });
+        // Evaluation reached this point only if the calls before it in the
+        // statement returned.
+        let reach = and(reach, &self.returned);
+        self.obs.push(Obligation { kind, span, via: fr.via.clone(), reach, cond, status: Status::Unknown });
+    }
+
+    /// The statement's reach after its expressions ran: `reach` and the
+    /// calls in them returned. Resets `returned` for the next statement.
+    fn take_returned(&mut self, reach: &str) -> String {
+        let r = std::mem::replace(&mut self.returned, "true".into());
+        and(reach, &r)
+    }
+
+    /// `returned` after a branch point: `inside` where `c` holds and
+    /// `outside` where it does not. For `?:` these are the two branches'
+    /// `returned`; for `&&` and `||`, the right operand's and the value
+    /// before it, so what the right operand's calls add counts only where
+    /// it ran. Both extend the `returned` from before the branch point.
+    fn join_returned(&mut self, c: &str, inside: String, outside: String) {
+        self.returned = if inside == outside {
+            inside
+        } else {
+            let t = format!("(ite {c} {inside} {outside})");
+            self.define("Bool", &t, "returned")
+        };
     }
 
     // ---- statements
@@ -978,20 +1061,29 @@ impl<'m> Cx<'m> {
 
     fn stmt(&mut self, fr: &mut Frame, s: &Stmt, reach: String) -> Flows {
         let mut out = Flows::default();
+        if self.returned != "true" {
+            // A statement's calls are taken into its continuation before the
+            // next statement begins; anything else is a bug in this file.
+            self.unsupported("internal: a call's return condition outlived its statement");
+            self.returned = "true".into();
+        }
         match &s.kind {
             StmtKind::Let { var, init } | StmtKind::Assign { var, value: init } => {
                 let v = self.expr(fr, init, &reach);
                 fr.env[*var as usize] = Some(v);
+                let reach = self.take_returned(&reach);
                 out.normal = Some(St { reach, env: fr.env.clone() });
             }
             StmtKind::AssignField { var, path, value } => {
                 let v = self.expr(fr, value, &reach);
                 let cur = fr.env[*var as usize].clone().unwrap_or(SVal::Unit);
                 fr.env[*var as usize] = Some(set_path(cur, path, v));
+                let reach = self.take_returned(&reach);
                 out.normal = Some(St { reach, env: fr.env.clone() });
             }
             StmtKind::Expr(e) => {
                 self.expr(fr, e, &reach);
+                let reach = self.take_returned(&reach);
                 out.normal = Some(St { reach, env: fr.env.clone() });
             }
             StmtKind::Return(e) => {
@@ -999,6 +1091,7 @@ impl<'m> Cx<'m> {
                     Some(e) => self.expr(fr, e, &reach),
                     None => SVal::Unit,
                 };
+                let reach = self.take_returned(&reach);
                 out.ret.push((St { reach, env: fr.env.clone() }, v));
             }
             StmtKind::Break => out.brk.push(St { reach, env: fr.env.clone() }),
@@ -1006,6 +1099,7 @@ impl<'m> Cx<'m> {
             StmtKind::If { cond, then_, else_ } => {
                 let c = self.expr(fr, cond, &reach).bool();
                 let c = self.define("Bool", &c, "cond");
+                let reach = self.take_returned(&reach);
                 let saved = fr.env.clone();
                 let mut t = self.block(fr, then_, and(&reach, &c));
                 fr.env = saved;
@@ -1061,6 +1155,8 @@ impl<'m> Cx<'m> {
                 let m0 = if dec.is_empty() { vec![] } else { self.measure(fr, dec, &head) };
                 let c = self.expr(fr, cond, &head).bool();
                 let c = self.define("Bool", &c, "loop");
+                // The body and the exit both follow the condition's calls.
+                let head = self.take_returned(&head);
                 let head_env = fr.env.clone();
                 let mut b = self.block(fr, body, and(&head, &c));
                 let mut to_step: Vec<St> = b.normal.take().into_iter().collect();
@@ -1183,13 +1279,18 @@ impl<'m> Cx<'m> {
             ExprKind::Cond(c, a, b) => {
                 let c = self.expr_m(fr, c, reach, math).bool();
                 // Each branch may write locals (in-out calls, lets): run them
-                // from the same state and merge.
+                // from the same state and merge. Likewise, each branch's
+                // calls returned only if that branch ran.
                 let before = fr.env.clone();
+                let ret0 = self.returned.clone();
                 let x = self.expr_m(fr, a, &and(reach, &c), math);
                 let after_a = std::mem::replace(&mut fr.env, before);
+                let ret_a = std::mem::replace(&mut self.returned, ret0);
                 let y = self.expr_m(fr, b, &and(reach, &not(&c)), math);
                 let after_b = std::mem::take(&mut fr.env);
+                let ret_b = self.returned.clone();
                 fr.env = merge_env(&c, &after_a, &after_b);
+                self.join_returned(&c, ret_a, ret_b);
                 ite(&c, &x, &y)
             }
             ExprKind::Let(v, init, body) => {
@@ -1303,11 +1404,19 @@ impl<'m> Cx<'m> {
         if op.is_logic() {
             let x = self.expr_m(fr, a, reach, math).bool();
             let guard = if op == BinOp::And { and(reach, &x) } else { and(reach, &not(&x)) };
-            // The right side runs only sometimes: merge its writes.
+            // The right side runs only sometimes: merge its writes, and its
+            // calls returned only when it ran.
             let before = fr.env.clone();
+            let ret0 = self.returned.clone();
             let y = self.expr_m(fr, b, &guard, math).bool();
             let after = std::mem::take(&mut fr.env);
+            let ret_b = std::mem::replace(&mut self.returned, ret0.clone());
             fr.env = if op == BinOp::And { merge_env(&x, &after, &before) } else { merge_env(&x, &before, &after) };
+            if op == BinOp::And {
+                self.join_returned(&x, ret_b, ret0);
+            } else {
+                self.join_returned(&x, ret0, ret_b);
+            }
             return SVal::Bool(if op == BinOp::And { and(&x, &y) } else { or(&x, &y) });
         }
         // `1 / x > 0` (the guarded entries' test that `x` is not -0): true
@@ -1623,11 +1732,41 @@ impl<'m> Cx<'m> {
         }
         // The body runs with machine semantics, as the interpreter runs it;
         // calls inside it stay contract calls (`contract_depth` is kept).
-        self.inline(fr, fid, args, genv, reach)
+        // Its return condition is not used: the clause is never executed
+        // (`contract_depth`), so nothing follows from the call returning.
+        let (r, finals, _) = self.inline(fr, fid, args, genv, reach);
+        (r, finals)
     }
 
     /// A call: modular when the callee has a contract, inlined otherwise.
+    ///
+    /// The call is reached only if the calls before it in the statement
+    /// returned, so it runs under `reach` and `returned`, with `returned`
+    /// reset while the callee's own code is followed. Afterwards `returned`
+    /// is what it was, and, outside clauses, also that this callee returned
+    /// (`call_at`).
     fn call(&mut self, fr: &Frame, fid: FnId, args: Vec<SVal>, sp: Span, reach: &str) -> (SVal, Vec<SVal>) {
+        let before = std::mem::replace(&mut self.returned, "true".into());
+        let reach = and(reach, &before);
+        let (r, finals, ret) = self.call_at(fr, fid, args, sp, &reach);
+        self.returned = match ret {
+            Some(ret) => {
+                let t = and(&before, &ret);
+                self.define("Bool", &t, "returned")
+            }
+            None => before,
+        };
+        (r, finals)
+    }
+
+    /// `call` under the reach at the call. The third result is the
+    /// condition under which the call returned: for a call whose body was
+    /// inlined outside a clause, the disjunction of its return points'
+    /// reach; for a modular call to a callee with an `ensures`, a fresh
+    /// condition, the only one under which that `ensures` is assumed.
+    /// `None` otherwise: nothing is learned from a clause call, or from a
+    /// modular call without an `ensures`.
+    fn call_at(&mut self, fr: &Frame, fid: FnId, args: Vec<SVal>, sp: Span, reach: &str) -> (SVal, Vec<SVal>, Option<String>) {
         let g = &self.m.functions[fid as usize];
         // A callee without `ensures` (only a `requires`, such as the
         // parameter ranges number lowering states, `Contract::specialized`)
@@ -1642,7 +1781,8 @@ impl<'m> Cx<'m> {
         }
         let recursive = self.stack.contains(&fid);
         if self.contract_depth > 0 {
-            return self.contract_call(fr, fid, args, genv, sp, reach, recursive);
+            let (r, finals) = self.contract_call(fr, fid, args, genv, sp, reach, recursive);
+            return (r, finals, None);
         }
         // Within a recursive cycle, every call must make the measure smaller.
         let me = self.m.functions.iter().position(|h| std::ptr::eq(h, fr.f));
@@ -1679,13 +1819,24 @@ impl<'m> Cx<'m> {
                 }
             }
             gf.result = Some(result.clone());
+            // The `ensures` holds only where the call returned. That is a
+            // fresh condition `r`, true only on paths that continue after
+            // the call (`returned`). Asserting `pre => ensures` instead made
+            // a vacuous `ensures` (`false`, for a callee that never returns)
+            // a global fact, `not pre`, which also "proved" every obligation
+            // before the call under the same reach (journal E34, review).
+            let ret = (!g.contract.ensures.is_empty()).then(|| self.sym("Bool", &format!("{}.returned", g.name)));
+            let cond = match &ret {
+                Some(r) => and(&pre, r),
+                None => pre.clone(),
+            };
             let saved = std::mem::replace(&mut self.float_exact, true);
             for e in &g.contract.ensures {
                 let t = self.contract_expr(&mut gf, e, &pre, false).bool();
-                self.assert(&format!("(=> {pre} {t})"));
+                self.assert(&format!("(=> {cond} {t})"));
             }
             self.float_exact = saved;
-            return (result, finals);
+            return (result, finals, ret);
         }
         if !g.contract.requires.is_empty() {
             // Checked here, not assumed: the inlined body is reasoned about
@@ -1698,11 +1849,18 @@ impl<'m> Cx<'m> {
                 pre = and(&pre, &t);
             }
         }
-        self.inline(fr, fid, args, genv, reach)
+        let (r, finals, ret) = self.inline(fr, fid, args, genv, reach);
+        (r, finals, Some(ret))
     }
 
-    /// Symbolic execution of the callee's body at the call.
-    fn inline(&mut self, fr: &Frame, fid: FnId, args: Vec<SVal>, genv: Env, reach: &str) -> (SVal, Vec<SVal>) {
+    /// Symbolic execution of the callee's body at the call. Also returns
+    /// the condition under which the body returned: the disjunction of its
+    /// return points' reach (each of which implies `reach`). A path that
+    /// loops forever or traps reaches no return point, except as the
+    /// encoding over-approximates it: traps are obligations and do not cut
+    /// the path, and a loop's exit is its head (invariants assumed, the
+    /// variables it writes havocked) with the condition false.
+    fn inline(&mut self, fr: &Frame, fid: FnId, args: Vec<SVal>, genv: Env, reach: &str) -> (SVal, Vec<SVal>, String) {
         let g = &self.m.functions[fid as usize];
         self.stack.push(fid);
         let mut gf = Frame { f: g, env: genv.clone(), entry: genv, result: None, via: Some(fr.via.clone().unwrap_or_else(|| g.name.clone())), ret_ty: g.ret.clone() };
@@ -1710,16 +1868,32 @@ impl<'m> Cx<'m> {
         self.stack.pop();
         let mut rets = flows.ret;
         // Core rejects a non-unit function that can finish without
-        // returning, so a normal exit of one is a path the encoding could
-        // not rule out (`while true` behind a guard), not a result.
+        // returning (ZC0002), so a normal exit of one is a path the encoding
+        // could not rule out (`while true` behind a guard), not a result.
+        // It still counts as returning, with a value nothing is known about:
+        // the return condition must not depend on the Core check.
         if let Some(n) = flows.normal {
             if g.ret == Ty::Unit {
                 rets.push((n, SVal::Unit));
+            } else if n.reach != "false" {
+                let v = self.fresh_with(&g.ret, &format!("{}.noreturn", g.name), self.contract_depth == 0);
+                rets.push((n, v));
             }
         }
         if rets.is_empty() {
-            return (self.default(&g.ret), args);
+            return (self.default(&g.ret), args, "false".into());
         }
+        let cond = or_all(rets.iter().map(|(st, _)| st.reach.clone()).collect());
+        // Always a symbol of its own, also for one return point whose reach
+        // is already named: only this use of it may be left undefined.
+        let returned = if cond == "true" || cond == "false" {
+            cond
+        } else {
+            let r = self.sym("Bool", &format!("{}.returned", g.name));
+            self.assert(&format!("(= {r} {cond})"));
+            self.return_conds.insert(r.clone());
+            r
+        };
         // Merge the returns into one result and one set of finals.
         let mut result = rets[0].1.clone();
         let mut finals: Vec<SVal> = g.params.iter().map(|&p| rets[0].0.env[p as usize].clone().unwrap_or(SVal::Unit)).collect();
@@ -1734,7 +1908,7 @@ impl<'m> Cx<'m> {
         let _ = &gf.ret_ty;
         let result = self.name_val(result, &format!("{}.result", g.name));
         let finals = finals.into_iter().map(|v| self.name_val(v, "final")).collect();
-        (result, finals)
+        (result, finals, returned)
     }
 }
 
