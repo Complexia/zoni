@@ -231,7 +231,7 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
     let mut proof = FnProof { name: f.name.clone(), span: f.span, unsupported: None, vacuous: false, obligations: vec![], assumed: vec![] };
     let sccs = zoni_core::ir::call_sccs(m).0;
     let loop_free = zoni_core::ir::loop_free(m);
-    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new(), float_exact: false, sccs, loop_free, contract_depth: 0, returned: "true".into() };
+    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new(), float_exact: false, sccs, loop_free, contract_depth: 0, returned: "true".into(), return_conds: Default::default() };
     // Parameters.
     let mut env: Env = vec![None; f.locals.len()];
     let mut param_vals = vec![];
@@ -257,6 +257,8 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
             rets.push((n, SVal::Unit));
         }
     }
+    // A `return` after a call that never returns is dead (journal E34).
+    rets.retain(|(st, _)| st.reach != "false");
     // One state for all return points: the result is an `ite` over them.
     if !rets.is_empty() && !f.contract.ensures.is_empty() {
         let mut result = rets[0].1.clone();
@@ -304,10 +306,13 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
     let mut obs = std::mem::take(&mut cx.obs);
     dedup(&mut obs);
     let slicer = Slicer::new(&cx.s);
-    // Vacuity: the precondition (with the facts it depends on) is unsatisfiable.
-    if !obs.is_empty() && requires != "true" {
+    let none = std::collections::HashSet::new();
+    // Vacuity: the precondition (with the facts it depends on) is
+    // unsatisfiable. Asked even with no obligation left: one that vanished
+    // as dead code must not make the contract look established.
+    if requires != "true" {
         z.send("(push 1)");
-        z.send(&slicer.slice(&[&requires]));
+        z.send(&slicer.slice(&[&requires], &none));
         z.send(&format!("(assert {requires})"));
         proof.vacuous = z.check() == z3::Sat::Unsat;
         z.send("(pop 1)");
@@ -328,7 +333,23 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
         // First the obligation's cone of influence; the full context only
         // if that is not enough. Dropping facts is sound: it can only turn
         // a proof into a failure.
-        let sliced = slicer.slice(&[&ob.reach, &ob.cond]);
+        let sliced = slicer.slice(&[&ob.reach, &ob.cond], &none);
+        // Before that, without the definitions of inlined callees' return
+        // conditions (journal E34). Few obligations need one, and it brings
+        // every path of the callee into the query, on which Z3 can give up.
+        let lean = slicer.slice(&[&ob.reach, &ob.cond], &cx.return_conds);
+        if lean.len() < sliced.len() {
+            z.send("(push 1)");
+            z.send(&lean);
+            z.send(&format!("(assert {})", ob.reach));
+            z.send(&format!("(assert (not {}))", ob.cond));
+            let answer = z.check();
+            z.send("(pop 1)");
+            if answer == z3::Sat::Unsat {
+                ob.status = Status::Proved;
+                continue;
+            }
+        }
         z.send("(push 1)");
         z.send(&sliced);
         z.send(&format!("(assert {})", ob.reach));
@@ -469,8 +490,9 @@ impl<'a> Slicer<'a> {
         sl
     }
 
-    /// The declarations and facts the terms depend on, in their original order.
-    fn slice(&self, terms: &[&str]) -> String {
+    /// The declarations and facts the terms depend on, in their original
+    /// order. The symbols in `free` are left without their definitions.
+    fn slice(&self, terms: &[&str], free: &std::collections::HashSet<String>) -> String {
         let mut keep = BTreeSet::new();
         let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut work: Vec<&str> = terms.iter().flat_map(|t| symbols(t)).collect();
@@ -478,7 +500,8 @@ impl<'a> Slicer<'a> {
             if !seen.insert(x) {
                 continue;
             }
-            let lines = self.decl.get(x).into_iter().chain(self.def.get(x)).copied().chain(self.facts.get(x).into_iter().flatten().copied());
+            let def = self.def.get(x).filter(|_| !free.contains(x));
+            let lines = self.decl.get(x).into_iter().chain(def).copied().chain(self.facts.get(x).into_iter().flatten().copied());
             for i in lines {
                 if keep.insert(i) {
                     work.extend(self.syms[i].iter().copied());
@@ -780,6 +803,9 @@ struct Cx<'m> {
     /// inlining depth) adds nothing. A branch of `?:`, `&&` or `||` adds
     /// only under its own condition. See journal E34.
     returned: String,
+    /// The symbols that name inlined calls' return conditions. A proof is
+    /// tried without their definitions first (`prove_function`).
+    return_conds: std::collections::HashSet<String>,
 }
 
 /// `after <lex before`, with `before` non-negative: a termination measure
@@ -1857,7 +1883,11 @@ impl<'m> Cx<'m> {
         if rets.is_empty() {
             return (self.default(&g.ret), args, "false".into());
         }
-        let returned = self.define("Bool", &or_all(rets.iter().map(|(st, _)| st.reach.clone()).collect()), &format!("{}.returned", g.name));
+        let cond = or_all(rets.iter().map(|(st, _)| st.reach.clone()).collect());
+        let returned = self.define("Bool", &cond, &format!("{}.returned", g.name));
+        if returned != cond {
+            self.return_conds.insert(returned.clone());
+        }
         // Merge the returns into one result and one set of finals.
         let mut result = rets[0].1.clone();
         let mut finals: Vec<SVal> = g.params.iter().map(|&p| rets[0].0.env[p as usize].clone().unwrap_or(SVal::Unit)).collect();

@@ -671,6 +671,23 @@ fn json_demo_is_strict() {
     assert!(ok && text.contains("strict: every requested guarantee is established"), "{text}");
 }
 
+/// A contract that can never apply is rejected by a strict build even when
+/// dead code leaves the function without obligations (journal E34, review).
+#[test]
+fn vacuous_contracts_without_obligations() {
+    if z3().is_none() || !have("clang") {
+        eprintln!("skipping: needs z3 and clang");
+        return;
+    }
+    let exe = std::env::temp_dir().join(format!("zoni-vacuous-dead-{}", std::process::id()));
+    let (ok, text) = zoni(&["build", "--strict", "tests/strict/vacuous_dead.zn", "-o", exe.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&exe);
+    assert!(!ok && text.contains("2 requested guarantee(s) not established"), "{text}");
+    for f in ["dead_after_loop", "dead_after_branch"] {
+        assert!(text.contains(&format!("`{f}`: contract vacuous")), "{f}: {text}");
+    }
+}
+
 /// Guarded entries (journal E26): which functions get one, and what the
 /// clones' `requires` lets Z3 prove.
 #[test]
