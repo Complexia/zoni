@@ -1884,10 +1884,16 @@ impl<'m> Cx<'m> {
             return (self.default(&g.ret), args, "false".into());
         }
         let cond = or_all(rets.iter().map(|(st, _)| st.reach.clone()).collect());
-        let returned = self.define("Bool", &cond, &format!("{}.returned", g.name));
-        if returned != cond {
-            self.return_conds.insert(returned.clone());
-        }
+        // Always a symbol of its own, also for one return point whose reach
+        // is already named: only this use of it may be left undefined.
+        let returned = if cond == "true" || cond == "false" {
+            cond
+        } else {
+            let r = self.sym("Bool", &format!("{}.returned", g.name));
+            self.assert(&format!("(= {r} {cond})"));
+            self.return_conds.insert(r.clone());
+            r
+        };
         // Merge the returns into one result and one set of finals.
         let mut result = rets[0].1.clone();
         let mut finals: Vec<SVal> = g.params.iter().map(|&p| rets[0].0.env[p as usize].clone().unwrap_or(SVal::Unit)).collect();

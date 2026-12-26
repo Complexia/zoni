@@ -702,8 +702,10 @@ fn return_conditions_are_a_second_try() {
     let m = zoni_zn::lower(&src).module;
     let opts = zoni_prove::Options { z3, timeout_ms: 60_000, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: 200_000, early_exit: None };
     let proofs = zoni_prove::prove_module(&m, &opts);
-    let p = proofs.iter().find(|p| p.name == "after_hard").unwrap();
-    assert!(p.all_proved(), "{:?}", p.obligations);
+    for f in ["after_hard", "after_join", "after_loop"] {
+        let p = proofs.iter().find(|p| p.name == f).unwrap();
+        assert!(p.all_proved(), "{f}: {:?}", p.obligations);
+    }
 }
 
 /// Guarded entries (journal E26): which functions get one, and what the
