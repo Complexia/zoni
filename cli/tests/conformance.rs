@@ -809,11 +809,14 @@ fn param_facts() {
         assert!(ok && text.contains("`readTwo`: Z3 proved the lowered code free of traps"), "{text}");
         let _ = std::fs::remove_file(&exe);
     }
-    let (_, text) = zoni(&["prove", "--timeout", PATIENT, "--lowered", file]);
     // `total` keeps one open obligation about its `f64` sum, which no
     // parameter fact bounds; nothing may be refuted.
     for f in ["skip", "back", "at", "total", "count", "spaces"] {
-        let block = text.split("\n\n").find(|b| b.starts_with(&format!("{f}\n"))).unwrap_or_else(|| panic!("no {f} in {text}"));
+        // One function at a time: other functions of the file have open
+        // obligations, which would each wait out the longer limit.
+        let limit = if f == "total" { "10000" } else { PATIENT };
+        let (_, block) = zoni(&["prove", "--timeout", limit, "--lowered", "--function", f, file]);
+        assert!(block.starts_with(&format!("{f}\n")) && block.contains("obligations proved"), "no {f} in {block}");
         assert!(!block.contains("REFUTED"), "{block}");
         if f != "total" {
             assert!(!block.contains("UNPROVED") && !block.contains("UNKNOWN"), "{block}");
