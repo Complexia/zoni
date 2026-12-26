@@ -655,6 +655,22 @@ fn modular_ensures_need_a_return() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The JSON demo builds strictly on the C backend (journal E30). `jsonDepth`'s
+/// `ensures` is proved through the inlined `scan`, which ends in a
+/// `while (true)`: a dead exit of that loop that counted as a return made
+/// the result a `Float64` of unknown value, and Z3 gave up (journal E34).
+#[test]
+fn json_demo_is_strict() {
+    if z3().is_none() || !have("clang") {
+        eprintln!("skipping: needs z3 and clang");
+        return;
+    }
+    let exe = std::env::temp_dir().join(format!("zoni-json-strict-{}", std::process::id()));
+    let (ok, text) = zoni(&["build", "--strict", "examples/json/json.ts", "-o", exe.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&exe);
+    assert!(ok && text.contains("strict: every requested guarantee is established"), "{text}");
+}
+
 /// Guarded entries (journal E26): which functions get one, and what the
 /// clones' `requires` lets Z3 prove.
 #[test]

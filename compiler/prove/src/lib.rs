@@ -646,7 +646,13 @@ fn ite(c: &str, a: &SVal, b: &SVal) -> SVal {
     }
 }
 
+/// A conjunction with `false` is `false`: the exit of a `while true` must be
+/// seen as dead (`merge`, `inline`), or its unknown values are joined with
+/// the real ones.
 fn and(a: &str, b: &str) -> String {
+    if a == "false" || b == "false" {
+        return "false".into();
+    }
     if a == "true" {
         return b.into();
     }
