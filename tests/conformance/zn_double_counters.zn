@@ -1,0 +1,61 @@
+// Counters in `f64` that no bound is known for (journal E36). A build's trap
+// proofs read them as unknown doubles when they cannot be shown to stay exact
+// integers. That may prove only what holds for every double.
+
+// The counter decides nothing: the reads are proved in bounds.
+pub fn harmless(data: &[u8], rounds: u64) -> f64 {
+    let mut n = 0.0
+    let mut r: u64 = 0
+    while r < rounds % 5 {
+        let mut i = 0
+        while i < data.len() {
+            if data[i] > 100 { n = n + 1.0 }
+            i += 1
+        }
+        r += 1
+    }
+    n
+}
+
+// The cast fits only because of the counter's value: its check must stay.
+pub fn casted(data: &[u8], k: f64) -> u8 {
+    let mut n = 0.0
+    let mut i = 0
+    while i < data.len() {
+        n = n + k
+        i += 1
+    }
+    n as u8
+}
+
+// So must the check of a read whose index comes from it.
+pub fn indexed(data: &[u8], limit: f64) -> u8 {
+    let mut n = 0.0
+    while n < limit and n < 1000.0 { n = n + 1.0 }
+    data[n as usize]
+}
+
+// Exactness is what makes this branch dead; as doubles, it is not known to be.
+pub fn absorbed(data: &[u8], start: f64) -> u64 {
+    let mut n = 0.0
+    let mut i: u64 = 0
+    while i < 3 { n = n + 1.0  i += 1 }
+    if n + start == start and start > 0.0 { return data[data.len()] as u64 }
+    i
+}
+
+// The bounds check is proved only with `n` as a double: 2^53 + 1 is an
+// integer, but no double. `zoni prove --lowered` and a build agree on it.
+pub fn gap(data: &[u8]) -> u8 {
+    let mut n = 0.0
+    let mut i: u64 = 0
+    while data.len() > 0 {
+        n = n + 1.0
+        i += (data[0] as u64) % 3 + 1
+        if n > 9007199254740992.0 and n < 9007199254740995.0 {
+            if (n as u64) % 2 == 1 { return data[data.len()] }
+        }
+        if i > 50 { return 0 }
+    }
+    1
+}

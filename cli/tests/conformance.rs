@@ -748,7 +748,7 @@ fn return_conditions_are_a_second_try() {
     let file = "tests/soundness/inline_hard_callee.zn";
     let src = zoni_core::SourceFile::new(file, std::fs::read_to_string(root().join(file)).unwrap());
     let m = zoni_zn::lower(&src).module;
-    let opts = zoni_prove::Options { z3, timeout_ms: 60_000, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: 200_000, early_exit: None };
+    let opts = zoni_prove::Options { z3, timeout_ms: 60_000, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: 200_000, early_exit: None, retry_as_doubles: false };
     let proofs = zoni_prove::prove_module(&m, &opts);
     for f in ["after_hard", "after_join", "after_loop"] {
         let p = proofs.iter().find(|p| p.name == f).unwrap();
@@ -1303,6 +1303,47 @@ fn addon_writes() {
         let out = Command::new("timeout").arg("60").arg(host).arg(root().join("tests/addon/writes.cjs")).arg(&lib).output().unwrap();
         assert!(out.status.success(), "{host}: {}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n", "{host}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Trap proofs read a counter that cannot be shown to stay an exact integer
+/// as an unknown double (journal E36): that proves the code that does not
+/// depend on it, all of the helper-based JSON validator included, and
+/// nothing that does.
+#[test]
+fn counters_read_as_doubles() {
+    if z3().is_none() || !have("clang") {
+        eprintln!("skipping: needs z3 and clang");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zoni-counters-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("counters");
+    let omitted = |text: &str, f: &str| text.contains(&format!("`{f}`: Z3 proved the lowered code free of traps"));
+    let (ok, text) = zoni(&["build", "tests/conformance/zn_double_counters.zn", "-o", exe.to_str().unwrap()]);
+    assert!(ok && omitted(&text, "harmless"), "{text}");
+    for f in ["casted", "indexed", "absorbed"] {
+        assert!(!omitted(&text, f), "{text}");
+    }
+    // `prove --lowered` goes on after the first failure and a build does not:
+    // both must still decide the same way, and the output names the reading.
+    assert!(omitted(&text, "gap"), "{text}");
+    let (ok, text) = zoni(&["prove", "--lowered", "--function", "gap", "tests/conformance/zn_double_counters.zn"]);
+    assert!(ok && text.contains("reading loop-carried numbers as unknown doubles"), "{text}");
+    for (args, trap) in [
+        (["casted", "hex:0102", "200.0"], "does not fit"),
+        (["indexed", "hex:010203", "3.0"], "out of bounds"),
+        (["absorbed", "hex:01", "1e300"], "out of bounds"),
+    ] {
+        let out = Command::new(&exe).args(args).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        assert!(text.contains(trap), "{args:?}: {text}");
+    }
+    let (ok, text) = zoni(&["build", "bench/params/helpers.ts", "-o", exe.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    for f in ["skipWs", "utf8Length", "scanString", "scanNumber", "scanKey", "scan", "validateJson", "jsonDepth", "jsonValues"] {
+        assert!(omitted(&text, f), "`{f}` keeps its checks: {text}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

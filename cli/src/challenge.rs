@@ -431,7 +431,7 @@ fn cases(m: &Module, fid: usize, src: &SourceFile, opts: &Options) -> Vec<(Vec<V
 // ---- driver ------------------------------------------------------------------
 
 pub fn challenge(src: &SourceFile, m: &Module, opts: &Options) -> Vec<FnReport> {
-    let popts = zoni_prove::Options { z3: opts.z3.clone(), timeout_ms: opts.timeout_ms, inline_depth: 4, dump: None, stop_at_failure: false, rlimit: 0, early_exit: None };
+    let popts = zoni_prove::Options { z3: opts.z3.clone(), timeout_ms: opts.timeout_ms, inline_depth: 4, dump: None, stop_at_failure: false, rlimit: 0, early_exit: None, retry_as_doubles: false };
     let mut reports = vec![];
     for (fid, f) in m.functions.iter().enumerate() {
         if opts.function.as_ref().is_some_and(|n| n != &f.name) || !has_spec(f) {
@@ -457,7 +457,7 @@ pub fn challenge(src: &SourceFile, m: &Module, opts: &Options) -> Vec<FnReport> 
         // is not asked of the mutants either.
         let known: Vec<(zoni_prove::ObKind, Span, Option<String>)> =
             p0.obligations.iter().filter(|o| o.status != zoni_prove::Status::Proved).map(|o| (o.kind.clone(), o.span, o.via.clone())).collect();
-        let mopts = zoni_prove::Options { early_exit: Some(known.clone()), ..zoni_prove::Options { z3: opts.z3.clone(), timeout_ms: opts.timeout_ms, inline_depth: 4, dump: None, stop_at_failure: false, rlimit: 0, early_exit: None } };
+        let mopts = zoni_prove::Options { early_exit: Some(known.clone()), ..zoni_prove::Options { z3: opts.z3.clone(), timeout_ms: opts.timeout_ms, inline_depth: 4, dump: None, stop_at_failure: false, rlimit: 0, early_exit: None, retry_as_doubles: false } };
         let b0 = budget_violations(m, f, src);
         if !b0.is_empty() {
             r.skipped = Some(format!("the original breaks its declared budget ({})", b0.join("; ")));

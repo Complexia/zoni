@@ -1462,3 +1462,36 @@ After the fixes, 52 more random programs with calls in such indices (58,000 runs
 - `ensures` cannot name an element's old value.
 - A loop that writes forgets all of memory, also bytes that it cannot reach. An invariant has to state what survives.
 - No proof about the compiled code: that is the Rattle path, which refuses writes.
+
+## 2026-12-27 · E36: Counters the proof does not need
+
+**Question.** The helper-based JSON validator (`bench/params/helpers.ts`, E31, E34) still ran with its checks. Three obligations of `scan` were not proved, all "the number stays an exact integer": `values++`, `depth++` and `depth--`. The plan was to bound the counters in number lowering or with invariants.
+
+**No bound is needed.** Exactness is not a property of the program. The prover reads a loop-carried `number` that starts as an integer as a mathematical integer, which is fast, and owes a proof that the reading is right. `values` is counted and returned, and decides nothing that could trap.
+
+**Change.** When the first thing that fails in a function's trap proof is exactness, the prover tries again (`Options::retry_as_doubles`, `prove_reading`). Loop-carried `number`s are then doubles about which nothing is known, the results of `+ - * / %` on doubles are unknown, and ToInt32 of one is any integer of its type. That forgets facts and assumes none: the program's own values are among those considered. The second attempt counts only if every one of its obligations is proved. The first version computed the arithmetic in Z3's floating-point theory, which is exact and did not finish on `scan` in four minutes.
+
+Only builds and `zoni prove --lowered` do this. `zoni prove` still reports a number that may stop being an exact integer, which is worth knowing about a program.
+
+**Results.**
+- Every function of the validator but the benchmark's own entry is proved free of traps, and compiled without checks: `scan`, its helpers, `validateJson`, `jsonDepth` and `jsonValues`. The build takes 35 seconds.
+- `python3 bench/params/run.py BEFORE AFTER --n 10000 --runs 15` (main b6bfd3b against this change, load average 3 to 4, mostly from the desktop):
+
+| Build | min | median | max | median throughput |
+| --- | --- | --- | --- | --- |
+| before (checks kept) | 740 ms | 747 ms | 767 ms | 335 MB/s |
+| after (checks omitted) | 639 ms | 645 ms | 653 ms | 388 MB/s |
+
+- `tests/conformance/zn_double_counters.zn` has a counter that decides nothing (proved) and three functions whose cast, index or branch depends on one (not proved, and they still trap). `counters_read_as_doubles` builds them, and the validator.
+- *Other programs* (which functions `zoni build` compiles without checks, for each `.ts` and `.zn` file of `tests` except `tests/reject`, `examples` and `bench`): 47 functions in 17 files gained it, among them the HTTP example's `parseUint`, and none lost it. `bench/http/bench.ts` ran out of time with both versions. Two of the 47 (`lossyHash`, `sumToUnbounded`) have contracts that are not proved, and still are not: a contract over a `number` is checked on the source, and the build says only that the function cannot trap.
+
+**Independent adversarial review (the nineteenth).** 816 random `.zn` programs and 227 TypeScript ones, all of which need the second reading, showed no difference and reached no omitted check, and repeated builds were identical. The verdict was to ship. The one serious finding is older than this entry: main b6bfd3b has it.
+
+| Finding | Effect | Fix |
+| --- | --- | --- |
+| An invariant assumed at the loop head lost the conditions under which its reading in exact integers is right. `n + 2 ** 53 === 2 ** 53` is true of the double 1, was proved on entry and assumed as `n === 0` | `zoni prove` and `--strict` reported a false contract as proved. No omitted check was reached: a build uses only clauses it inferred | The clause is known only where the integer reading is exact (`contract_expr`). The same holds of a callee's `ensures`. `rounded` (not proved) and `exactSum` (still proved) in `tests/soundness/ts_loops.ts` |
+| `zoni prove --lowered` tried the second reading by a different rule from a build | It could report a failure in a function that the build compiles without checks | One rule: the first failure is exactness. `gap` in `tests/conformance/zn_double_counters.zn` |
+| The output did not say which reading a proof used | Unclear reports | The text, `--json` (`"doubles"`) and `--smt` say so |
+| TRUST.md: "its function keeps its checks" after a two-minute query | Not so when that query is about exactness and the second reading then succeeds | Reworded |
+
+**Lost proofs.** Over every program of `tests` (except `tests/reject`), `examples` and `bench`, the invariant fix changed one result: `f` in `tests/strict/clause_numbers.zn` is no longer proved. It reads `xs[100000000]` of any array, and was proved only by assuming a contract that its callee does not meet.

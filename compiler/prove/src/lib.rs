@@ -168,6 +168,9 @@ pub struct FnProof {
     pub obligations: Vec<Obligation>,
     /// Callee contracts assumed by modular reasoning.
     pub assumed: Vec<String>,
+    /// The second reading (`Options::retry_as_doubles`): loop-carried
+    /// `number`s are unknown doubles, not exact integers.
+    pub doubles: bool,
 }
 
 impl FnProof {
@@ -213,6 +216,13 @@ pub struct Options {
     /// that ask whether a variant proves everything an original proved
     /// (`zoni challenge`).
     pub early_exit: Option<Vec<(ObKind, Span, Option<String>)>>,
+    /// When all that fails is that some `number` stays an exact integer, try
+    /// again with loop-carried `number`s read as doubles, and every result
+    /// of double arithmetic as unknown. A counter that no bound is known for
+    /// (`values++`) then has nothing to prove, and costs nothing.
+    /// For callers that ask about traps: exactness is no guarantee of the
+    /// program, only what the integer reading relies on (journal E36).
+    pub retry_as_doubles: bool,
 }
 
 /// Prove every function in `m`.
@@ -241,12 +251,35 @@ pub fn prove_module(m: &Module, opts: &Options) -> Vec<FnProof> {
 }
 
 pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
+    let p = prove_reading(m, fid, opts, false);
+    if !opts.retry_as_doubles || p.unsupported.is_some() {
+        return p;
+    }
+    // Only the first failure counts, with or without `stop_at_failure`, so
+    // that a build and `zoni prove --lowered` agree. Later ones may be about
+    // integers past 2^53, which no double is.
+    match p.obligations.iter().find(|o| o.status != Status::Proved) {
+        Some(first) if first.kind == ObKind::Exact => {}
+        _ => return p,
+    }
+    let q = prove_reading(m, fid, opts, true);
+    // All or nothing: the two readings make different obligations.
+    if q.unsupported.is_none() && q.obligations.iter().all(|o| o.status == Status::Proved) { q } else { p }
+}
+
+/// One attempt at `prove_function`. Loop-carried `number`s that enter their
+/// loop as exact integers are read as integers, or, with `doubles`, as IEEE
+/// doubles about which nothing is known; so is then what `+ - * / %` give on
+/// doubles, and ToInt32 of one is any integer of its type. That only forgets
+/// facts: the program's own values are among those considered, both where a
+/// clause is assumed and where one is proved.
+fn prove_reading(m: &Module, fid: FnId, opts: &Options, doubles: bool) -> FnProof {
     let f = &m.functions[fid as usize];
     SHAPE_ERROR.with(|s| s.set(false));
-    let mut proof = FnProof { name: f.name.clone(), span: f.span, unsupported: None, vacuous: false, obligations: vec![], assumed: vec![] };
+    let mut proof = FnProof { name: f.name.clone(), span: f.span, unsupported: None, vacuous: false, obligations: vec![], assumed: vec![], doubles };
     let sccs = zoni_core::ir::call_sccs(m).0;
     let loop_free = zoni_core::ir::loop_free(m);
-    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new(), float_exact: false, sccs, loop_free, mem: zoni_core::ir::stores(m)[fid as usize], touches: zoni_core::ir::touches_memory(m), contract_depth: 0, returned: "true".into(), return_conds: Default::default(), copies: vec![], regions: vec![] };
+    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new(), float_exact: false, sccs, loop_free, mem: zoni_core::ir::stores(m)[fid as usize], touches: zoni_core::ir::touches_memory(m), contract_depth: 0, returned: "true".into(), return_conds: Default::default(), copies: vec![], regions: vec![], doubles };
     // Parameters.
     let mut env: Env = vec![None; f.locals.len()];
     let mut param_vals = vec![];
@@ -466,7 +499,8 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
         obs.truncate(n);
     }
     if let Some(d) = &opts.dump {
-        let mut text = format!("; ---- {}\n", f.name);
+        let reading = if doubles { " (loop-carried numbers as unknown doubles)" } else { "" };
+        let mut text = format!("; ---- {}{reading}\n", f.name);
         text.push_str(&cx.s);
         for o in &obs {
             let _ = writeln!(text, "; obligation: {}\n(push 1)\n(assert {})\n(assert (not {}))\n(check-sat)\n(pop 1)", o.kind.describe(), o.reach, o.cond);
@@ -863,6 +897,9 @@ struct Cx<'m> {
     /// length of every region known to exist: the parameters' and theirs.
     copies: Vec<MemCopy>,
     regions: Vec<(String, String)>,
+    /// Read loop-carried `number`s and double arithmetic as unknown doubles
+    /// (`prove_reading`).
+    doubles: bool,
 }
 
 /// `after` is `before` with the `len` bytes at `from` copied to `at`.
@@ -1420,7 +1457,7 @@ impl<'m> Cx<'m> {
                 for v in &written {
                     let t = fr.f.locals[*v as usize].ty.clone();
                     let name = fr.f.locals[*v as usize].name.clone();
-                    if t == Ty::F64 && matches!(fr.env[*v as usize], Some(SVal::Num { .. })) {
+                    if t == Ty::F64 && !self.doubles && matches!(fr.env[*v as usize], Some(SVal::Num { .. })) {
                         let nan = self.sym("Bool", &format!("{name}.nan"));
                         let int = self.sym("Int", &name);
                         self.assert(&format!("(and (<= (- {EXACT}) {int}) (<= {int} {EXACT}))"));
@@ -1540,7 +1577,11 @@ impl<'m> Cx<'m> {
     /// index out of bounds, `unwrap` of `None`, a callee precondition, ...)
     /// becomes a well-definedness obligation. Without it (clauses that are
     /// only assumed), those obligations are dropped: they are proved where
-    /// the clause is checked.
+    /// the clause is checked. The exception is `Exact`. A clause is proved of
+    /// the values it has there, and here the same `number` may be read as an
+    /// integer where there it was a double: `n + 2^53 === 2^53` is true of
+    /// the double 1 and says `n === 0` of an integer. So the clause is known
+    /// only where the reading here is exact.
     fn contract_expr(&mut self, fr: &mut Frame, e: &Expr, reach: &str, check: bool) -> SVal {
         let before = self.obs.len();
         self.contract_depth += 1;
@@ -1556,7 +1597,22 @@ impl<'m> Cx<'m> {
                 o.kind = ObKind::WellDefined(Box::new(k));
             }
         } else {
-            self.obs.truncate(before);
+            let exact: Vec<String> = self
+                .obs
+                .drain(before..)
+                .filter(|o| {
+                    let mut k = &o.kind;
+                    while let ObKind::WellDefined(inner) = k {
+                        k = inner;
+                    }
+                    *k == ObKind::Exact
+                })
+                .map(|o| format!("(=> {} {})", o.reach, o.cond))
+                .collect();
+            if let (false, SVal::Bool(t)) = (exact.is_empty(), &v) {
+                let t = format!("(=> {} {t})", and_all(exact));
+                return SVal::Bool(self.define("Bool", &t, "clause"));
+            }
         }
         v
     }
@@ -1788,6 +1844,9 @@ impl<'m> Cx<'m> {
                 self.unsupported(format!("`{sym}` on f64"));
                 return self.default(ty);
             }
+            if self.doubles {
+                return SVal::F64(self.sym(fp::SORT, "f"));
+            }
             let r = fp::arith(sym, &x, &y);
             return SVal::F64(self.define(fp::SORT, &r, "f"));
         }
@@ -1995,6 +2054,12 @@ impl<'m> Cx<'m> {
             }
             JsToInt32 | JsToUint32 => {
                 let x = self.define(fp::SORT, &vals[0].f64(), "num");
+                let to = if i == JsToInt32 { IntTy::I32 } else { IntTy::U32 };
+                if self.doubles {
+                    let n = self.sym("Int", "i");
+                    self.assert(&in_range(to, &n));
+                    return SVal::Int(n);
+                }
                 let r = if i == JsToInt32 { fp::to_int32(&x) } else { fp::to_uint32(&x) };
                 SVal::Int(self.define("Int", &r, "int32"))
             }
