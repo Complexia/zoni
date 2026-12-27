@@ -43,3 +43,19 @@ pub fn absorbed(data: &[u8], start: f64) -> u64 {
     if n + start == start and start > 0.0 { return data[data.len()] as u64 }
     i
 }
+
+// The bounds check is proved only with `n` as a double: 2^53 + 1 is an
+// integer, but no double. `zoni prove --lowered` and a build agree on it.
+pub fn gap(data: &[u8]) -> u8 {
+    let mut n = 0.0
+    let mut i: u64 = 0
+    while data.len() > 0 {
+        n = n + 1.0
+        i += (data[0] as u64) % 3 + 1
+        if n > 9007199254740992.0 and n < 9007199254740995.0 {
+            if (n as u64) % 2 == 1 { return data[data.len()] }
+        }
+        if i > 50 { return 0 }
+    }
+    1
+}

@@ -54,3 +54,33 @@ export function lossyHash(bytes: Uint8Array): number {
   }
   return h
 }
+
+// An invariant is assumed at the loop head as it was proved. `n` is read as
+// an integer there, of which the clause says `n === 0`; at the back edge it
+// is a double, and `1 + 2^53` rounds to `2^53`. Assumed without the
+// condition that the sum is exact, it proved a contract that is false.
+// expect rounded: unproved
+export function rounded(data: Uint8Array, half: boolean): number {
+  "use native"
+  "ensures result === 0"
+  let n = 0
+  for (let i = 0; i < data.length; i++) {
+    "invariant n + 9007199254740992 === 9007199254740992"
+    if (n === 1) return 7
+    const y = half ? 0.5 : 1
+    if (y === 1) n = y
+  }
+  return 0
+}
+// Where the clause's own sums are exact, it is assumed in full.
+// expect exactSum: proved
+export function exactSum(data: Uint8Array): number {
+  "use native"
+  "ensures result === 6"
+  let n = 0
+  for (let i = 0; i < 3; i++) {
+    "invariant i >= 0 && i <= 3 && n >= 0 && n <= 6 && n + n === 4 * i"
+    n = n + 2
+  }
+  return n
+}

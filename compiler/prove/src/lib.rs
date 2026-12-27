@@ -168,6 +168,9 @@ pub struct FnProof {
     pub obligations: Vec<Obligation>,
     /// Callee contracts assumed by modular reasoning.
     pub assumed: Vec<String>,
+    /// The second reading (`Options::retry_as_doubles`): loop-carried
+    /// `number`s are unknown doubles, not exact integers.
+    pub doubles: bool,
 }
 
 impl FnProof {
@@ -252,15 +255,12 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
     if !opts.retry_as_doubles || p.unsupported.is_some() {
         return p;
     }
-    // With `stop_at_failure` the obligations after the first failure are
-    // unknown too, but were not tried.
-    let mut failed = p.obligations.iter().filter(|o| o.status != Status::Proved);
-    let only_exact = match failed.next() {
-        None => return p,
-        Some(first) => first.kind == ObKind::Exact && (opts.stop_at_failure || failed.all(|o| o.kind == ObKind::Exact)),
-    };
-    if !only_exact {
-        return p;
+    // Only the first failure counts, with or without `stop_at_failure`, so
+    // that a build and `zoni prove --lowered` agree. Later ones may be about
+    // integers past 2^53, which no double is.
+    match p.obligations.iter().find(|o| o.status != Status::Proved) {
+        Some(first) if first.kind == ObKind::Exact => {}
+        _ => return p,
     }
     let q = prove_reading(m, fid, opts, true);
     // All or nothing: the two readings make different obligations.
@@ -276,7 +276,7 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
 fn prove_reading(m: &Module, fid: FnId, opts: &Options, doubles: bool) -> FnProof {
     let f = &m.functions[fid as usize];
     SHAPE_ERROR.with(|s| s.set(false));
-    let mut proof = FnProof { name: f.name.clone(), span: f.span, unsupported: None, vacuous: false, obligations: vec![], assumed: vec![] };
+    let mut proof = FnProof { name: f.name.clone(), span: f.span, unsupported: None, vacuous: false, obligations: vec![], assumed: vec![], doubles };
     let sccs = zoni_core::ir::call_sccs(m).0;
     let loop_free = zoni_core::ir::loop_free(m);
     let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new(), float_exact: false, sccs, loop_free, mem: zoni_core::ir::stores(m)[fid as usize], touches: zoni_core::ir::touches_memory(m), contract_depth: 0, returned: "true".into(), return_conds: Default::default(), copies: vec![], regions: vec![], doubles };
@@ -499,7 +499,8 @@ fn prove_reading(m: &Module, fid: FnId, opts: &Options, doubles: bool) -> FnProo
         obs.truncate(n);
     }
     if let Some(d) = &opts.dump {
-        let mut text = format!("; ---- {}\n", f.name);
+        let reading = if doubles { " (loop-carried numbers as unknown doubles)" } else { "" };
+        let mut text = format!("; ---- {}{reading}\n", f.name);
         text.push_str(&cx.s);
         for o in &obs {
             let _ = writeln!(text, "; obligation: {}\n(push 1)\n(assert {})\n(assert (not {}))\n(check-sat)\n(pop 1)", o.kind.describe(), o.reach, o.cond);
@@ -1576,7 +1577,11 @@ impl<'m> Cx<'m> {
     /// index out of bounds, `unwrap` of `None`, a callee precondition, ...)
     /// becomes a well-definedness obligation. Without it (clauses that are
     /// only assumed), those obligations are dropped: they are proved where
-    /// the clause is checked.
+    /// the clause is checked. The exception is `Exact`. A clause is proved of
+    /// the values it has there, and here the same `number` may be read as an
+    /// integer where there it was a double: `n + 2^53 === 2^53` is true of
+    /// the double 1 and says `n === 0` of an integer. So the clause is known
+    /// only where the reading here is exact.
     fn contract_expr(&mut self, fr: &mut Frame, e: &Expr, reach: &str, check: bool) -> SVal {
         let before = self.obs.len();
         self.contract_depth += 1;
@@ -1592,7 +1597,22 @@ impl<'m> Cx<'m> {
                 o.kind = ObKind::WellDefined(Box::new(k));
             }
         } else {
-            self.obs.truncate(before);
+            let exact: Vec<String> = self
+                .obs
+                .drain(before..)
+                .filter(|o| {
+                    let mut k = &o.kind;
+                    while let ObKind::WellDefined(inner) = k {
+                        k = inner;
+                    }
+                    *k == ObKind::Exact
+                })
+                .map(|o| format!("(=> {} {})", o.reach, o.cond))
+                .collect();
+            if let (false, SVal::Bool(t)) = (exact.is_empty(), &v) {
+                let t = format!("(=> {} {t})", and_all(exact));
+                return SVal::Bool(self.define("Bool", &t, "clause"));
+            }
         }
         v
     }

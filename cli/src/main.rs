@@ -1863,6 +1863,9 @@ fn prove_text(src: &SourceFile, p: &zoni_prove::FnProof) -> String {
     let n = p.obligations.len();
     let k = p.obligations.iter().filter(|o| o.status == Status::Proved).count();
     s.push_str(&format!("  {k}/{n} obligations proved"));
+    if p.doubles {
+        s.push_str(", reading loop-carried numbers as unknown doubles");
+    }
     if !p.assumed.is_empty() {
         s.push_str(&format!("; assumes the contracts of {}", p.assumed.iter().map(|a| format!("`{a}`")).collect::<Vec<_>>().join(", ")));
     }
@@ -1903,10 +1906,11 @@ fn prove_json(src: &SourceFile, p: &zoni_prove::FnProof) -> String {
         })
         .collect();
     format!(
-        "{{\"function\":{},\"unsupported\":{},\"vacuous\":{},\"obligations\":[{}]}}",
+        "{{\"function\":{},\"unsupported\":{},\"vacuous\":{},\"doubles\":{},\"obligations\":[{}]}}",
         json_str(&p.name),
         p.unsupported.as_ref().map(|u| json_str(u)).unwrap_or("null".into()),
         p.vacuous,
+        p.doubles,
         obs.join(",")
     )
 }

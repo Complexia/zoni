@@ -748,7 +748,7 @@ fn return_conditions_are_a_second_try() {
     let file = "tests/soundness/inline_hard_callee.zn";
     let src = zoni_core::SourceFile::new(file, std::fs::read_to_string(root().join(file)).unwrap());
     let m = zoni_zn::lower(&src).module;
-    let opts = zoni_prove::Options { z3, timeout_ms: 60_000, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: 200_000, early_exit: None };
+    let opts = zoni_prove::Options { z3, timeout_ms: 60_000, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: 200_000, early_exit: None, retry_as_doubles: false };
     let proofs = zoni_prove::prove_module(&m, &opts);
     for f in ["after_hard", "after_join", "after_loop"] {
         let p = proofs.iter().find(|p| p.name == f).unwrap();
@@ -1326,6 +1326,11 @@ fn counters_read_as_doubles() {
     for f in ["casted", "indexed", "absorbed"] {
         assert!(!omitted(&text, f), "{text}");
     }
+    // `prove --lowered` goes on after the first failure and a build does not:
+    // both must still decide the same way, and the output names the reading.
+    assert!(omitted(&text, "gap"), "{text}");
+    let (ok, text) = zoni(&["prove", "--lowered", "--function", "gap", "tests/conformance/zn_double_counters.zn"]);
+    assert!(ok && text.contains("reading loop-carried numbers as unknown doubles"), "{text}");
     for (args, trap) in [
         (["casted", "hex:0102", "200.0"], "does not fit"),
         (["indexed", "hex:010203", "3.0"], "out of bounds"),
