@@ -1038,6 +1038,12 @@ impl Drop for RemoveOnDrop {
 /// omit.
 const BUILD_RLIMIT: u64 = 10_000_000;
 
+/// Z3's wall-clock limit per obligation there. The resource budget is meant
+/// to decide, so that a busy machine proves the same functions as an idle
+/// one; this only stops a query that ignores it. 30 seconds was too close:
+/// floating-point queries passed it with a dozen solvers running (E35).
+const BUILD_BACKSTOP_MS: u32 = 120_000;
+
 /// Functions Z3 proves free of every trap the C backend checks for, in the
 /// module the backend compiles. A function qualifies when every obligation
 /// of its proof is proved (traps, loop invariants, its own `ensures`, and
@@ -1049,7 +1055,7 @@ fn proved_trap_free(module: &zoni_core::Module) -> std::collections::BTreeSet<u3
     let Some(z3) = zoni_prove::z3::find() else { return out };
     // The resource budget decides; the timeout is only a backstop well above
     // it, so a loaded machine proves the same functions as an idle one.
-    let opts = zoni_prove::Options { z3, timeout_ms: 30_000, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: BUILD_RLIMIT, early_exit: None };
+    let opts = zoni_prove::Options { z3, timeout_ms: BUILD_BACKSTOP_MS, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: BUILD_RLIMIT, early_exit: None };
     let proofs = zoni_prove::prove_module(module, &opts);
     if std::env::var_os("ZONI_DEBUG_TRAPS").is_some() {
         for (i, p) in proofs.iter().enumerate() {
@@ -1118,7 +1124,7 @@ fn ranges_established(m: &zoni_core::Module) -> std::collections::BTreeMap<Strin
         }
         return out;
     };
-    let opts = zoni_prove::Options { z3, timeout_ms: 30_000, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: BUILD_RLIMIT, early_exit: None };
+    let opts = zoni_prove::Options { z3, timeout_ms: BUILD_BACKSTOP_MS, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: BUILD_RLIMIT, early_exit: None };
     let proofs = zoni_prove::prove_module(m, &opts);
     let est = strict::contracts_established(m, &proofs);
     let mut callers: Vec<std::collections::BTreeSet<usize>> = vec![Default::default(); m.functions.len()];

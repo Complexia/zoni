@@ -1434,6 +1434,8 @@ The speedup this entry was meant to unlock needs `scan` to be proved (*Known lim
 
 **Also changed.** The default end of `slice` and `subarray` is the constant `Infinity`, which the prover encoded in floating point. It is now the length. Queries about slices with a default end went from between 4 and 16 seconds to about 0.1 seconds in the new soundness tests, run five at a time.
 
+The trap proofs of a build run under a fixed Z3 resource budget so that the machine's load does not matter, with a wall-clock limit of 30 seconds per query behind it. The comparison below found that limit deciding: with other jobs running, `ts_optional_params.ts` and `ts_infer_return.ts` built with different sets of proved functions from one run to the next, with old and new versions alike. Losing a proof only keeps checks, but TRUST.md said it could not happen. The limit is now two minutes, as for strict builds, and TRUST.md states it.
+
 **Results.**
 - *Corpus:* 63 of 3138 functions are eligible, 57 before. The six new ones are fflate's `wbits`, `wbits16`, `wfblk` and `wbytes`, and noble-hashes' `setBig32` and `setLittle32`. Copied out of the corpus with the directive added, each agrees with Node in 400 generated cases, in both interpreters and compiled. Assigning to an element blocked 200 functions, and nearly all of them have other blockers.
 - *Conformance:* `tests/conformance/element_writes*.ts`, 2,712 cases across Node, Core, lowered Core, the executable and the addon under Node and Bun, no mismatch.
