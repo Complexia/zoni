@@ -45,3 +45,23 @@ export function append(out: Uint8Array, v: number): number {
   out[pos++] += pos;
   return pos;
 }
+
+function next(a: Uint8Array): number {
+  "use native";
+  a[0]++;
+  return a[0] ?? 0;
+}
+
+// The index is evaluated once, also when it writes (journal E35, review).
+// @case indexOnce hex:00000000
+// @case indexOnce hex:010203040506
+// @case indexOnce hex:fe0203040506
+export function indexOnce(a: Uint8Array): number {
+  "use native";
+  a[next(a)] += 1;
+  a[next(a)]++;
+  --a[next(a) & 3];
+  a[next(a)] ^= next(a);
+  a[next(a) + a.slice(next(a)).length] -= next(a);
+  return a[0] ?? 0;
+}

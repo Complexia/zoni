@@ -266,8 +266,10 @@ fn lower_functions(mut lw: Lowerer, mut module: Module, native: &[FnLike], skipp
     }
     let ok = !lw.diags.iter().any(|d| d.is_error());
     // A clause describes the function and never runs, so it cannot write.
-    let stores = zoni_core::ir::stores(&module);
-    if ok && stores.contains(&true) {
+    // Only with every function translated: a call in a module that lacks one
+    // names a function that is not there.
+    let stores = if ok { zoni_core::ir::stores(&module) } else { vec![] };
+    if stores.contains(&true) {
         for f in &module.functions {
             for (span, g) in zoni_core::check::storing_clause_calls(&module, f, &stores) {
                 lw.diags.push(
@@ -2271,6 +2273,9 @@ impl<'s> Lowerer<'s> {
                 if cond.is_none() && !self.collect {
                     return None;
                 }
+                // What the condition needs first (a copy) runs before the
+                // `if`, not in its first branch.
+                let mut out = std::mem::take(&mut cx.pre);
                 let (yes, no) = (self.narrowings(cx, &i.test, true), self.narrowings(cx, &i.test, false));
                 let mark = cx.narrowed.len();
                 cx.narrowed.extend(yes.iter().copied());
@@ -2289,7 +2294,8 @@ impl<'s> Lowerer<'s> {
                 } else if i.alternate.as_ref().is_some_and(always_exits) {
                     cx.narrowed_after.extend(yes);
                 }
-                one(StmtKind::If { cond, then_, else_ })
+                out.append(&mut one(StmtKind::If { cond, then_, else_ })?);
+                Some(out)
             }
             Statement::WhileStatement(w) => {
                 let (inv, dec) = self.loop_invariants(cx, &w.body)?;
@@ -2734,8 +2740,8 @@ impl<'s> Lowerer<'s> {
             Expression::UpdateExpression(u) => {
                 if let ast::SimpleAssignmentTarget::ComputedMemberExpression(m) = &u.argument {
                     // `a[i]++`: ToNumber of the element, plus one.
-                    let (mut out, slice, index) = self.element_target(cx, m)?;
-                    let old = self.element_value(cx, &mut out, &slice, &index, span);
+                    let (mut out, slice, mut index) = self.element_target(cx, m)?;
+                    let old = self.element_value(cx, &mut out, &slice, &mut index, span);
                     let old = self.number(cx, old, u.span)?;
                     let op = if u.operator == ast::UpdateOperator::Increment { BinOp::Add } else { BinOp::Sub };
                     let value = Expr::binary(op, old, Expr::lit_f64(1.0, span), Ty::F64, span);
@@ -2803,14 +2809,14 @@ impl<'s> Lowerer<'s> {
     /// `ToUint8(v)` if the index names an element. The statements keep that
     /// order; `JsStore` evaluates its operands in order too.
     fn element_assignment(&mut self, cx: &mut FnCx, m: &ast::ComputedMemberExpression, a: &ast::AssignmentExpression, span: Span) -> Option<Block> {
-        let (mut out, slice, index) = self.element_target(cx, m)?;
+        let (mut out, slice, mut index) = self.element_target(cx, m)?;
         let value = if a.operator == ast::AssignmentOperator::Assign {
             let v = self.expr(cx, &a.right)?;
             out.append(&mut cx.pre);
             v
         } else {
             let op = self.assignment_op(a)?;
-            let old = self.element_value(cx, &mut out, &slice, &index, span);
+            let old = self.element_value(cx, &mut out, &slice, &mut index, span);
             let rhs = self.expr(cx, &a.right)?;
             out.append(&mut cx.pre);
             self.binary(cx, op, old, rhs, a.span)?
@@ -2853,9 +2859,14 @@ impl<'s> Lowerer<'s> {
         Some((out, slice, index))
     }
 
-    /// The element's value before a compound assignment, read now. `index`
-    /// is evaluated once: it becomes a variable unless it is one.
-    fn element_value(&mut self, cx: &mut FnCx, out: &mut Block, slice: &Expr, index: &Expr, span: Span) -> TExpr {
+    /// The element's value before a compound assignment, read now. The read
+    /// and the store both use `index`, which JavaScript evaluates once: it
+    /// becomes a variable unless it is one or a literal.
+    fn element_value(&mut self, cx: &mut FnCx, out: &mut Block, slice: &Expr, index: &mut Expr, span: Span) -> TExpr {
+        if !matches!(index.kind, ExprKind::Var(_) | ExprKind::Lit(_)) {
+            let i = index.clone();
+            *index = hidden_let(cx, out, i);
+        }
         let read = Expr::intrinsic(Intrinsic::JsIndex, vec![slice.clone(), index.clone()], TsTy::ByteOrUndefined.core(), span);
         (hidden_let(cx, out, read), TsTy::ByteOrUndefined)
     }

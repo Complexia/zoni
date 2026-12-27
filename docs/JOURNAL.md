@@ -1442,6 +1442,18 @@ The trap proofs of a build run under a fixed Z3 resource budget so that the mach
 - *Soundness:* `tests/soundness/ts_element_writes.ts` states 27 expectations: overlapping parameters, views, copies and copies of copies, loops, inlined and modular calls, measures over bytes, conversion. 
 - *Existing programs* (main 18a0fe9 against this change, the 181 `.ts` and `.zn` files of `tests` except `tests/reject`, `examples` and `bench`). The text of the queries sent to Z3 is the same for every file, with and without `--lowered`, except two that use `slice` or `subarray` with a default end (the change above) and one that exceeded the time limit (`bench/params/helpers.ts --lowered`). Of the results compared, 1,429 are the same and no function lost a proof; 34 of the comparisons ran out of time on a loaded machine.
 
+**Independent adversarial review (the eighteenth).** About 840 random programs (476,000 runs) with views, copies, loops and calls that overlap, under Node, both interpreters, the executable and the addon, 117 of them with the C built with ASan and UBSan; about 890 `ensures` and 340 invariants reported as proved, each checked on 3,000 inputs, most of them overlapping; and `mutate(..)` against the arrays actually changed for 657 functions. It found no defect in the prover's memory model, the C backend, the addon or the effects, and two in the TypeScript frontend, one of them critical. Its verdict was to ship after fixes.
+
+| Finding | Fix |
+| --- | --- |
+| **The index of `a[i] op= v` and `a[i]++` was evaluated twice.** With `a[next(a)] += 1`, where `next` writes, every engine disagreed with Node, and since the mistake was in the translation to Core, Z3 proved contracts that are false in JavaScript and a strict build accepted them. No test had a call that writes in the index of a compound assignment | The index becomes a variable, as the comment said it did. `indexOnce` in `element_writes_compound.ts`, `once` and `twice` in `tests/soundness/ts_element_writes.ts` |
+| **A panic replaced the diagnostics.** The new check of clauses walked the calls of a module from which functions that did not translate were missing, so a file with an unrelated error could crash `check`, `prove`, `build` and `diff` | The check runs only on complete modules, in the frontend and in the Core checker. `tests/reject/error_before_call.ts` |
+| Older: `if (f(a.slice())) ..` was refused with an internal error (ZC0001), because the copy was placed in the first branch | It is placed before the `if`. `copyInCondition` in `element_writes_memory.ts` |
+| Older: executables printed some numbers just below a power of two with a digit too many (`2 ** -24` as `5.9604644775390625e-8`) | The digits on the other side are tried too. Compared with Node on 810,489 numbers: every power of two with its neighbors, and random bit patterns. `tests/conformance/number_display.ts` |
+| Not reproduced: a counterexample that Z3 gives only in part could panic | It is no counterexample |
+
+After the fixes, 52 more random programs with calls in such indices (58,000 runs) agree.
+
 **Known limits.**
 - `Uint8Array` only. No `set`, `fill` or `copyWithin`, and no creation of arrays other than by `slice`.
 - An assignment is not an expression (`x = a[i] = v`, `return a[i]++`).

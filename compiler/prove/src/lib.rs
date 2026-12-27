@@ -2509,7 +2509,12 @@ fn model_args(z: &mut z3::Z3, m: &Module, f: &Function, params: &[SVal], memory:
         if j > k + 1 {
             let mut bytes = vec![Value::Int(0); (hi - lo) as usize];
             for &(i, at, n) in &views[k..j] {
-                bytes[(at - lo) as usize..(at - lo + n) as usize].clone_from_slice(&out[i].elements());
+                let own = out[i].elements();
+                // A model that Z3 gave only in part is no counterexample.
+                if own.len() as i128 != n {
+                    return None;
+                }
+                bytes[(at - lo) as usize..(at - lo + n) as usize].clone_from_slice(&own);
             }
             let buf = Buf::new(bytes);
             for &(i, at, n) in &views[k..j] {

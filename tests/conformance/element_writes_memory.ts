@@ -94,3 +94,11 @@ export function recurse(a: Uint8Array, n: number): number {
   a[n] = n;
   return recurse(a, n - 1) + a[n]!;
 }
+
+// The copy in an `if`'s condition is made before the branch is chosen.
+export function copyInCondition(a: Uint8Array): number {
+  "use native";
+  if (sum(a.slice()) > 300) return 1;
+  else if (sum(a.slice(1)) > bump(a)) return 2;
+  return sum(a);
+}

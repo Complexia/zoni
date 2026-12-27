@@ -15,7 +15,8 @@ pub fn check_module(m: &Module) -> Vec<Diagnostic> {
     }
     // A clause is not executed: calling a function that writes memory from
     // one would give the clause an effect.
-    let stores = crate::ir::stores(m);
+    // (Not with other errors: a call may then name no function.)
+    let stores = if diags.is_empty() { crate::ir::stores(m) } else { vec![] };
     if stores.contains(&true) {
         for f in &m.functions {
             for (span, g) in storing_clause_calls(m, f, &stores) {

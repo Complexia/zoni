@@ -94,7 +94,7 @@ The inferred effect set of a function is the union of its body's effects and its
 
 ## Display
 
-Results are shown the way JavaScript's `String(v)` would show the corresponding TypeScript value: `Number::toString(10)` for f64 (shortest round-trip digits, with ties going to the even digit), decimal for integers, `true`/`false`, and `undefined` for `None` and `()`. For a function that may write to its arguments' bytes, each such argument's bytes after the call follow: `undefined [arg 1 = hex:00ff]`.
+Results are shown the way JavaScript's `String(v)` would show the corresponding TypeScript value: `Number::toString(10)` for f64 (shortest round-trip digits, with ties going to the even digit), decimal for integers, `true`/`false`, and `undefined` for `None` and `()`. For a function that may write to its arguments' bytes, the bytes of each such argument that the call changed follow: `undefined [arg 1 = hex:00ff]`.
 
 ## Versioning
 

@@ -302,3 +302,26 @@ export function recurseWrong(a: Uint8Array): number {
   a[0] = 200
   return recurseWrong(a)
 }
+// The index of a compound assignment is evaluated once. Evaluated twice,
+// `twice` was proved.
+function next(a: Uint8Array): number {
+  "use native"
+  a[0]++
+  return a[0] ?? 0
+}
+// expect once: proved
+export function once(a: Uint8Array): number {
+  "use native"
+  "requires a.length === 4 && a[0] === 0 && a[1] === 0 && a[2] === 0"
+  "ensures a[0] === 1 && a[1] === 1 && a[2] === 0"
+  a[next(a)] += 1
+  return a[0] ?? 0
+}
+// expect twice: refuted
+export function twice(a: Uint8Array): number {
+  "use native"
+  "requires a.length === 4 && a[0] === 0 && a[1] === 0 && a[2] === 0"
+  "ensures a[0] === 2 && a[2] === 1"
+  a[next(a)] += 1
+  return a[0] ?? 0
+}
