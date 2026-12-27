@@ -19,4 +19,15 @@ Intel Core i7-10750H (12 threads), Linux, Clang 22. Wall time over 9 runs at loa
 
 A second run at load average 15–18 gave medians of 3267 ms and 969 ms.
 
-The first build's double code has its checks omitted by trap proofs. The second keeps its checks, because the callers of its helpers are not yet proved (journal E31, "Open"). One input on one machine.
+The first build's double code has its checks omitted by trap proofs. The second keeps its checks, because the callers of its helpers were not yet proved (journal E31, "Open").
+
+## Results (2026-12-27)
+
+The same machine, 15 runs at load average 3–4, mostly from the desktop. Both builds are of the E31 kind; the second is the first with every check of the validator proved unreachable (journal E36).
+
+| Build | min | median | max | median throughput |
+| --- | --- | --- | --- | --- |
+| main b6bfd3b (checks kept) | 740 ms | 747 ms | 767 ms | 335 MB/s |
+| E36 (checks omitted) | 639 ms | 645 ms | 653 ms | 388 MB/s |
+
+One input on one machine.

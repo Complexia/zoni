@@ -1460,3 +1460,24 @@ After the fixes, 52 more random programs with calls in such indices (58,000 runs
 - `ensures` cannot name an element's old value.
 - A loop that writes forgets all of memory, also bytes that it cannot reach. An invariant has to state what survives.
 - No proof about the compiled code: that is the Rattle path, which refuses writes.
+
+## 2026-12-27 · E36: Counters the proof does not need
+
+**Question.** The helper-based JSON validator (`bench/params/helpers.ts`, E31, E34) still ran with its checks. Three obligations of `scan` were not proved, all "the number stays an exact integer": `values++`, `depth++` and `depth--`. The plan was to bound the counters in number lowering or with invariants.
+
+**No bound is needed.** Exactness is not a property of the program. The prover reads a loop-carried `number` that starts as an integer as a mathematical integer, which is fast, and owes a proof that the reading is right. `values` is counted and returned, and decides nothing that could trap.
+
+**Change.** When all that fails in a function's trap proof is exactness, the prover tries again (`Options::retry_as_doubles`, `prove_reading`). Loop-carried `number`s are then doubles about which nothing is known, the results of `+ - * / %` on doubles are unknown, and ToInt32 of one is any integer of its type. That forgets facts and assumes none: the program's own values are among those considered. The second attempt counts only if every one of its obligations is proved. The first version computed the arithmetic in Z3's floating-point theory, which is exact and did not finish on `scan` in four minutes.
+
+Only builds and `zoni prove --lowered` do this. `zoni prove` still reports a number that may stop being an exact integer, which is worth knowing about a program.
+
+**Results.**
+- Every function of the validator but the benchmark's own entry is proved free of traps, and compiled without checks: `scan`, its helpers, `validateJson`, `jsonDepth` and `jsonValues`. The build takes 35 seconds.
+- `python3 bench/params/run.py BEFORE AFTER --n 10000 --runs 15` (main b6bfd3b against this change, load average 3 to 4, mostly from the desktop):
+
+| Build | min | median | max | median throughput |
+| --- | --- | --- | --- | --- |
+| before (checks kept) | 740 ms | 747 ms | 767 ms | 335 MB/s |
+| after (checks omitted) | 639 ms | 645 ms | 653 ms | 388 MB/s |
+
+- `tests/conformance/zn_double_counters.zn` has a counter that decides nothing (proved) and three functions whose cast, index or branch depends on one (not proved, and they still trap). `counters_read_as_doubles` builds them, and the validator.
