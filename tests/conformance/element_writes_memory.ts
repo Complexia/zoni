@@ -102,3 +102,9 @@ export function copyInCondition(a: Uint8Array): number {
   else if (sum(a.slice(1)) > bump(a)) return 2;
   return sum(a);
 }
+
+// The call on the left of `===` writes the element that the right side reads.
+export function callThenRead(a: Uint8Array): number {
+  "use native";
+  return (bump(a) === a[0] ? 1 : 0) + (a[0] === bump(a) ? 2 : 0) + (bump(a) !== a[0] ? 4 : 0);
+}
