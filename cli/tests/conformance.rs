@@ -462,6 +462,19 @@ fn hidden_allocation_is_caught() {
     assert!(text.contains("buf.slice(at, at + name.length)"), "{text}");
 }
 
+/// A write that the declared effects do not allow is reported with the path
+/// to it, here through a call and a view (journal E35).
+#[test]
+fn undeclared_writes_are_caught() {
+    let (ok, text) = zoni(&["verify", "tests/effects/undeclared_write.ts"]);
+    assert!(!ok, "{text}");
+    for want in ["ZV0101", "`mutate(out)`", "calls `put`", "writes to an element of `a`"] {
+        assert!(text.contains(want), "no {want:?} in {text}");
+    }
+    // Evidence does not say that a function leaves alone what it writes.
+    assert!(text.contains("attached, and changed only by the call itself"), "{text}");
+}
+
 /// `zoni prove`'s limit per obligation, in milliseconds, where a test
 /// requires the proof. The default (10 s of wall-clock time) can run out on a
 /// busy machine for a proof that takes two seconds on an idle one.
@@ -1269,6 +1282,31 @@ fn addon_shared_memory() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Writes at the boundary (journal E35): made in place, also where arguments
+/// overlap, and refused for shared memory, which is copied for a call.
+#[test]
+fn addon_writes() {
+    if !have("clang") || !have("node") {
+        eprintln!("skipping: needs clang and node");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zoni-addon-writes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("writes.node");
+    let (ok, text) = zoni(&["build", "--target", "node", "tests/addon/writes.ts", "-o", lib.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    let mut hosts = vec!["node"];
+    if have("bun") {
+        hosts.push("bun");
+    }
+    for host in hosts {
+        let out = Command::new("timeout").arg("60").arg(host).arg(root().join("tests/addon/writes.cjs")).arg(&lib).output().unwrap();
+        assert!(out.status.success(), "{host}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n", "{host}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Worker threads that exit leave no arena behind: blocks larger than the
 /// retained one are freed after each call, and the rest when the
 /// environment is torn down.
@@ -1434,6 +1472,13 @@ fn challenge_finds_weak_specifications() {
     }
     let (ok, _) = zoni(&["challenge", "examples/packet/packet.ts", "--function", "readLength"]);
     assert!(ok, "no survivors: exit 0");
+
+    // Writes to a byte array are what such a function does (journal E35).
+    let (ok, text) = zoni(&["challenge", "tests/challenge/weak_write.ts"]);
+    assert!(!ok && text.contains("SURVIVED    [missing-mutation] drops the write `out[1] = 7`"), "{text}");
+    assert!(!text.contains("SURVIVED    [missing-mutation] drops the write `out[0] = 3`"), "{text}");
+    let (ok, text) = zoni(&["challenge", "tests/challenge/strong_write.ts"]);
+    assert!(ok && text.contains(" 0 survived"), "{text}");
 }
 
 /// The JSON validator (`examples/json`) on its fixed corpus: every case's

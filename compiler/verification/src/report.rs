@@ -190,7 +190,7 @@ pub fn build_with(m: &Module, fx: &[FnEffects], lowering: &numbers::Report, viol
             });
             claims.push(Claim {
                 property: "input buffer".into(),
-                value: "attached and unchanged during the call".into(),
+                value: if e.mutates.is_empty() { "attached and unchanged during the call" } else { "attached, and changed only by the call itself" }.into(),
                 status: Status::Assumed,
                 by: "native boundary".into(),
             });

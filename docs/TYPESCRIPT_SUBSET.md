@@ -13,22 +13,22 @@ A function opts in by starting its body with the directive `"use native"`. Every
 | Area | Supported |
 | --- | --- |
 | Declarations | Top-level `function` and `export function` with `"use native"` |
-| Parameter types | `number`, `boolean`, `Uint8Array` (a borrowed, read-only view; `Uint8Array<ArrayBuffer>`, `<ArrayBufferLike>` and `<SharedArrayBuffer>` are the same view), `number \| undefined`. Optional `x?: number` and defaults `x = d`, `x: number = d` for `number` parameters (below) |
+| Parameter types | `number`, `boolean`, `Uint8Array` (a borrowed view, read and written in place, below; `Uint8Array<ArrayBuffer>`, `<ArrayBufferLike>` and `<SharedArrayBuffer>` are the same view), `number \| undefined`. Optional `x?: number` and defaults `x = d`, `x: number = d` for `number` parameters (below) |
 | Return types | `number`, `boolean`, `void`, `number \| undefined`, annotated or inferred (below) |
 | Statements | `const`, `let`, `if`/`else`, `while`, `do`/`while`, `for (;;)`, `break`, `continue`, `return`, blocks, expression statements |
-| Assignments | `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `<<=`, `>>=`, `>>>=`, `&=`, `\|=`, `^=`, `++`, `--` on local variables, as statements |
+| Assignments | `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `<<=`, `>>=`, `>>>=`, `&=`, `\|=`, `^=`, `++`, `--` on local variables and on `Uint8Array` elements (`out[i] = v`, below), as statements. The index of an element assignment may itself step a local (`out[pos++] = v`) |
 | Operators | `+ - * / %` on numbers, `< <= > >=`, `===`, `!==`, `& \| ^ ~ << >> >>>`, unary `- + !`, `&&`/`\|\|` on booleans, `??`, `?:` |
 | Values | Number and boolean literals, `undefined`, `NaN`, `Infinity`, `Number.MAX_SAFE_INTEGER` and the other `Number` constants, module-level `const` bindings of number and boolean literals (below) |
 | Bytes | `.length`, `bytes[i]`, `bytes.subarray(begin?, end?)` (a view, no copy), `bytes.slice(begin?, end?)` (a copy: an allocation) |
 | Math | `Math.floor`, `Math.trunc`, `Math.abs`, `Math.min(a, b)`, `Math.max(a, b)` |
 | Calls | Other `"use native"` functions in the same file, including recursion. Missing trailing arguments for optional and default parameters are `undefined` |
 | Narrowing | `x !== undefined && ..x..`, `x === undefined \|\| ..x..`, `x !== undefined ? ..x.. : ..`, and `if (x === undefined) return ..` before uses of `x`. These narrow a `const` or, in `ensures`, `result` |
-| Contracts | Directives after `"use native"`: `"requires <expr>"`, `"ensures <expr>"` (with `result`), `"decreases <expr>, .."` (below), `"allocations N"`, `"effects { .. }"`, `"panics never"`. `zoni prove` checks them with Z3 under exact IEEE-754 semantics |
+| Contracts | Directives after `"use native"`: `"requires <expr>"`, `"ensures <expr>"` (with `result`), `"decreases <expr>, .."` (below), `"allocations N"`, `"effects { .. }"` (`alloc`, `panic`, `mutate(param)`), `"panics never"`. `zoni prove` checks them with Z3 under exact IEEE-754 semantics |
 | Loop invariants and measures | `"invariant <expr>"` and `"decreases <expr>, .."` directives at the start of a loop body, in any order: invariants hold each time the loop tests its condition, and the measure shows the loop ends (below). Plain TypeScript ignores them |
 
 ## Rejected (for now)
 
-Strings and template literals, objects, arrays, classes, closures, `null`, BigInt, `**`, loose equality (`==`, `!=`), `switch`, `try`/`throw`, `for…in`/`for…of`, labels, `var`, destructuring, rest parameters, optional and default parameters other than `number`, contracts (`requires`, `ensures`, `decreases`) on functions with a default parameter, module-level bindings other than literal `const`s, imported names, generics, `async`/generators, calls to functions without `"use native"`, assignments used as values, and `&&`/`||` on non-booleans (they return an operand, not a boolean). Each produces a diagnostic. See [DIAGNOSTICS.md](DIAGNOSTICS.md).
+Strings and template literals, objects, arrays, classes, closures, `null`, BigInt, `**`, loose equality (`==`, `!=`), `switch`, `try`/`throw`, `for…in`/`for…of`, labels, `var`, destructuring, rest parameters, optional and default parameters other than `number`, contracts (`requires`, `ensures`, `decreases`) on functions with a default parameter, module-level bindings other than literal `const`s, imported names, generics, `async`/generators, calls to functions without `"use native"`, assignments to elements of anything but a `Uint8Array`, assignments used as values (other than a step in the index of an element assignment), and `&&`/`||` on non-booleans (they return an operand, not a boolean). Each produces a diagnostic. See [DIAGNOSTICS.md](DIAGNOSTICS.md).
 
 ## Notable translations
 
@@ -37,6 +37,8 @@ Strings and template literals, objects, arrays, classes, closures, `null`, BigIn
 | `bytes[i]` | `js_index(bytes, i)`: `Option<u8>` |
 | `bytes[i] + 1` | `js_to_number(js_index(bytes, i)) + 1.0`. Out of range this is NaN, as in JavaScript |
 | `bytes[i] === bytes[j]` | Equal when both are in range and equal, **or both are `undefined`** |
+| `bytes[i] = v` | `js_store(bytes, i, js_to_uint8(v))`. Out of range it stores nothing |
+| `bytes[i] += v` | `bytes` and `i` are evaluated once, then `bytes[i] = bytes[i] + v` |
 | `a \| b` | `js_to_int32(a) \| js_to_int32(b)` as `f64` |
 | `if (x)` on a number | `x != 0 && x == x` (0, −0 and NaN are falsy) |
 | `x ?? d` | `is_some(x) ? x : d`, where `d` runs only if needed |
@@ -45,6 +47,23 @@ Strings and template literals, objects, arrays, classes, closures, `null`, BigIn
 | `function f(x: number, k = 2)` | `fn f(x: f64, k$arg: Option<f64>)`, starting with `let k = if is_some(k$arg) { unwrap(k$arg) } else { 2.0 }` |
 | `f(1)` for that `f` | `f(1.0, None)` |
 | `const K = 48` read in a native function | `48.0` |
+
+## Writing to byte arrays
+
+`a[i] = v`, `a[i] op= v`, `a[i]++` and `a[i]--` write to a `Uint8Array` as JavaScript does (journal E35):
+
+- **The value** is converted with ToUint8: truncated and reduced modulo 256, with NaN, the infinities and `undefined` as 0. `a[i] = 300` stores 44.
+- **The index** names an element only if it is an integer in range (`-0` is 0). Otherwise the assignment does nothing: it neither fails nor makes the array longer. So a write never traps and needs no proof to be safe, but an index that is wrong is silent, as in JavaScript.
+- **The order** is JavaScript's: the array, the index, then (for `op=`) the old element, then the value, then the write.
+- **Memory is shared.** Two parameters may be the same array or overlap, `subarray` is a view of the same bytes, and a callee's writes are seen by its caller. Nothing assumes that arrays are apart: a read after a write through any other array is a new read, in the compiled code and in proofs. `slice` is a copy.
+
+Assignments are statements. `x = (a[i] = v)` and `f(a[i]++)` are rejected, because the value of such an expression is the number assigned, not the byte stored.
+
+In clauses, `a[i]` is the byte at the time the clause speaks of: `requires` on entry, `ensures` on return, an invariant or a loop's measure at the loop head, a function's measure on entry. A clause cannot call a function that writes (`ZT0401`), since clauses never run in the compiled code. There is no way to name an element's old value in `ensures`; pass or return what is needed.
+
+A loop that writes, directly or in a call, forgets what memory held, so a fact about the bytes that must survive the loop needs an `"invariant"`. The same goes for a call to a function with an `ensures`: only that clause says what memory holds afterwards.
+
+`zoni verify` infers `mutate(param)` for each parameter whose bytes the function may write, itself, through a view or in a call, and checks it against `"effects { mutate(out) }"`. `zoni run`, executables and `zoni diff` show what a call left in the arrays it may write: `4 [arg 1 = hex:00000007]`. A function that writes compiles with the C backend only. The Rust and Rattle backends refuse it: they pass arrays as Rust borrows, which must not overlap.
 
 ## Inferred return types
 
@@ -156,4 +175,4 @@ Function overloads, `var` declared twice, and shadowing in an inner block or a l
 
 ## Boundary
 
-The standalone executable receives a `Uint8Array` as a borrowed byte view that stays attached and unchanged for the duration of the call. This assumption appears in every evidence report. Resource exhaustion (deep recursion) is a trap in Zoni and a `RangeError` in JavaScript. Differential tests treat the two as equivalent.
+The standalone executable receives a `Uint8Array` as a borrowed byte view that stays attached, and that nothing but the call changes, for the duration of the call. This assumption appears in every evidence report. Resource exhaustion (deep recursion) is a trap in Zoni and a `RangeError` in JavaScript. Differential tests treat the two as equivalent.
