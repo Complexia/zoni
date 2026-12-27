@@ -22,10 +22,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{self, Expression, Statement};
 use oxc_span::GetSpan;
-use zoni_core::ir::{FnId, Module};
-use zoni_core::{Diagnostic, SourceFile, Span};
+use zoni_core::ir::{Contract, FnId, Function, Module, Origin};
+use zoni_core::{Diagnostic, SourceFile, Span, Ty};
 
-use crate::{FnBody, FnLike, Lowered, Lowerer, codes, lower_functions, module_constants, module_early_errors, module_value_names, parse_file, sp};
+use crate::{FnBody, FnLike, Lowered, Lowerer, clause_writes, codes, lower_functions, module_constants, module_early_errors, module_value_names, parse_file, sp};
 
 /// A function-like declaration that `zoni analyze` treats as native.
 #[derive(Clone, Debug)]
@@ -348,14 +348,35 @@ pub fn analyze_file(file: &SourceFile) -> FileAnalysis {
         lw.contextual = c.cands[i].contextual;
     });
     let mut hidden = vec![];
+    let mut module = Module { name: file.name.clone(), ..Default::default() };
     for (i, cand) in c.cands.iter().enumerate() {
         lw.type_params = cand.type_params.clone();
         let start = lw.diags.len();
         let before = lw.hidden;
-        let _ = lw.function(&cand.f);
+        let lowered = lw.function(&cand.f);
+        // One that did not translate has its own blockers, which its callers
+        // inherit. An empty function keeps the others' numbers right.
+        module.functions.push(lowered.unwrap_or_else(|| Function {
+            name: cand.f.name.clone(),
+            params: vec![],
+            modes: vec![],
+            ret: Ty::Unit,
+            locals: vec![],
+            body: vec![],
+            contract: Contract::default(),
+            origin: Origin::TypeScript,
+            exported: false,
+            span: cand.info.span,
+        }));
         ranges[i].push(inferred[i].0.clone());
         ranges[i].push(start..lw.diags.len());
         hidden.push(lw.hidden - before + inferred[i].1);
+    }
+    for (i, d) in clause_writes(&module) {
+        let at = lw.diags.len();
+        lw.diags.push(d);
+        lw.key("a contract clause that calls a function that writes", "");
+        ranges[i].push(at..at + 1);
     }
     let mut functions = vec![];
     for ((cand, rs), hidden_uses) in c.cands.iter().zip(ranges).zip(hidden) {

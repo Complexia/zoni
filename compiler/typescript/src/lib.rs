@@ -265,25 +265,35 @@ fn lower_functions(mut lw: Lowerer, mut module: Module, native: &[FnLike], skipp
         }
     }
     let ok = !lw.diags.iter().any(|d| d.is_error());
-    // A clause describes the function and never runs, so it cannot write.
     // Only with every function translated: a call in a module that lacks one
     // names a function that is not there.
-    let stores = if ok { zoni_core::ir::stores(&module) } else { vec![] };
-    if stores.contains(&true) {
-        for f in &module.functions {
-            for (span, g) in zoni_core::check::storing_clause_calls(&module, f, &stores) {
-                lw.diags.push(
-                    Diagnostic::error(codes::CONTRACT, span, format!("a contract clause cannot call `{}`, which writes to a byte array", module.functions[g as usize].name))
-                        .with_note("clauses are never executed, so they can only read"),
-                );
-            }
-        }
+    if ok {
+        lw.diags.extend(clause_writes(&module).into_iter().map(|(_, d)| d));
     }
     let ok = !lw.diags.iter().any(|d| d.is_error());
     if ok {
         lw.diags.extend(zoni_core::check::check_module(&module));
     }
     Lowered { module, diagnostics: lw.diags, skipped }
+}
+
+/// A clause describes the function and never runs, so it cannot write: an
+/// error for each call in one to a function that does, with the index of the
+/// function it is in.
+fn clause_writes(m: &Module) -> Vec<(usize, Diagnostic)> {
+    let stores = zoni_core::ir::stores(m);
+    if !stores.contains(&true) {
+        return vec![];
+    }
+    let mut out = vec![];
+    for (i, f) in m.functions.iter().enumerate() {
+        for (span, g) in zoni_core::check::storing_clause_calls(m, f, &stores) {
+            let d = Diagnostic::error(codes::CONTRACT, span, format!("a contract clause cannot call `{}`, which writes to a byte array", m.functions[g as usize].name))
+                .with_note("clauses are never executed, so they can only read");
+            out.push((i, d));
+        }
+    }
+    out
 }
 
 fn fn_name(f: &ast::Function) -> String {
