@@ -3307,7 +3307,12 @@ impl<'s> Lowerer<'s> {
                 let a = self.number(cx, l, oxc_span::Span::new(span.lo, span.hi))?;
                 Some(Expr::binary(BinOp::Eq, a, r.0, Ty::Bool, span))
             }
-            (Number, b) if maybe(b) => self.strict_equals(cx, r, l, span),
+            // Not by swapping the operands: a call on the left may write the
+            // element that the right side reads.
+            (Number, b) if maybe(b) => {
+                let b = self.number(cx, r, oxc_span::Span::new(span.lo, span.hi))?;
+                Some(Expr::binary(BinOp::Eq, l.0, b, Ty::Bool, span))
+            }
             (a, b) if maybe(a) && maybe(b) => {
                 // Both may be undefined: undefined === undefined is true.
                 let (ta, va) = self.temp(cx, l.0, a, span);
