@@ -1481,3 +1481,4 @@ Only builds and `zoni prove --lowered` do this. `zoni prove` still reports a num
 | after (checks omitted) | 639 ms | 645 ms | 653 ms | 388 MB/s |
 
 - `tests/conformance/zn_double_counters.zn` has a counter that decides nothing (proved) and three functions whose cast, index or branch depends on one (not proved, and they still trap). `counters_read_as_doubles` builds them, and the validator.
+- *Other programs* (which functions `zoni build` compiles without checks, for each `.ts` and `.zn` file of `tests` except `tests/reject`, `examples` and `bench`): 47 functions in 17 files gained it, among them the HTTP example's `parseUint`, and none lost it. `bench/http/bench.ts` ran out of time with both versions. Two of the 47 (`lossyHash`, `sumToUnbounded`) have contracts that are not proved, and still are not: a contract over a `number` is checked on the source, and the build says only that the function cannot trap.
