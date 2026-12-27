@@ -575,7 +575,7 @@ fn real_main() -> ExitCode {
             if let Some(p) = &smt {
                 let _ = std::fs::remove_file(p);
             }
-            let opts = zoni_prove::Options { z3, timeout_ms: timeout, inline_depth: 4, dump: smt, stop_at_failure: false, rlimit: 0, early_exit: None };
+            let opts = zoni_prove::Options { z3, timeout_ms: timeout, inline_depth: 4, dump: smt, stop_at_failure: false, rlimit: 0, early_exit: None, retry_as_doubles: lowered };
             let mut ok = true;
             for (i, f) in out.module.functions.iter().enumerate() {
                 if function.as_ref().is_some_and(|n| n != &f.name) {
@@ -1055,7 +1055,7 @@ fn proved_trap_free(module: &zoni_core::Module) -> std::collections::BTreeSet<u3
     let Some(z3) = zoni_prove::z3::find() else { return out };
     // The resource budget decides; the timeout is only a backstop well above
     // it, so a loaded machine proves the same functions as an idle one.
-    let opts = zoni_prove::Options { z3, timeout_ms: BUILD_BACKSTOP_MS, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: BUILD_RLIMIT, early_exit: None };
+    let opts = zoni_prove::Options { z3, timeout_ms: BUILD_BACKSTOP_MS, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: BUILD_RLIMIT, early_exit: None, retry_as_doubles: true };
     let proofs = zoni_prove::prove_module(module, &opts);
     if std::env::var_os("ZONI_DEBUG_TRAPS").is_some() {
         for (i, p) in proofs.iter().enumerate() {
@@ -1124,7 +1124,7 @@ fn ranges_established(m: &zoni_core::Module) -> std::collections::BTreeMap<Strin
         }
         return out;
     };
-    let opts = zoni_prove::Options { z3, timeout_ms: BUILD_BACKSTOP_MS, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: BUILD_RLIMIT, early_exit: None };
+    let opts = zoni_prove::Options { z3, timeout_ms: BUILD_BACKSTOP_MS, inline_depth: 4, dump: None, stop_at_failure: true, rlimit: BUILD_RLIMIT, early_exit: None, retry_as_doubles: true };
     let proofs = zoni_prove::prove_module(m, &opts);
     let est = strict::contracts_established(m, &proofs);
     let mut callers: Vec<std::collections::BTreeSet<usize>> = vec![Default::default(); m.functions.len()];
@@ -1687,7 +1687,7 @@ pub(crate) struct VerifyOut {
 /// Prover settings for `zoni verify` and `zoni prove`: a wall-clock limit.
 fn prove_options_interactive() -> Option<zoni_prove::Options> {
     let z3 = zoni_prove::z3::find()?;
-    Some(zoni_prove::Options { z3, timeout_ms: 10000, inline_depth: 4, dump: None, stop_at_failure: false, rlimit: 0, early_exit: None })
+    Some(zoni_prove::Options { z3, timeout_ms: 10000, inline_depth: 4, dump: None, stop_at_failure: false, rlimit: 0, early_exit: None, retry_as_doubles: false })
 }
 
 /// Z3's resource budget per obligation when a strict build proves the
@@ -1699,7 +1699,7 @@ const STRICT_RLIMIT: u64 = 50_000_000;
 /// budget, with the timeout only as a backstop.
 fn prove_options_build() -> Option<zoni_prove::Options> {
     let z3 = zoni_prove::z3::find()?;
-    Some(zoni_prove::Options { z3, timeout_ms: 120_000, inline_depth: 4, dump: None, stop_at_failure: false, rlimit: STRICT_RLIMIT, early_exit: None })
+    Some(zoni_prove::Options { z3, timeout_ms: 120_000, inline_depth: 4, dump: None, stop_at_failure: false, rlimit: STRICT_RLIMIT, early_exit: None, retry_as_doubles: false })
 }
 
 pub(crate) fn verify_module(src: &SourceFile, m: &zoni_core::Module, opts: Option<zoni_prove::Options>) -> VerifyOut {

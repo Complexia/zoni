@@ -213,6 +213,13 @@ pub struct Options {
     /// that ask whether a variant proves everything an original proved
     /// (`zoni challenge`).
     pub early_exit: Option<Vec<(ObKind, Span, Option<String>)>>,
+    /// When all that fails is that some `number` stays an exact integer, try
+    /// again with loop-carried `number`s read as doubles, and every result
+    /// of double arithmetic as unknown. A counter that no bound is known for
+    /// (`values++`) then has nothing to prove, and costs nothing.
+    /// For callers that ask about traps: exactness is no guarantee of the
+    /// program, only what the integer reading relies on (journal E36).
+    pub retry_as_doubles: bool,
 }
 
 /// Prove every function in `m`.
@@ -241,12 +248,38 @@ pub fn prove_module(m: &Module, opts: &Options) -> Vec<FnProof> {
 }
 
 pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
+    let p = prove_reading(m, fid, opts, false);
+    if !opts.retry_as_doubles || p.unsupported.is_some() {
+        return p;
+    }
+    // With `stop_at_failure` the obligations after the first failure are
+    // unknown too, but were not tried.
+    let mut failed = p.obligations.iter().filter(|o| o.status != Status::Proved);
+    let only_exact = match failed.next() {
+        None => return p,
+        Some(first) => first.kind == ObKind::Exact && (opts.stop_at_failure || failed.all(|o| o.kind == ObKind::Exact)),
+    };
+    if !only_exact {
+        return p;
+    }
+    let q = prove_reading(m, fid, opts, true);
+    // All or nothing: the two readings make different obligations.
+    if q.unsupported.is_none() && q.obligations.iter().all(|o| o.status == Status::Proved) { q } else { p }
+}
+
+/// One attempt at `prove_function`. Loop-carried `number`s that enter their
+/// loop as exact integers are read as integers, or, with `doubles`, as IEEE
+/// doubles about which nothing is known; so is then what `+ - * / %` give on
+/// doubles, and ToInt32 of one is any integer of its type. That only forgets
+/// facts: the program's own values are among those considered, both where a
+/// clause is assumed and where one is proved.
+fn prove_reading(m: &Module, fid: FnId, opts: &Options, doubles: bool) -> FnProof {
     let f = &m.functions[fid as usize];
     SHAPE_ERROR.with(|s| s.set(false));
     let mut proof = FnProof { name: f.name.clone(), span: f.span, unsupported: None, vacuous: false, obligations: vec![], assumed: vec![] };
     let sccs = zoni_core::ir::call_sccs(m).0;
     let loop_free = zoni_core::ir::loop_free(m);
-    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new(), float_exact: false, sccs, loop_free, mem: zoni_core::ir::stores(m)[fid as usize], touches: zoni_core::ir::touches_memory(m), contract_depth: 0, returned: "true".into(), return_conds: Default::default(), copies: vec![], regions: vec![] };
+    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new(), float_exact: false, sccs, loop_free, mem: zoni_core::ir::stores(m)[fid as usize], touches: zoni_core::ir::touches_memory(m), contract_depth: 0, returned: "true".into(), return_conds: Default::default(), copies: vec![], regions: vec![], doubles };
     // Parameters.
     let mut env: Env = vec![None; f.locals.len()];
     let mut param_vals = vec![];
@@ -863,6 +896,9 @@ struct Cx<'m> {
     /// length of every region known to exist: the parameters' and theirs.
     copies: Vec<MemCopy>,
     regions: Vec<(String, String)>,
+    /// Read loop-carried `number`s and double arithmetic as unknown doubles
+    /// (`prove_reading`).
+    doubles: bool,
 }
 
 /// `after` is `before` with the `len` bytes at `from` copied to `at`.
@@ -1420,7 +1456,7 @@ impl<'m> Cx<'m> {
                 for v in &written {
                     let t = fr.f.locals[*v as usize].ty.clone();
                     let name = fr.f.locals[*v as usize].name.clone();
-                    if t == Ty::F64 && matches!(fr.env[*v as usize], Some(SVal::Num { .. })) {
+                    if t == Ty::F64 && !self.doubles && matches!(fr.env[*v as usize], Some(SVal::Num { .. })) {
                         let nan = self.sym("Bool", &format!("{name}.nan"));
                         let int = self.sym("Int", &name);
                         self.assert(&format!("(and (<= (- {EXACT}) {int}) (<= {int} {EXACT}))"));
@@ -1788,6 +1824,9 @@ impl<'m> Cx<'m> {
                 self.unsupported(format!("`{sym}` on f64"));
                 return self.default(ty);
             }
+            if self.doubles {
+                return SVal::F64(self.sym(fp::SORT, "f"));
+            }
             let r = fp::arith(sym, &x, &y);
             return SVal::F64(self.define(fp::SORT, &r, "f"));
         }
@@ -1995,6 +2034,12 @@ impl<'m> Cx<'m> {
             }
             JsToInt32 | JsToUint32 => {
                 let x = self.define(fp::SORT, &vals[0].f64(), "num");
+                let to = if i == JsToInt32 { IntTy::I32 } else { IntTy::U32 };
+                if self.doubles {
+                    let n = self.sym("Int", "i");
+                    self.assert(&in_range(to, &n));
+                    return SVal::Int(n);
+                }
                 let r = if i == JsToInt32 { fp::to_int32(&x) } else { fp::to_uint32(&x) };
                 SVal::Int(self.define("Int", &r, "int32"))
             }
