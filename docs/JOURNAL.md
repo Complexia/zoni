@@ -1432,12 +1432,12 @@ The speedup this entry was meant to unlock needs `scan` to be proved (*Known lim
 - *Shared memory at the addon boundary* is copied before a call that reads it (E28). Writes to a copy would be lost, so an argument the function may write must be over unshared memory, or the call throws a TypeError.
 - *The Rust and Rattle backends refuse* a program with a store: their slices are Rust borrows, which cannot overlap.
 
-**Also changed.** The default end of `slice` and `subarray` is the constant `Infinity`, which the prover encoded in floating point. It is now the length. Queries about slices with a default end went from between 4 and 16 seconds to about 0.1 seconds in the new soundness tests.
+**Also changed.** The default end of `slice` and `subarray` is the constant `Infinity`, which the prover encoded in floating point. It is now the length. Queries about slices with a default end went from between 4 and 16 seconds to about 0.1 seconds in the new soundness tests, run five at a time.
 
 **Results.**
 - *Corpus:* 63 of 3138 functions are eligible, 57 before. The six new ones are fflate's `wbits`, `wbits16`, `wfblk` and `wbytes`, and noble-hashes' `setBig32` and `setLittle32`. Copied out of the corpus with the directive added, each agrees with Node in 400 generated cases, in both interpreters and compiled. Assigning to an element blocked 200 functions, and nearly all of them have other blockers.
 - *Conformance:* `tests/conformance/element_writes*.ts`, 2,712 cases across Node, Core, lowered Core, the executable and the addon under Node and Bun, no mismatch.
-- *Soundness:* `tests/soundness/ts_element_writes.ts` states 26 expectations: overlapping parameters, views, copies and copies of copies, loops, inlined and modular calls, measures over bytes, conversion. 
+- *Soundness:* `tests/soundness/ts_element_writes.ts` states 27 expectations: overlapping parameters, views, copies and copies of copies, loops, inlined and modular calls, measures over bytes, conversion. 
 - *Existing programs* (main 18a0fe9 against this change, the 181 `.ts` and `.zn` files of `tests` except `tests/reject`, `examples` and `bench`). The text of the queries sent to Z3 is the same for every file, with and without `--lowered`, except two that use `slice` or `subarray` with a default end (the change above) and one that exceeded the time limit (`bench/params/helpers.ts --lowered`). Of the results compared, 1,429 are the same and no function lost a proof; 34 of the comparisons ran out of time on a loaded machine.
 
 **Known limits.**
