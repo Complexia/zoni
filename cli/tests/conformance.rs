@@ -31,6 +31,27 @@ fn have(cmd: &str) -> bool {
     Command::new(cmd).arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
+/// The message of a program's `// c-only:` line, if it has one.
+fn c_only(p: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(p).unwrap();
+    text.lines().find_map(|l| l.strip_prefix("// c-only: ")).map(|m| m.trim().to_string())
+}
+
+/// `every_engine_agrees` leaves the Rust and Rattle backends out of a program
+/// only if the Rust emitter, which they share, refuses it, and says why.
+#[test]
+fn c_only_programs_are_refused() {
+    let mut n = 0;
+    let out = std::env::temp_dir().join(format!("zoni-c-only-{}", std::process::id()));
+    for p in programs() {
+        let Some(want) = c_only(&p) else { continue };
+        let (ok, text) = zoni(&["build", "--backend", "rust", p.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+        assert!(!ok && text.contains(&want), "{}: {text}", p.display());
+        n += 1;
+    }
+    assert!(n > 0);
+}
+
 #[test]
 fn every_engine_agrees() {
     let node = have("node");
@@ -61,11 +82,14 @@ fn every_engine_agrees() {
                     cmd.arg("--addon-bun");
                 }
             }
-            if rustc {
+            // `// c-only: message`: a program the Rust and Rattle backends
+            // refuse, with that message (see `c_only_programs_are_refused`).
+            let c_only = c_only(p).is_some();
+            if rustc && !c_only {
                 cmd.arg("--rust");
             }
             // A bootstrapped Rattle checkout (see `zoni build --backend rattle`).
-            if std::env::var_os("ZONI_RATTLE").is_some() {
+            if std::env::var_os("ZONI_RATTLE").is_some() && !c_only {
                 cmd.arg("--rattle");
                 // Proved builds go through Bazel (ZONI_BAZEL).
                 if std::env::var_os("ZONI_BAZEL").is_some() {

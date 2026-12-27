@@ -54,6 +54,10 @@ pub enum Effect {
     Alloc,
     /// A trap (checked arithmetic, bounds, unwrap) is reachable.
     Panic,
+    /// Writes elements of the byte array passed as this parameter (by
+    /// index): `written_params`. Another parameter may be a view of the same
+    /// memory; the effect names the one written through.
+    Mutate(u32),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -122,6 +126,14 @@ impl Function {
     pub fn param_tys(&self) -> Vec<Ty> {
         self.params.iter().map(|&p| self.locals[p as usize].ty.clone()).collect()
     }
+    /// An effect as it is written in source and reports.
+    pub fn effect_name(&self, e: &Effect) -> String {
+        match e {
+            Effect::Alloc => "alloc".into(),
+            Effect::Panic => "panic".into(),
+            Effect::Mutate(i) => format!("mutate({})", self.params.get(*i as usize).map_or("?", |&p| self.local(p).name.as_str())),
+        }
+    }
     pub fn mode(&self, i: usize) -> ParamMode {
         self.modes.get(i).copied().unwrap_or(ParamMode::Value)
     }
@@ -148,6 +160,16 @@ pub enum StmtKind {
     Assign { var: VarId, value: Expr },
     /// `var.f.g = value` on a mutable struct local.
     AssignField { var: VarId, path: Vec<u32>, value: Expr },
+    /// JavaScript's `slice[index] = value` on a byte array. Evaluates the
+    /// three in order, then stores `value` if `index` is a valid integer
+    /// index (as `JsIndex`: integral, in `[0, len)`, `-0` is 0); otherwise
+    /// nothing happens. It never traps. `index` is an `f64` or any integer.
+    ///
+    /// A slice is a reference: every slice that views the stored element,
+    /// under any name and in any caller, sees the new value. Two slices may
+    /// overlap, and nothing in Core says otherwise. Only frontends whose
+    /// language has those semantics emit it (`.zn` slices stay read-only).
+    JsStore { slice: Expr, index: Expr, value: Expr },
     If { cond: Expr, then_: Block, else_: Block },
     /// `while cond { body; step }`. `continue` jumps to `step`; `break` leaves
     /// the loop. A `for (init; cond; update)` loop lowers to this form.
@@ -268,6 +290,9 @@ pub enum Intrinsic {
     JsToInt32,
     /// `(f64) -> u32`. ECMAScript ToUint32.
     JsToUint32,
+    /// `(f64 | int) -> u8`. ECMAScript ToUint8: truncate toward zero, then
+    /// modulo 256; NaN and the infinities give 0.
+    JsToUint8,
     /// `(int, int) -> int`. Two's complement wrapping arithmetic.
     WrappingAdd,
     WrappingSub,
@@ -315,6 +340,7 @@ impl Intrinsic {
             Intrinsic::JsToNumber => "js_to_number",
             Intrinsic::JsToInt32 => "js_to_int32",
             Intrinsic::JsToUint32 => "js_to_uint32",
+            Intrinsic::JsToUint8 => "js_to_uint8",
             Intrinsic::WrappingAdd => "wrapping_add",
             Intrinsic::WrappingSub => "wrapping_sub",
             Intrinsic::WrappingMul => "wrapping_mul",
@@ -460,6 +486,11 @@ pub fn walk_stmt_exprs<'a>(s: &'a Stmt, f: &mut dyn FnMut(&'a Expr)) {
         | StmtKind::Assign { value: e, .. }
         | StmtKind::AssignField { value: e, .. }
         | StmtKind::Expr(e) => walk_expr(e, f),
+        StmtKind::JsStore { slice, index, value } => {
+            walk_expr(slice, f);
+            walk_expr(index, f);
+            walk_expr(value, f);
+        }
         StmtKind::Return(Some(e)) => walk_expr(e, f),
         StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
         StmtKind::If { cond, then_, else_ } => {
@@ -560,6 +591,151 @@ pub fn loop_free(m: &Module) -> Vec<bool> {
         }
         if !changed {
             return ok;
+        }
+    }
+}
+
+/// The functions each function calls (not in clauses).
+fn callee_lists(m: &Module) -> Vec<Vec<usize>> {
+    m.functions
+        .iter()
+        .map(|f| {
+            let mut out = vec![];
+            walk_block_exprs(&f.body, &mut |e| {
+                if let ExprKind::Call(g, _) = e.kind {
+                    out.push(g as usize);
+                }
+            });
+            out
+        })
+        .collect()
+}
+
+/// `direct`, closed over calls: also the functions that reach one.
+fn close_over_calls(m: &Module, mut direct: Vec<bool>) -> Vec<bool> {
+    let calls = callee_lists(m);
+    loop {
+        let mut changed = false;
+        for i in 0..direct.len() {
+            if !direct[i] && calls[i].iter().any(|&g| direct[g]) {
+                direct[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return direct;
+        }
+    }
+}
+
+/// Functions whose call can execute a `JsStore`, their own or a callee's,
+/// whatever it stores into.
+pub fn stores(m: &Module) -> Vec<bool> {
+    let direct = m
+        .functions
+        .iter()
+        .map(|f| {
+            let mut s = false;
+            walk_block_stmts(&f.body, &mut |x| s |= matches!(x.kind, StmtKind::JsStore { .. }));
+            s
+        })
+        .collect();
+    close_over_calls(m, direct)
+}
+
+/// Functions whose call can store into a slice or copy one into a new
+/// buffer: everything that changes which bytes memory holds.
+pub fn touches_memory(m: &Module) -> Vec<bool> {
+    let mut direct = stores(m);
+    for (f, d) in m.functions.iter().zip(&mut direct) {
+        walk_block_exprs(&f.body, &mut |e| *d |= matches!(e.kind, ExprKind::Intrinsic(Intrinsic::SliceToVec, _)));
+    }
+    close_over_calls(m, direct)
+}
+
+/// Whether a value of type `t` can hold a view of memory.
+fn holds_view(m: &Module, t: &Ty) -> bool {
+    match t {
+        Ty::Slice(_) | Ty::Vec(_) => true,
+        Ty::Option(t) => holds_view(m, t),
+        Ty::Struct(id) => m.structs.get(*id as usize).is_some_and(|s| s.fields.iter().any(|(_, t)| holds_view(m, t))),
+        _ => false,
+    }
+}
+
+/// The parameters (by index) of `f` whose memory each local may view, over
+/// every assignment in the function (flow-insensitive), so an
+/// over-approximation. A parameter that was itself passed an overlapping
+/// view is not known here.
+pub fn view_roots(m: &Module, f: &Function) -> Vec<std::collections::BTreeSet<usize>> {
+    let mut roots = vec![std::collections::BTreeSet::new(); f.locals.len()];
+    for (i, &p) in f.params.iter().enumerate() {
+        roots[p as usize].insert(i);
+    }
+    loop {
+        let before = roots.clone();
+        walk_block_stmts(&f.body, &mut |s| {
+            if let StmtKind::Let { var, init: e } | StmtKind::Assign { var, value: e } | StmtKind::AssignField { var, value: e, .. } = &s.kind {
+                let r = expr_roots(m, e, &roots);
+                roots[*var as usize].extend(r);
+            }
+        });
+        walk_block_exprs(&f.body, &mut |x| {
+            if let ExprKind::Let(var, e, _) = &x.kind {
+                let r = expr_roots(m, e, &roots);
+                roots[*var as usize].extend(r);
+            }
+        });
+        if roots == before {
+            return roots;
+        }
+    }
+}
+
+/// The parameters whose memory the value of `e` may view, given the
+/// locals' (`view_roots`).
+pub fn expr_roots(m: &Module, e: &Expr, roots: &[std::collections::BTreeSet<usize>]) -> std::collections::BTreeSet<usize> {
+    if !holds_view(m, &e.ty) {
+        return Default::default();
+    }
+    match &e.kind {
+        ExprKind::Var(v) | ExprKind::Old(v) => roots[*v as usize].clone(),
+        // A copy: new memory.
+        ExprKind::Intrinsic(Intrinsic::SliceToVec, _) => Default::default(),
+        ExprKind::Let(_, _, b) => expr_roots(m, b, roots),
+        // Anything else that holds a view got it from its operands (for a
+        // call, from its arguments).
+        _ => e.children().into_iter().flat_map(|c| expr_roots(m, c, roots)).collect(),
+    }
+}
+
+/// For each function, the parameters (by index) whose memory a call may
+/// write, directly or through callees.
+pub fn written_params(m: &Module) -> Vec<std::collections::BTreeSet<usize>> {
+    let roots: Vec<_> = m.functions.iter().map(|f| view_roots(m, f)).collect();
+    let mut out = vec![std::collections::BTreeSet::new(); m.functions.len()];
+    loop {
+        let before = out.clone();
+        for (i, f) in m.functions.iter().enumerate() {
+            let mut add = std::collections::BTreeSet::new();
+            walk_block_stmts(&f.body, &mut |s| {
+                if let StmtKind::JsStore { slice, .. } = &s.kind {
+                    add.extend(expr_roots(m, slice, &roots[i]));
+                }
+            });
+            walk_block_exprs(&f.body, &mut |e| {
+                if let ExprKind::Call(g, args) = &e.kind {
+                    for &j in &before[*g as usize] {
+                        if let Some(a) = args.get(j) {
+                            add.extend(expr_roots(m, a, &roots[i]));
+                        }
+                    }
+                }
+            });
+            out[i].extend(add);
+        }
+        if out == before {
+            return out;
         }
     }
 }

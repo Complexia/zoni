@@ -72,6 +72,13 @@ function parseArg(a, t) {
   return Number(a);
 }
 
+// What the call left in its byte arrays, where that changed: a wrong write
+// is then a mismatch. Same text as `display_writes` in the interpreter.
+function writes(before, after) {
+  const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  return after.map((a, i) => (a instanceof Uint8Array && hex(a) !== hex(before[i]) ? ` [arg ${i + 1} = hex:${hex(a)}]` : "")).join("");
+}
+
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 for await (const line of rl) {
   if (!line) continue;
@@ -80,8 +87,10 @@ for await (const line of rl) {
   const ts = decl?.params ?? [];
   let out;
   try {
-    const v = mod[fn](...args.map((a, i) => parseArg(a, ts[i])));
-    out = !decl ? "type mismatch: no declaration" : hasType(v, decl.ret) ? String(v) : `type mismatch: declared ${decl.ret}, got ${describe(v)} ${String(v)}`;
+    const vals = args.map((a, i) => parseArg(a, ts[i]));
+    const before = vals.map((v) => (v instanceof Uint8Array ? v.slice() : v));
+    const v = mod[fn](...vals);
+    out = !decl ? "type mismatch: no declaration" : hasType(v, decl.ret) ? String(v) + writes(before, vals) : `type mismatch: declared ${decl.ret}, got ${describe(v)} ${String(v)}`;
   } catch (e) {
     if (e?.code === "ZONI_TRAP") out = `trap: ${e.message.replace(/^zoni trap: /, "")}`;
     else if (e?.code === "ZONI_ARG") out = `argument error: ${e.message}`;

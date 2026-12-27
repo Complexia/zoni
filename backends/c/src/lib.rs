@@ -328,6 +328,20 @@ impl<'m> Emitter<'m> {
                 }
                 format!("{ind}{lhs} = {e};\n")
             }
+            StmtKind::JsStore { slice, index, value } => {
+                let s = self.expr(slice)?;
+                let (it, i) = (self.ty(&index.ty)?, self.expr(index)?);
+                let v = self.expr(value)?;
+                let (a, b, c) = (self.fresh(), self.fresh(), self.fresh());
+                // The compiler sees every store as one that may change any
+                // byte (`uint8_t`, no `restrict`), as overlapping arrays need.
+                let at = match &index.ty {
+                    Ty::F64 => format!("size_t k; if (zn_js_index_ok({b}, {a}.len, &k)) ((uint8_t *){a}.ptr)[k] = {c};"),
+                    Ty::Int(t) if t.signed() => format!("if ({b} >= 0 && (uint64_t){b} < {a}.len) ((uint8_t *){a}.ptr)[{b}] = {c};"),
+                    _ => format!("if ({b} < {a}.len) ((uint8_t *){a}.ptr)[{b}] = {c};"),
+                };
+                format!("{ind}{{ zn_slice_u8 {a} = {s}; {it} {b} = {i}; uint8_t {c} = {v}; {at} }}\n")
+            }
             StmtKind::If { cond, then_, else_ } => {
                 let c = self.expr(cond)?;
                 let t = self.block(then_, d + 1)?;
@@ -588,6 +602,9 @@ impl<'m> Emitter<'m> {
             JsToNumber => self.ordered(&refs, |n| format!("{0}.some ? (double){0}.val : (double)NAN", n[0]))?,
             JsToInt32 => format!("zn_js_to_int32({})", self.expr(&args[0])?),
             JsToUint32 => format!("zn_js_to_uint32({})", self.expr(&args[0])?),
+            // Of an integer: C's conversion to an unsigned type is modulo 2^8.
+            JsToUint8 if args[0].ty == Ty::F64 => format!("((uint8_t)zn_js_to_uint32({}))", self.expr(&args[0])?),
+            JsToUint8 => format!("((uint8_t)({}))", self.expr(&args[0])?),
             WrappingAdd | WrappingSub | WrappingMul => {
                 let o = match k {
                     WrappingAdd => "+",
@@ -637,11 +654,14 @@ impl<'m> Emitter<'m> {
     fn entry(&mut self) -> Result<String, Unsupported> {
         let mut d = String::new();
         d.push_str("static int zn_dispatch(const char *fn, int argc, char **argv, char *out) {\n");
-        for f in &self.m.functions {
+        let stores = stores(self.m);
+        for (fid, f) in self.m.functions.iter().enumerate() {
             if !f.exported {
                 continue;
             }
             let mut ok = true;
+            // What the call left in its byte arrays, if it may write.
+            let mut writes = String::new();
             let mut parse = String::new();
             let mut args = vec![];
             let mut frees = String::new();
@@ -666,6 +686,11 @@ impl<'m> Emitter<'m> {
                     Ty::Slice(e) if **e == Ty::Int(IntTy::U8) => {
                         writeln!(parse, "    zn_slice_u8 {a}; if (!zn_parse_bytes(argv[{i}], &{a})) return 2;").unwrap();
                         writeln!(frees, "    free((void *){a}.ptr);").unwrap();
+                        if stores[fid] {
+                            writeln!(parse, "    zn_slice_u8 {a}_was = zn_bytes_copy({a});").unwrap();
+                            writeln!(writes, "    zn_note_write({}, {a}_was, {a});", i + 1).unwrap();
+                            writeln!(frees, "    free((void *){a}_was.ptr);").unwrap();
+                        }
                     }
                     _ => ok = false,
                 }
@@ -682,10 +707,12 @@ impl<'m> Emitter<'m> {
             writeln!(d, "    if (setjmp(zn_trap_env)) {{ snprintf(out, 128, \"trap: %s\", zn_trap_kind);\n{frees}      return 3; }}").unwrap();
             writeln!(d, "    {rt} r = zf_{}({});", cname(&f.name), args.join(", ")).unwrap();
             d.push_str(&show);
+            d.push_str(&writes);
             d.push_str(&frees);
             d.push_str("    return 0;\n  }\n");
         }
         d.push_str("  return 1;\n}\n\n");
+        d.insert_str(0, WRITES);
         d.push_str(MAIN);
         Ok(d)
     }
@@ -717,13 +744,41 @@ fn display(t: &Ty, v: &str) -> Option<String> {
     })
 }
 
+/// The writes a call made to its byte arrays, as `zoni_interp::display_writes`
+/// shows them after the result: ` [arg 1 = hex:00ff]`.
+const WRITES: &str = r#"static char *zn_writes;
+static zn_slice_u8 zn_bytes_copy(zn_slice_u8 s) {
+  uint8_t *p = malloc(s.len + 1);
+  if (!p) { fputs("zoni: out of memory\n", stderr); exit(70); }
+  if (s.len) memcpy(p, s.ptr, s.len);
+  return (zn_slice_u8){ p, s.len };
+}
+static void zn_note_write(int arg, zn_slice_u8 was, zn_slice_u8 is) {
+  if (!is.len || memcmp(was.ptr, is.ptr, is.len) == 0) return;
+  size_t n = zn_writes ? strlen(zn_writes) : 0;
+  char *w = realloc(zn_writes, n + 2 * is.len + 32);
+  if (!w) { fputs("zoni: out of memory\n", stderr); exit(70); }
+  zn_writes = w;
+  w += n;
+  w += sprintf(w, " [arg %d = hex:", arg);
+  for (size_t i = 0; i < is.len; i++) w += sprintf(w, "%02x", is.ptr[i]);
+  strcpy(w, "]");
+}
+static void zn_print_result(const char *out) {
+  fputs(out, stdout);
+  if (zn_writes) { fputs(zn_writes, stdout); free(zn_writes); zn_writes = NULL; }
+  putchar('\n');
+}
+
+"#;
+
 const MAIN: &str = r#"int main(int argc, char **argv) {
   static char out[512];
   if (argc >= 2) {
     int rc = zn_dispatch(argv[1], argc - 2, argv + 2, out);
     if (rc == 1) { fprintf(stderr, "zoni: no exported native function `%s`\n", argv[1]); return 2; }
     if (rc == 2) { fprintf(stderr, "zoni: bad arguments for `%s`\n", argv[1]); return 2; }
-    puts(out);
+    zn_print_result(out);
     if (getenv("ZONI_STATS")) fprintf(stderr, "allocations: %llu\n", zn_allocations);
     return rc == 3 ? 3 : 0;
   }
@@ -746,7 +801,7 @@ const MAIN: &str = r#"int main(int argc, char **argv) {
     int rc = zn_dispatch(fields[0], k - 1, fields + 1, out);
     if (rc == 1) printf("error: no function %s\n", fields[0]);
     else if (rc == 2) printf("error: bad arguments\n");
-    else puts(out);
+    else zn_print_result(out);
   }
   return 0;
 }

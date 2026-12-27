@@ -26,13 +26,22 @@ function parseArg(a) {
   return Number(a);
 }
 
+// What the call left in its byte arrays, where that changed: a wrong write
+// is then a mismatch. Same text as `display_writes` in the interpreter.
+function writes(before, after) {
+  const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  return after.map((a, i) => (a instanceof Uint8Array && hex(a) !== hex(before[i]) ? ` [arg ${i + 1} = hex:${hex(a)}]` : "")).join("");
+}
+
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 for await (const line of rl) {
   if (!line) continue;
   const [fn, ...args] = line.split("\t");
   let out;
   try {
-    out = String(mod[fn](...args.map(parseArg)));
+    const vals = args.map(parseArg);
+    const before = vals.map((v) => (v instanceof Uint8Array ? v.slice() : v));
+    out = String(mod[fn](...vals)) + writes(before, vals);
   } catch (e) {
     out = `throw: ${e?.name ?? e}`;
   }

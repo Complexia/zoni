@@ -24,6 +24,14 @@
 //!
 //! The encoding is sound with respect to the reference interpreter for the
 //! supported fragment (integers, bools, structs, options, byte slices).
+//! In a function that can store into a byte array (`zoni_core::ir::stores`),
+//! memory is one array of bytes indexed by address, held like a local
+//! (`Cx::memory`), and a byte slice is an address and a length (`MEM`). A
+//! parameter's address is an unconstrained integer, so two parameters may
+//! overlap in any way, and a store through one slice is seen by every slice
+//! that covers the element. Loops havoc memory if they can change it, and so
+//! do modular calls. A copy (`slice()`) gets memory apart from the parameters
+//! and earlier copies (`Cx::copy`). Every other function keeps one array per slice.
 //! `f64` is encoded exactly in Z3's FloatingPoint theory (`fp.rs`), with
 //! JavaScript's number conversions. Slices of non-integers are unsupported.
 
@@ -238,7 +246,7 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
     let mut proof = FnProof { name: f.name.clone(), span: f.span, unsupported: None, vacuous: false, obligations: vec![], assumed: vec![] };
     let sccs = zoni_core::ir::call_sccs(m).0;
     let loop_free = zoni_core::ir::loop_free(m);
-    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new(), float_exact: false, sccs, loop_free, contract_depth: 0, returned: "true".into(), return_conds: Default::default() };
+    let mut cx = Cx { m, s: String::new(), n: 0, obs: vec![], unsupported: None, inline_depth: opts.inline_depth, assumed: BTreeSet::new(), stack: vec![fid], bvs: HashMap::new(), float_exact: false, sccs, loop_free, mem: zoni_core::ir::stores(m)[fid as usize], touches: zoni_core::ir::touches_memory(m), contract_depth: 0, returned: "true".into(), return_conds: Default::default(), copies: vec![], regions: vec![] };
     // Parameters.
     let mut env: Env = vec![None; f.locals.len()];
     let mut param_vals = vec![];
@@ -247,6 +255,17 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
         let v = cx.fresh(&t, &f.locals[p as usize].name);
         env[p as usize] = Some(v.clone());
         param_vals.push(v);
+    }
+    let memory = cx.mem.then(|| cx.fresh_memory());
+    if cx.mem {
+        env.push(memory.clone());
+        for v in &param_vals {
+            if let SVal::Slice { arr, off, len } = v {
+                if arr == MEM {
+                    cx.regions.push((off.clone(), len.clone()));
+                }
+            }
+        }
     }
     let entry = env.clone();
     let mut frame = Frame { f, env, entry: entry.clone(), result: None, via: None, ret_ty: f.ret.clone() };
@@ -397,21 +416,22 @@ pub fn prove_function(m: &Module, fid: FnId, opts: &Options) -> FnProof {
                 let show = |a: &Vec<zoni_interp::Value>| -> Vec<String> {
                     a.iter()
                         .zip(&f.params)
-                        .map(|(v, &p)| format!("{} = {}", f.locals[p as usize].name, show_typed(m, &f.locals[p as usize].ty, v)))
+                        .enumerate()
+                        .map(|(i, (v, &p))| format!("{} = {}{}", f.locals[p as usize].name, show_typed(m, &f.locals[p as usize].ty, v), shared_with(f, a, i)))
                         .collect()
                 };
                 if !minimized {
                     z.send("(pop 1)");
                     z.check();
                 }
-                let mut args = model_args(&mut z, m, f, &param_vals);
+                let mut args = model_args(&mut z, m, f, &param_vals, &memory);
                 let mut replayed = args.as_ref().and_then(|a| replay(m, fid, a.clone()));
                 if minimized {
                     z.send("(pop 1)");
                     if replayed.is_none() {
                         // The small model may miss the failure; try the original.
                         z.check();
-                        if let Some(a) = model_args(&mut z, m, f, &param_vals) {
+                        if let Some(a) = model_args(&mut z, m, f, &param_vals, &memory) {
                             if let Some(r) = replay(m, fid, a.clone()) {
                                 args = Some(a);
                                 replayed = Some(r);
@@ -664,7 +684,15 @@ fn ite(c: &str, a: &SVal, b: &SVal) -> SVal {
             SVal::Opt(if sx == sy { sx.clone() } else { format!("(ite {c} {sx} {sy})") }, Box::new(ite(c, vx, vy)))
         }
         (SVal::Slice { arr: a1, off: o1, len: l1 }, SVal::Slice { arr: a2, off: o2, len: l2 }) => SVal::Slice {
-            arr: if a1 == a2 { a1.clone() } else { format!("(ite {c} {a1} {a2})") },
+            arr: if a1 == a2 {
+                a1.clone()
+            } else {
+                // In one function, byte slices are all in memory or none is.
+                if a1 == MEM || a2 == MEM {
+                    shape_error();
+                }
+                format!("(ite {c} {a1} {a2})")
+            },
             off: if o1 == o2 { o1.clone() } else { format!("(ite {c} {o1} {o2})") },
             len: if l1 == l2 { l1.clone() } else { format!("(ite {c} {l1} {l2})") },
         },
@@ -744,7 +772,19 @@ const MAX_SLICE: i128 = (1i128 << 53) - 1;
 
 // ------------------------------------------------------------------ execution
 
+/// The values of a function's locals. While memory is modelled (`Cx::mem`),
+/// one more follows: the bytes memory holds (`Cx::memory`), which merges at
+/// joins and is havocked and restored like any local.
 type Env = Vec<Option<SVal>>;
+
+/// The `arr` of a byte slice that lives in memory: its elements are read
+/// from `Cx::memory` at the time of the read. Never part of a term.
+const MEM: &str = "@mem";
+
+/// Memory's contents as an environment entry.
+fn mem_val(term: String) -> SVal {
+    SVal::Slice { arr: term, off: "0".into(), len: "0".into() }
+}
 
 #[derive(Clone)]
 struct St {
@@ -790,6 +830,12 @@ struct Cx<'m> {
     sccs: Vec<usize>,
     /// `zoni_core::ir::loop_free`: calls that always return or trap.
     loop_free: Vec<bool>,
+    /// The function under proof can store into memory (itself or through
+    /// calls), so byte slices are views of it.
+    mem: bool,
+    /// `zoni_core::ir::touches_memory`: calls after which memory may hold
+    /// other bytes.
+    touches: Vec<bool>,
     /// Above zero while a contract clause, invariant or measure is
     /// evaluated. Those are never executed, so a call in one cannot assume
     /// the callee's `ensures`: for a callee that never returns (or always
@@ -813,6 +859,20 @@ struct Cx<'m> {
     /// The symbols that name inlined calls' return conditions. A proof is
     /// tried without their definitions first (`prove_function`).
     return_conds: std::collections::HashSet<String>,
+    /// The copies made in memory so far (`Cx::copy`), and the address and
+    /// length of every region known to exist: the parameters' and theirs.
+    copies: Vec<MemCopy>,
+    regions: Vec<(String, String)>,
+}
+
+/// `after` is `before` with the `len` bytes at `from` copied to `at`.
+#[derive(Clone)]
+struct MemCopy {
+    before: String,
+    after: String,
+    from: String,
+    at: String,
+    len: String,
 }
 
 /// A termination measure as the prover reads it: one value per clause, an
@@ -902,6 +962,7 @@ impl<'m> Cx<'m> {
     fn measure(&mut self, fr: &mut Frame, dec: &[Expr], reach: &str) -> Measure {
         let mut vals = vec![];
         let mut exact = vec![];
+        let memory = self.memory(fr);
         for d in dec {
             let before = self.obs.len();
             self.contract_depth += 1;
@@ -922,7 +983,115 @@ impl<'m> Cx<'m> {
             };
             vals.push(v);
         }
+        self.set_memory(fr, memory);
         Measure { vals, exact: and_all(exact) }
+    }
+
+    /// Memory's contents at this point, if it is modelled.
+    fn memory(&self, fr: &Frame) -> Option<SVal> {
+        if self.mem { fr.env.last().cloned().flatten() } else { None }
+    }
+
+    fn set_memory(&self, fr: &mut Frame, m: Option<SVal>) {
+        if self.mem {
+            *fr.env.last_mut().expect("memory entry") = m;
+        }
+    }
+
+    /// Memory about which nothing is known.
+    fn fresh_memory(&mut self) -> SVal {
+        mem_val(self.sym("(Array Int Int)", "memory"))
+    }
+
+    /// The array a slice's elements are read from now.
+    fn contents(&self, fr: &Frame, arr: &str) -> String {
+        if arr != MEM {
+            return arr.to_string();
+        }
+        match self.memory(fr) {
+            Some(SVal::Slice { arr, .. }) => arr,
+            _ => {
+                shape_error();
+                "((as const (Array Int Int)) 0)".into()
+            }
+        }
+    }
+
+    /// Whether a byte slice or vector is modelled as a view of memory.
+    fn in_memory(&self, elem: &Ty) -> bool {
+        self.mem && *elem == Ty::Int(IntTy::U8)
+    }
+
+    /// `slice[index] = value` where `ok` holds, at index `k`.
+    fn store(&mut self, fr: &mut Frame, s: &SVal, ok: &str, k: &str, v: &str) {
+        let SVal::Slice { arr, off, .. } = s else {
+            shape_error();
+            return;
+        };
+        let Some(SVal::Slice { arr: now, .. }) = self.memory(fr).filter(|_| arr == MEM) else {
+            shape_error();
+            return;
+        };
+        let t = format!("(ite {ok} (store {now} (+ {off} {k}) {v}) {now})");
+        let m = self.define("(Array Int Int)", &t, "memory");
+        self.set_memory(fr, Some(mem_val(m)));
+    }
+
+    /// A copy of byte slice `s`, in memory of its own: above every region
+    /// in `regions`, as if memory were handed out upwards from the
+    /// parameters. (Addresses cannot be observed, so any order that keeps
+    /// new memory apart from what exists will do; a slice whose address is
+    /// not in `regions`, as one a loop havocked, is just not known to be
+    /// apart.) What memory holds afterwards is stated where it is read
+    /// (`read`), not with a quantifier or a `lambda`, which make Z3 give up
+    /// on satisfiable queries.
+    fn copy(&mut self, fr: &mut Frame, s: &SVal) -> SVal {
+        let (SVal::Slice { arr, off, len }, Some(SVal::Slice { arr: before, .. })) = (s, self.memory(fr)) else {
+            shape_error();
+            return s.clone();
+        };
+        if arr != MEM {
+            shape_error();
+        }
+        let from = self.define("Int", off, "copied.at");
+        let len = self.define("Int", len, "copy.length");
+        let at = self.sym("Int", "copy.at");
+        for (o, l) in self.regions.clone() {
+            self.assert(&format!("(<= (+ {o} {l}) {at})"));
+        }
+        self.regions.push((at.clone(), len.clone()));
+        let SVal::Slice { arr: after, .. } = self.fresh_memory() else { unreachable!("memory is a slice") };
+        self.copies.push(MemCopy { before, after: after.clone(), from, at: at.clone(), len: len.clone() });
+        self.set_memory(fr, Some(mem_val(after)));
+        SVal::Slice { arr: MEM.into(), off: at, len }
+    }
+
+    /// The element of `arr` at `at`. For memory, also states what each copy
+    /// made so far left at that address: the copied byte within the copy,
+    /// and what was there before outside it. Those are instances of the
+    /// copy's definition, so they hold wherever they are stated.
+    fn read(&mut self, fr: &Frame, arr: &str, at: &str) -> String {
+        let now = self.contents(fr, arr);
+        if arr == MEM && !self.copies.is_empty() {
+            let at = self.define("Int", at, "at");
+            // The addresses whose bytes matter, latest copy first: a byte
+            // of a copy leads to the byte it was copied from.
+            let mut addrs = vec![at.clone()];
+            for i in (0..self.copies.len()).rev() {
+                let MemCopy { before, after, from, at: to, len } = self.copies[i].clone();
+                for k in 0..addrs.len() {
+                    let x = addrs[k].clone();
+                    let source = self.define("Int", &format!("(+ {from} (- {x} {to}))"), "source");
+                    self.assert(&format!("(= (select {after} {x}) (ite (and (<= {to} {x}) (< {x} (+ {to} {len}))) (select {before} {source}) (select {before} {x})))"));
+                    // Beyond a few copies of copies, less is known.
+                    if addrs.len() < 8 {
+                        addrs.push(source);
+                    }
+                }
+            }
+            return format!("(select {now} {at})");
+        }
+        format!("(select {now} {at})")
     }
 
     fn unsupported(&mut self, why: impl Into<String>) {
@@ -1056,10 +1225,15 @@ impl<'m> Cx<'m> {
                 if !matches!(**e, Ty::Int(_)) {
                     self.unsupported(format!("slices of {e} are not supported by the prover yet"));
                 }
-                let arr = self.sym("(Array Int Int)", hint);
+                let (arr, off) = if self.in_memory(e) {
+                    // Anywhere, so possibly overlapping any other slice.
+                    (MEM.to_string(), self.sym("Int", &format!("{hint}.at")))
+                } else {
+                    (self.sym("(Array Int Int)", hint), "0".to_string())
+                };
                 let len = self.sym("Int", &format!("{hint}.len"));
                 self.assert(&format!("(and (<= 0 {len}) (<= {len} {MAX_SLICE}))"));
-                SVal::Slice { arr, off: "0".into(), len }
+                SVal::Slice { arr, off, len }
             }
         }
     }
@@ -1072,6 +1246,7 @@ impl<'m> Cx<'m> {
             Ty::F64 => num_lit(0),
             Ty::Struct(id) => SVal::Struct(self.m.structs[*id as usize].fields.iter().map(|(_, ft)| self.default(ft)).collect()),
             Ty::Option(inner) => SVal::Opt("false".into(), Box::new(self.default(inner))),
+            Ty::Slice(e) | Ty::Vec(e) if self.in_memory(e) => SVal::Slice { arr: MEM.into(), off: "0".into(), len: "0".into() },
             Ty::Slice(_) | Ty::Vec(_) => SVal::Slice { arr: "((as const (Array Int Int)) 0)".into(), off: "0".into(), len: "0".into() },
         }
     }
@@ -1171,6 +1346,27 @@ impl<'m> Cx<'m> {
                 let reach = self.take_returned(&reach);
                 out.normal = Some(St { reach, env: fr.env.clone() });
             }
+            StmtKind::JsStore { slice, index, value } => {
+                let s = self.expr(fr, slice, &reach);
+                let i = self.expr(fr, index, &reach);
+                let v = self.expr(fr, value, &reach).int();
+                let SVal::Slice { len, .. } = &s else {
+                    shape_error();
+                    return out;
+                };
+                let (ok, k) = match &i {
+                    SVal::Int(i) => (format!("(and (<= 0 {i}) (< {i} {len}))"), i.clone()),
+                    i => self.js_index(i, len),
+                };
+                // Memory holds bytes: a read of it asserts so. A value that
+                // is not one (a cast that failed: its own obligation, and
+                // not reached at run time) must not make that assertion
+                // false, or it would prove the obligation.
+                let v = format!("(mod {v} 256)");
+                self.store(fr, &s, &ok, &k, &v);
+                let reach = self.take_returned(&reach);
+                out.normal = Some(St { reach, env: fr.env.clone() });
+            }
             StmtKind::Expr(e) => {
                 self.expr(fr, e, &reach);
                 let reach = self.take_returned(&reach);
@@ -1233,6 +1429,10 @@ impl<'m> Cx<'m> {
                         continue;
                     }
                     fr.env[*v as usize] = Some(self.fresh(&t, &name));
+                }
+                if self.mem && (self.block_touches(body) || self.block_touches(step) || self.expr_touches(cond)) {
+                    let m = self.fresh_memory();
+                    self.set_memory(fr, Some(m));
                 }
                 let mut head = reach.clone();
                 for i in inv {
@@ -1299,6 +1499,40 @@ impl<'m> Cx<'m> {
         out
     }
 
+    /// Whether running `b` may change memory (`touches_memory`).
+    fn block_touches(&self, b: &Block) -> bool {
+        let mut t = false;
+        walk_block_stmts(b, &mut |s| t |= matches!(s.kind, StmtKind::JsStore { .. }));
+        walk_block_exprs(b, &mut |e| t |= self.node_touches(e));
+        t
+    }
+
+    fn expr_touches(&self, e: &Expr) -> bool {
+        let mut t = false;
+        walk_expr(e, &mut |x| t |= self.node_touches(x));
+        t
+    }
+
+    fn node_touches(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Call(g, _) => self.touches[*g as usize],
+            ExprKind::Intrinsic(Intrinsic::SliceToVec, _) => true,
+            _ => false,
+        }
+    }
+
+    /// `JsIndex`'s test for a `number` index: whether it names an element
+    /// of a slice of length `len`, and which.
+    fn js_index(&mut self, i: &SVal, len: &str) -> (String, String) {
+        match i {
+            SVal::Num { nan, int, .. } => (format!("(and {} (<= 0 {int}) (< {int} {len}))", not(nan)), int.clone()),
+            v => {
+                let x = self.define(fp::SORT, &v.f64(), "idx");
+                fp::index(&x, len)
+            }
+        }
+    }
+
     // ---- contract expressions: mathematical integers, no obligations
 
     /// Evaluate a contract clause under `reach`. With `check`, everything
@@ -1310,7 +1544,11 @@ impl<'m> Cx<'m> {
     fn contract_expr(&mut self, fr: &mut Frame, e: &Expr, reach: &str, check: bool) -> SVal {
         let before = self.obs.len();
         self.contract_depth += 1;
+        // A clause changes no memory the program sees (Core rejects one that
+        // calls a function that stores); a copy made in it is gone after it.
+        let memory = self.memory(fr);
         let v = self.expr_m(fr, e, reach, true);
+        self.set_memory(fr, memory);
         self.contract_depth -= 1;
         if check {
             for o in &mut self.obs[before..] {
@@ -1392,6 +1630,10 @@ impl<'m> Cx<'m> {
             ExprKind::Call(fid, args) => {
                 let vals: Vec<SVal> = args.iter().map(|a| self.expr_m(fr, a, reach, math)).collect();
                 let (r, finals) = self.call(fr, *fid, vals, sp, reach);
+                if self.mem {
+                    // What memory holds after the call follows the parameters.
+                    self.set_memory(fr, finals.get(args.len()).cloned());
+                }
                 // Write back in-out arguments.
                 let callee = &self.m.functions[*fid as usize];
                 for (i, a) in args.iter().enumerate() {
@@ -1411,6 +1653,10 @@ impl<'m> Cx<'m> {
                     SVal::Int("0".into())
                 }
             },
+            ExprKind::Intrinsic(Intrinsic::SliceToVec, args) if matches!(&args[0].ty, Ty::Slice(t) if self.in_memory(t)) => {
+                let s = self.expr_m(fr, &args[0], reach, math);
+                self.copy(fr, &s)
+            }
             ExprKind::Index(a, i) | ExprKind::Get(a, i) => {
                 let s = self.expr_m(fr, a, reach, math);
                 let i = self.expr_m(fr, i, reach, math).int();
@@ -1424,7 +1670,8 @@ impl<'m> Cx<'m> {
                     t => t.clone(),
                 };
                 let r = self.sym("Int", "elem");
-                self.assert(&format!("(= {r} (select {arr} (+ {off} {i})))"));
+                let x = self.read(fr, &arr, &format!("(+ {off} {i})"));
+                self.assert(&format!("(= {r} {x})"));
                 if let Ty::Int(it) = elem_ty {
                     self.assert(&in_range(it, &r));
                 }
@@ -1697,16 +1944,11 @@ impl<'m> Cx<'m> {
                     shape_error();
                     return self.default(ty);
                 };
-                let (ok, k) = match &vals[1] {
-                    SVal::Num { nan, int, .. } => (format!("(and {} (<= 0 {int}) (< {int} {len}))", not(nan)), int.clone()),
-                    v => {
-                        let x = self.define(fp::SORT, &v.f64(), "idx");
-                        fp::index(&x, len)
-                    }
-                };
+                let (ok, k) = self.js_index(&vals[1], len);
                 let ok = self.define("Bool", &ok, "inb");
                 let r = self.sym("Int", "elem");
-                self.assert(&format!("(= {r} (select {arr} (+ {off} {k})))"));
+                let x = self.read(fr, arr, &format!("(+ {off} {k})"));
+                self.assert(&format!("(= {r} {x})"));
                 if let Ty::Option(t) = ty {
                     if let Ty::Int(it) = **t {
                         self.assert(&in_range(it, &r));
@@ -1722,6 +1964,15 @@ impl<'m> Cx<'m> {
                 _ => {
                     shape_error();
                     SVal::F64(fp::nan())
+                }
+            },
+            JsToUint8 => match &vals[0] {
+                SVal::Int(x) => SVal::Int(format!("(mod {x} 256)")),
+                SVal::Num { nan, int, .. } if nan == "false" => SVal::Int(format!("(mod {int} 256)")),
+                SVal::Num { nan, int, .. } => SVal::Int(format!("(ite {nan} 0 (mod {int} 256))")),
+                v => {
+                    let x = self.define(fp::SORT, &v.f64(), "num");
+                    SVal::Int(format!("(mod {} 256)", fp::to_uint32(&x)))
                 }
             },
             JsToInt32 | JsToUint32 if matches!(vals[0], SVal::Num { .. }) => {
@@ -1814,6 +2065,7 @@ impl<'m> Cx<'m> {
             self.ob(fr, ObKind::Opaque(g.name.clone()), sp, reach, "false".into());
             let result = self.fresh_with(&g.ret, &format!("{}.opaque", g.name), false);
             let mut finals = args.clone();
+            finals.extend(self.memory(fr));
             for (i, &p) in g.params.iter().enumerate() {
                 if g.mode(i) == ParamMode::InOut {
                     finals[i] = self.fresh_with(&g.locals[p as usize].ty.clone(), &g.locals[p as usize].name, false);
@@ -1870,6 +2122,9 @@ impl<'m> Cx<'m> {
         for (i, &p) in g.params.iter().enumerate() {
             genv[p as usize] = args.get(i).cloned();
         }
+        if self.mem {
+            genv.push(self.memory(fr));
+        }
         let recursive = self.stack.contains(&fid);
         if self.contract_depth > 0 {
             let (r, finals) = self.contract_call(fr, fid, args, genv, sp, reach, recursive);
@@ -1909,6 +2164,14 @@ impl<'m> Cx<'m> {
                     finals[i] = self.fresh(&t, &g.locals[p as usize].name);
                     gf.env[p as usize] = Some(finals[i].clone());
                 }
+            }
+            if self.mem {
+                // The callee's `ensures` speaks of memory when it returns.
+                if self.touches[fid as usize] {
+                    let m = self.fresh_memory();
+                    self.set_memory(&mut gf, Some(m));
+                }
+                finals.extend(self.memory(&gf));
             }
             gf.result = Some(result.clone());
             // The `ensures` holds only where the call returned. That is a
@@ -1973,7 +2236,9 @@ impl<'m> Cx<'m> {
             }
         }
         if rets.is_empty() {
-            return (self.default(&g.ret), args, "false".into());
+            let mut finals = args;
+            finals.extend(self.memory(fr));
+            return (self.default(&g.ret), finals, "false".into());
         }
         let cond = or_all(rets.iter().map(|(st, _)| st.reach.clone()).collect());
         // Always a symbol of its own, also for one return point whose reach
@@ -1988,12 +2253,17 @@ impl<'m> Cx<'m> {
         };
         // Merge the returns into one result and one set of finals.
         let mut result = rets[0].1.clone();
-        let mut finals: Vec<SVal> = g.params.iter().map(|&p| rets[0].0.env[p as usize].clone().unwrap_or(SVal::Unit)).collect();
+        // The parameters' final values, then (if modelled) memory's.
+        let mut outs: Vec<usize> = g.params.iter().map(|&p| p as usize).collect();
+        if self.mem {
+            outs.push(g.locals.len());
+        }
+        let mut finals: Vec<SVal> = outs.iter().map(|&p| rets[0].0.env[p].clone().unwrap_or(SVal::Unit)).collect();
         for (st, v) in rets.iter().skip(1) {
             let c = self.define("Bool", &st.reach, "ret");
             result = ite(&c, v, &result);
-            for (i, &p) in g.params.iter().enumerate() {
-                let x = st.env[p as usize].clone().unwrap_or(SVal::Unit);
+            for (i, &p) in outs.iter().enumerate() {
+                let x = st.env[p].clone().unwrap_or(SVal::Unit);
                 finals[i] = ite(&c, &x, &finals[i]);
             }
         }
@@ -2206,13 +2476,64 @@ fn pow2(y: &str, bits: u32) -> String {
 
 // ------------------------------------------------------------------ counterexamples
 
-fn model_args(z: &mut z3::Z3, m: &Module, f: &Function, params: &[SVal]) -> Option<Vec<zoni_interp::Value>> {
+fn model_args(z: &mut z3::Z3, m: &Module, f: &Function, params: &[SVal], memory: &Option<SVal>) -> Option<Vec<zoni_interp::Value>> {
+    use zoni_interp::{Buf, Value};
     let mut out = vec![];
+    // Byte slices in memory: the argument, its first address and its length.
+    let mut views: Vec<(usize, i128, i128)> = vec![];
     for (i, &p) in f.params.iter().enumerate() {
         let t = f.locals[p as usize].ty.clone();
-        out.push(model_value(z, m, &t, &params[i])?);
+        let v = match (&params[i], memory) {
+            (SVal::Slice { arr, off, len }, Some(SVal::Slice { arr: bytes, .. })) if arr == MEM => {
+                let at = z3::parse_int(z.values(std::slice::from_ref(off)).first()?)?;
+                let n = z3::parse_int(z.values(std::slice::from_ref(len)).first()?)?;
+                views.push((i, at, n));
+                SVal::Slice { arr: bytes.clone(), off: off.clone(), len: len.clone() }
+            }
+            (v, _) => v.clone(),
+        };
+        out.push(model_value(z, m, &t, &v)?);
+    }
+    // Arguments the model lets overlap are views of one buffer.
+    views.retain(|v| v.2 > 0);
+    views.sort_by_key(|v| v.1);
+    let mut k = 0;
+    while k < views.len() {
+        let lo = views[k].1;
+        let mut hi = lo + views[k].2;
+        let mut j = k + 1;
+        while j < views.len() && views[j].1 < hi {
+            hi = hi.max(views[j].1 + views[j].2);
+            j += 1;
+        }
+        if j > k + 1 {
+            let mut bytes = vec![Value::Int(0); (hi - lo) as usize];
+            for &(i, at, n) in &views[k..j] {
+                bytes[(at - lo) as usize..(at - lo + n) as usize].clone_from_slice(&out[i].elements());
+            }
+            let buf = Buf::new(bytes);
+            for &(i, at, n) in &views[k..j] {
+                out[i] = Value::Slice(buf.clone(), (at - lo) as usize, n as usize);
+            }
+        }
+        k = j;
     }
     Some(out)
+}
+
+/// For an argument that views memory an earlier one also views, which one,
+/// and where it starts relative to it.
+fn shared_with(f: &Function, args: &[zoni_interp::Value], i: usize) -> String {
+    use zoni_interp::Value::Slice;
+    let Slice(b, s, n) = &args[i] else { return String::new() };
+    for (j, a) in args[..i].iter().enumerate() {
+        if let Slice(c, t, k) = a {
+            if b.is(c) && *s < t + k && *t < s + n {
+                return format!(" (the same memory as `{}`, from its byte {})", f.locals[f.params[j] as usize].name, *s as i128 - *t as i128);
+            }
+        }
+    }
+    String::new()
 }
 
 fn model_value(z: &mut z3::Z3, m: &Module, t: &Ty, v: &SVal) -> Option<zoni_interp::Value> {
@@ -2259,7 +2580,7 @@ fn model_value(z: &mut z3::Z3, m: &Module, t: &Ty, v: &SVal) -> Option<zoni_inte
             // of that type (never as a byte unless the elements are bytes).
             let elems: Vec<Value> = vals.iter().map(|s| Value::Int(z3::parse_int(s).unwrap_or(0).clamp(it.min_value(), it.max_value()))).collect();
             let len = elems.len();
-            Value::Slice(std::rc::Rc::new(elems), 0, len)
+            Value::Slice(zoni_interp::Buf::new(elems), 0, len)
         }
         _ => return None,
     })
@@ -2326,7 +2647,7 @@ fn replay(m: &Module, fid: FnId, args: Vec<zoni_interp::Value>) -> Option<Replay
     let mut it = zoni_interp::Interpreter::new(m);
     it.check_contracts = true;
     it.fuel = 10_000_000;
-    let t = match it.call(fid, args.clone(), Span::DUMMY) {
+    let t = match it.call(fid, zoni_interp::fresh_copies(&args), Span::DUMMY) {
         Ok(_) => return None,
         Err(t) if t.kind == zoni_interp::TrapKind::FuelExhausted => return None,
         Err(t) => t,
@@ -2336,7 +2657,7 @@ fn replay(m: &Module, fid: FnId, args: Vec<zoni_interp::Value>) -> Option<Replay
         // Run again without contracts to see what the function did.
         let mut it = zoni_interp::Interpreter::new(m);
         it.fuel = 10_000_000;
-        if let Ok((v, finals)) = it.call_full(fid, args, Span::DUMMY) {
+        if let Ok((v, finals)) = it.call_full(fid, zoni_interp::fresh_copies(&args), Span::DUMMY) {
             r.at = it.stats.last_return;
             r.returned = Some(show_result(m, f, &v));
             for (i, &p) in f.params.iter().enumerate() {
@@ -2391,7 +2712,7 @@ pub fn show_typed(m: &Module, t: &Ty, v: &zoni_interp::Value) -> String {
         // Bytes print as hex; wider elements as a list of numbers.
         (Ty::Slice(e) | Ty::Vec(e), Value::Slice(b, s, l)) if **e != Ty::Int(zoni_core::IntTy::U8) => {
             let shown = (*l).min(32);
-            let items: Vec<String> = b[*s..s + shown].iter().map(|x| show_typed(m, e, x)).collect();
+            let items: Vec<String> = b.range(*s, shown).iter().map(|x| show_typed(m, e, x)).collect();
             if shown < *l { format!("[{}, …] ({l} elements)", items.join(", ")) } else { format!("[{}]", items.join(", ")) }
         }
         _ => show_value(m, v),
@@ -2410,7 +2731,7 @@ pub fn show_value(m: &Module, v: &zoni_interp::Value) -> String {
         Value::Opt(Some(x)) => format!("Some({})", show_value(m, x)),
         Value::Slice(b, s, l) => {
             let shown = (*l).min(32);
-            let bytes: String = b[*s..s + shown].iter().map(|x| format!("{:02x}", x.as_int())).collect();
+            let bytes: String = b.range(*s, shown).iter().map(|x| format!("{:02x}", x.as_int())).collect();
             if *l == 0 {
                 "hex: (empty)".into()
             } else if shown < *l {

@@ -781,6 +781,11 @@ fn redirect_block(b: &mut Block, map: &HashMap<FnId, FnId>) {
     for s in b {
         match &mut s.kind {
             StmtKind::Let { init: e, .. } | StmtKind::Assign { value: e, .. } | StmtKind::AssignField { value: e, .. } | StmtKind::Expr(e) => redirect_expr(e, map),
+            StmtKind::JsStore { slice, index, value } => {
+                redirect_expr(slice, map);
+                redirect_expr(index, map);
+                redirect_expr(value, map);
+            }
             StmtKind::Return(Some(e)) => redirect_expr(e, map),
             StmtKind::If { cond, then_, else_ } => {
                 redirect_expr(cond, map);
@@ -1207,6 +1212,11 @@ impl Lowerer<'_> {
                 self.pre_kill(&mut env, e)
             }
             StmtKind::While { cond, .. } => self.pre_kill(&mut env, cond),
+            StmtKind::JsStore { slice, index, value } => {
+                self.pre_kill(&mut env, slice);
+                self.pre_kill(&mut env, index);
+                self.pre_kill(&mut env, value);
+            }
             _ => {}
         }
         match &s.kind {
@@ -1259,6 +1269,23 @@ impl Lowerer<'_> {
                     env.kill(t);
                 }
                 (mk(StmtKind::AssignField { var: *var, path: path.clone(), value: v }), env)
+            }
+            StmtKind::JsStore { slice, index, value } => {
+                // The analysis knows lengths and ranges of locals, never what
+                // a buffer holds, so a store changes no fact.
+                let sl = self.any(slice, &env);
+                let index = match self.num(index, &env) {
+                    // The same element, or none: an exact integer is in
+                    // range as an i64 exactly when it is as a double.
+                    Num::Int(i, _) => i,
+                    Num::Float(i) => i,
+                };
+                let value = self.any(value, &env);
+                let mut env = env;
+                for t in self.inout_targets(slice).into_iter().chain(self.inout_targets(&index)).chain(self.inout_targets(&value)) {
+                    env.kill(t);
+                }
+                (mk(StmtKind::JsStore { slice: sl, index, value }), env)
             }
             StmtKind::If { cond, then_, else_ } => {
                 let c = self.boolean(cond, &env);
@@ -1501,6 +1528,11 @@ impl Lowerer<'_> {
                     out.extend(self.inout_targets(e));
                 }
                 StmtKind::Expr(e) | StmtKind::Return(Some(e)) => out.extend(self.inout_targets(e)),
+                StmtKind::JsStore { slice, index, value } => {
+                    for e in [slice, index, value] {
+                        out.extend(self.inout_targets(e));
+                    }
+                }
                 StmtKind::If { cond, then_, else_ } => {
                     out.extend(self.inout_targets(cond));
                     self.assigned_block(then_, out);
@@ -2046,6 +2078,11 @@ impl Lowerer<'_> {
                     n => Expr::intrinsic(*k, vec![to_f64(n)], e.ty.clone(), span),
                 }
             }
+            ExprKind::Intrinsic(Intrinsic::JsToUint8, args) if args[0].ty == Ty::F64 => match self.num(&args[0], env) {
+                // Already a byte, or an exact integer modulo 256.
+                Num::Int(x, r) if r.within(IntTy::U8) => narrow(x, IntTy::U8, span),
+                Num::Int(x, _) | Num::Float(x) => Expr::intrinsic(Intrinsic::JsToUint8, vec![x], e.ty.clone(), span),
+            },
             ExprKind::Intrinsic(Intrinsic::JsIndex, args) => {
                 if let Some((idx, _)) = self.proven_index(&args[0], &args[1], env) {
                     let s = self.any(&args[0], env);
@@ -2443,6 +2480,11 @@ fn adapt_calls_block(m: &Module, b: &mut Block) {
             | StmtKind::AssignField { value: e, .. }
             | StmtKind::Expr(e) => adapt_calls_expr(m, e),
             StmtKind::Return(Some(e)) => adapt_calls_expr(m, e),
+            StmtKind::JsStore { slice, index, value } => {
+                adapt_calls_expr(m, slice);
+                adapt_calls_expr(m, index);
+                adapt_calls_expr(m, value);
+            }
             StmtKind::If { cond, then_, else_ } => {
                 adapt_calls_expr(m, cond);
                 adapt_calls_block(m, then_);

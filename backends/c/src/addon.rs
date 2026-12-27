@@ -29,7 +29,11 @@
 //! - if it accepts any (Bun), each buffer must also pass the getter, captured
 //!   at load, on every call;
 //! - if any probe cannot be built or checked, everything is copied.
-//! Anything else is copied before the call, so the function
+//! A function that writes to a Uint8Array parameter (`written_params`)
+//! writes the caller's memory in place, and two arguments may overlap, as in
+//! JavaScript. It takes no array whose buffer is shared, or not shown to be
+//! unshared: that throws the TypeError of a wrong argument.
+//! Any other array is copied before the call, so the function
 //! sees one snapshot even if another thread writes the memory, and code
 //! whose bounds checks were proved away (proofs that assume an immutable
 //! slice) stays in bounds. Data pointers are taken only after every argument
@@ -62,7 +66,8 @@ impl<'m> Emitter<'m> {
         // are declared under another name and exported under theirs.
         let exported: std::collections::HashSet<&str> = self.m.functions.iter().filter(|f| f.exported).map(|f| f.name.as_str()).collect();
         let mut aliases = vec![];
-        for f in &self.m.functions {
+        let written = written_params(self.m);
+        for (fid, f) in self.m.functions.iter().enumerate() {
             if !f.exported {
                 continue;
             }
@@ -70,7 +75,7 @@ impl<'m> Emitter<'m> {
                 out.skipped.push((f.name.clone(), "it has no source signature".into()));
                 continue;
             };
-            match self.addon_function(f, js)? {
+            match self.addon_function(f, js, &written[fid])? {
                 Ok((code, sig)) => {
                     d.push_str(&code);
                     if is_reserved(&f.name) {
@@ -113,7 +118,7 @@ impl<'m> Emitter<'m> {
     }
 
     /// The wrapper and declaration for `f`, or why it cannot cross.
-    fn addon_function(&mut self, f: &Function, js: &Function) -> Result<Result<(String, String), String>, Unsupported> {
+    fn addon_function(&mut self, f: &Function, js: &Function, written: &std::collections::BTreeSet<usize>) -> Result<Result<(String, String), String>, Unsupported> {
         let n = f.params.len();
         if js.params.len() != n || js.params.iter().zip(&f.params).any(|(&a, &b)| js.locals[a as usize].ty != f.locals[b as usize].ty) {
             return Ok(Err("number lowering changed its parameters".into()));
@@ -164,6 +169,10 @@ impl<'m> Emitter<'m> {
                 }
                 Ty::Slice(e) if **e == Ty::Int(IntTy::U8) => {
                     writeln!(parse, "  zn_slice_u8 {a}; void *{a}_copy = NULL; bool {a}_inplace; if (!zn_napi_bytes_check(env, {v}, &{a}_inplace, {what}, {i})) {fail}").unwrap();
+                    if written.contains(&i) {
+                        // The caller must see the writes, so no copy will do.
+                        writeln!(parse, "  if (!{a}_inplace) {{ zn_napi_arg_error(env, false, {what}, {i}, \"a Uint8Array over unshared memory (the function writes to it)\"); {fail} }}").unwrap();
+                    }
                     // On failure, free the copies made for earlier ones.
                     writeln!(fetch, "  if (!zn_napi_bytes_get(env, {v}, {a}_inplace, &{a}, &{a}_copy)) {{{} return NULL; }}", frees.replace('\n', "")).unwrap();
                     writeln!(frees, "  free({a}_copy);").unwrap();

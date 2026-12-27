@@ -356,6 +356,9 @@ impl<'m> Emitter<'m> {
                 }
                 format!("{ind}{lhs} = {e};\n")
             }
+            // Two JavaScript views may overlap; two Rust borrows, one of them
+            // `&mut`, may not.
+            StmtKind::JsStore { .. } => return Err(Unsupported("writing to a byte array (`a[i] = v`): JavaScript arrays may overlap, which Rust borrows cannot express".into())),
             StmtKind::If { cond, then_, else_ } => {
                 let c = self.expr(cond)?;
                 let t = self.block(then_, d + 1)?;
@@ -557,6 +560,8 @@ impl<'m> Emitter<'m> {
             JsToNumber => format!("{}.map_or(f64::NAN, |v| v as f64)", self.expr(&args[0])?),
             JsToInt32 => format!("js::to_int32({})", self.expr(&args[0])?),
             JsToUint32 => format!("js::to_uint32({})", self.expr(&args[0])?),
+            // Only element stores use it.
+            JsToUint8 => return Err(Unsupported("ToUint8".into())),
             AsciiLower => self.ordered(&refs, |n| format!("if {0} >= 65 && {0} <= 90 {{ {0} + 32 }} else {{ {0} }}", n[0]))?,
             F64Floor => format!("{}.floor()", self.expr(&args[0])?),
             F64Trunc => format!("{}.trunc()", self.expr(&args[0])?),

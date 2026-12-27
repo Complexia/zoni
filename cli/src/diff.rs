@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use zoni_core::{IntTy, Module, SourceFile, Ty};
-use zoni_interp::{Interpreter, display_js};
+use zoni_interp::{Interpreter, display_js, display_writes, fresh_copies};
 
 /// One way of running the program.
 pub trait Engine {
@@ -55,8 +55,9 @@ impl Engine for Interp<'_> {
             }
             let mut it = Interpreter::new(self.module);
             it.fuel = 50_000_000;
-            out.push(match it.call_by_name(&c.function, vals) {
-                Ok(v) => display_js(&v),
+            let before = fresh_copies(&vals);
+            out.push(match it.call_by_name(&c.function, vals.clone()) {
+                Ok(v) => display_js(&v) + &display_writes(&before, &vals),
                 Err(t) => format!("trap: {}", t.kind.describe()),
             });
         }

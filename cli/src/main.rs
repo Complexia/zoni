@@ -651,9 +651,10 @@ fn real_main() -> ExitCode {
             }
             let mut it = Interpreter::new(&out.module);
             it.check_contracts = contracts;
-            match it.call_by_name(&function, vals) {
+            let before = zoni_interp::fresh_copies(&vals);
+            match it.call_by_name(&function, vals.clone()) {
                 Ok(v) => {
-                    println!("{}", zoni_interp::display_js(&v));
+                    println!("{}{}", zoni_interp::display_js(&v), zoni_interp::display_writes(&before, &vals));
                     ExitCode::SUCCESS
                 }
                 Err(t) => {
