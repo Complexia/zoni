@@ -7,6 +7,7 @@ These are open-source TypeScript projects, pinned to exact commits, for `zoni an
 | `corpus.toml` | Each project's repository, tag, commit, license, license file and analyzed path |
 | `fetch.sh` | Shallow-clones each project at its tag into `src/<name>` and checks that HEAD is the pinned commit. If the tag has moved, it fetches the commit itself. Projects already at their commit are left alone |
 | `analyze.sh` | Runs `zoni analyze` from `src/`, with one root per project. Extra arguments are passed through |
+| `tables.py` | Rewrites the measured tables of docs/COMPATIBILITY.md from `analyze.sh --build --prove --json` output |
 | `projects.awk` | Reads `corpus.toml` for the two scripts |
 
 `src/` is ignored by git. Third-party source is never committed.

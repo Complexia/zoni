@@ -181,6 +181,23 @@ static void zn_js_number(double x, char *out) {
   for (p = 0; p < 17; p++) {
     snprintf(buf, sizeof buf, "%.*e", p, x);
     if (strtod(buf, NULL) == x) break;
+    /* The nearest decimal of this length can miss where one a digit away
+     * does not: below a power of two, doubles lie twice as close as above.
+     * If the nearest misses, only the one on x's other side can hit. */
+    if (p < 16) {
+      char *q = buf, *exp = strchr(buf, 'e');
+      unsigned long long m = 0;
+      for (; q < exp; q++) if (*q >= '0' && *q <= '9') m = m * 10 + (unsigned)(*q - '0');
+      m += strtod(buf, NULL) < x ? 1 : -1;
+      char near[40], digits[24];
+      int e10 = atoi(exp + 1) - p;
+      snprintf(near, sizeof near, "%llue%d", m, e10);
+      if (strtod(near, NULL) == x) {
+        int len = snprintf(digits, sizeof digits, "%llu", m);
+        snprintf(buf, sizeof buf, "%c.%se%d", digits[0], digits + 1, e10 + len - 1);
+        break;
+      }
+    }
   }
   char digits[24];
   int k = 0;

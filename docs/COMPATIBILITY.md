@@ -71,21 +71,21 @@ This corpus had 366 test files, 8 test or fixture directories and 1 declaration 
 
 ## Results
 
-**57 of 3138 functions (1.8%) are eligible**, up from 36 (1.1%) before E25. All 57 also lower, compile and build.
+**63 of 3138 functions (2.0%) are eligible**: 36 (1.1%) before E25, 57 (1.8%) after it, and 63 with writes to `Uint8Array` elements (E35). All 63 also lower, compile and build. The tables are written by `corpus/tables.py` from the output of `corpus/analyze.sh --build --prove --json`.
 
-With `--prove`, Z3 proves every obligation of 56 of the 57. None of those 56 has an obligation, so their proofs are vacuous and are not counted as evidence. The 57th, fflate's `b8` (`b4(d, b) + b4(d, b + 4) * 4294967296`), has two obligations "the number stays an exact integer", which are not proved: the product can pass 2^53. No function in the corpus has a contract, so **verified is 0**.
+With `--prove`, Z3 proves every obligation of 61 of the 63. None of those 61 has an obligation, so their proofs are vacuous and are not counted as evidence. fflate's `wfblk` has five obligations that sums over its unbounded `pos` stay exact integers, not all proved. The 63rd, fflate's `b8` (`b4(d, b) + b4(d, b + 4) * 4294967296`), has two obligations "the number stays an exact integer", which are not proved: the product can pass 2^53. No function in the corpus has a contract, so **verified is 0**.
 
 Eligible functions by project:
 
 | Project | Eligible functions | Before E25 |
 | --- | --- | ---: |
-| noble-hashes | 29: 32-bit and 64-bit rotate, shift and add helpers (`rotr`, `rotl`, `add3L`, `shrSH`, …), the SHA-2 `Chi`/`Maj`, the MD5 round functions, `byteSwap`, `asciiToBase16`, two empty methods, and `padLen` (inferred return type) | 28 |
+| noble-hashes | 31: `setBig32` and `setLittle32` (E35), 32-bit and 64-bit rotate, shift and add helpers (`rotr`, `rotl`, `add3L`, `shrSH`, …), the SHA-2 `Chi`/`Maj`, the MD5 round functions, `byteSwap`, `asciiToBase16`, two empty methods, and `padLen` (inferred return type) | 28 |
 | uuid | 10: the MD5 helpers (`safeAdd`, `bitRotateLeft`, `md5cmn`, `md5ff`, …, `getOutputLength`), SHA-1's `ROTL` and `v7Sequence`, all with inferred return types | 0 |
-| fflate | 9: the bit and byte readers (`bits`, `bits16`, `shft`, `b2`, `b4`, `b8`, `gzl`, `slzh`, `zfl`), all with inferred return types | 0 |
+| fflate | 13: the bit and byte readers (`bits`, `bits16`, `shft`, `b2`, `b4`, `b8`, `gzl`, `slzh`, `zfl`) and writers (`wbits`, `wbits16`, `wbytes`, `wfblk`, E35), all with inferred return types | 0 |
 | date-fns | 7: date-validation predicates (`isLeapYearIndex`, `validateTime`, …) and one locale helper | 7 |
 | hono | 2: `isWhitespace`, and `parseIPv6HexCode` (module-level constants `CHAR_CODE_0`, …) | 1 |
 
-They are 30 arrow functions, 25 function declarations and 2 methods.
+They are 34 arrow functions, 27 function declarations and 2 methods.
 
 | Project | Files | Functions | Eligible | Lowered | Compiled | Built | Verified | Constructors (not analyzed) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -94,11 +94,11 @@ They are 30 arrow functions, 25 function declarations and 2 methods.
 | `hono/src` | 156 | 563 | 2 (0.4%) | 2 | 2 | 2 | 0 | 32 |
 | `msgpack/src` | 17 | 114 | 0 (0.0%) | 0 | 0 | 0 | 0 | 6 |
 | `protobuf-ts/packages/runtime/src` | 29 | 141 | 0 (0.0%) | 0 | 0 | 0 | 0 | 9 |
-| `fflate/src` | 3 | 115 | 9 (7.8%) | 9 | 9 | 9 | 0 | 23 |
+| `fflate/src` | 3 | 115 | 13 (11.3%) | 13 | 13 | 13 | 0 | 23 |
 | `uuid/src` | 24 | 42 | 10 (23.8%) | 10 | 10 | 10 | 0 | 0 |
 | `jsonc-parser/src` | 6 | 29 | 0 (0.0%) | 0 | 0 | 0 | 0 | 0 |
-| `noble-hashes/src` | 19 | 296 | 29 (9.8%) | 29 | 29 | 29 | 0 | 31 |
-| **Total** | 1623 | 3138 | 57 (1.8%) | 57 | 57 | 57 | 0 | 117 |
+| `noble-hashes/src` | 19 | 296 | 31 (10.5%) | 31 | 31 | 31 | 0 | 31 |
+| **Total** | 1623 | 3138 | 63 (2.0%) | 63 | 63 | 63 | 0 | 117 |
 
 What each E25 feature unlocked, measured by adding them one at a time:
 
@@ -127,10 +127,10 @@ Functions whose own code has the blocker.
 | `hono` | the type `string` (191); a closure (159); an imported type (139); a string (130); a union type other than `number \| undefined` (106) |
 | `msgpack` | `this` (71); assigning to a property (`o.x = …`) (42); `new` (34); `throw` (20); the type `unknown` (14) |
 | `protobuf-ts` | an imported type (67); `this` (45); `new` (39); `switch` (26); a union type other than `number \| undefined` (26) |
-| `fflate` | `this` (30); assigning to a property (`o.x = …`) (26); `new` (24); assigning to an element (`a[i] = …`) (22); an optional parameter that is not a `number` (21) |
-| `uuid` | an imported type (12); assigning to an element (`a[i] = …`) (11); `new` (10); `throw` (8); a generic function (8) |
+| `fflate` | `this` (31); assigning to a property (`o.x = …`) (26); `new` (24); an optional parameter that is not a `number` (21); a type alias (20) |
+| `uuid` | an imported type (12); `new` (10); `throw` (8); a type parameter (8); a generic function (8) |
 | `jsonc-parser` | the type `string` (19); an imported type (18); a string (8); an array literal (7); a nested function (6) |
-| `noble-hashes` | `this` (95); `new` (74); assigning to an element (`a[i] = …`) (64); assigning to a property (`o.x = …`) (59); destructuring (51) |
+| `noble-hashes` | `this` (96); `new` (74); assigning to a property (`o.x = …`) (59); destructuring (51); `throw` (47) |
 
 ### Top blockers
 
@@ -139,30 +139,30 @@ Ranked by functions blocked. These are the top 25 of the 130 reasons seen. All o
 | # | Code | Reason | Blocks | Own | Only | Clean | Most common instances |
 | ---: | --- | --- | ---: | ---: | ---: | ---: | --- |
 | 1 | ZT0101 | a union type other than `number \| undefined` | 673 | 652 | 7 | 0 | string \| undefined (22), string \| null (12), string \| core.$ZodCheckNumberFormatParams (10) |
-| 2 | ZT0101 | `new` | 636 | 612 | 9 | 2 | Error (127), Class (82), Uint8Array (54) |
-| 3 | ZT0101 | an imported type | 627 | 626 | 14 | 0 | DateArg (99), Doc (51), ParseInput (42) |
+| 2 | ZT0101 | `new` | 636 | 612 | 11 | 2 | Error (127), Class (82), Uint8Array (54) |
+| 3 | ZT0101 | an imported type | 627 | 626 | 15 | 0 | DateArg (99), Doc (51), ParseInput (42) |
 | 4 | ZT0101 | a generic function | 557 | 557 | 0 | 0 |  |
 | 5 | ZT0101 | the type `string` | 513 | 511 | 39 | 0 |  |
 | 6 | ZT0101 | a type parameter | 468 | 468 | 1 | 0 | T (223), ResultDate (105), DateType (58) |
-| 7 | ZT0201 | a module-level variable or constant | 439 | 432 | 11 | 2 | formatRelativeLocale (85), formatDistanceLocale (76), accusativeWeekdays (18) |
+| 7 | ZT0201 | a module-level variable or constant | 452 | 443 | 17 | 7 | formatRelativeLocale (85), formatDistanceLocale (76), accusativeWeekdays (18) |
 | 8 | ZT0101 | an interface type | 431 | 431 | 6 | 0 | CompileContext (44), ParsePayload (20), ZodMiniObject (11) |
 | 9 | ZT0101 | a string | 420 | 414 | 2 | 0 |  |
 | 10 | ZT0101 | a closure | 400 | 400 | 19 | 0 |  |
 | 11 | ZT0101 | an object literal | 399 | 393 | 0 | 0 |  |
-| 12 | ZT0101 | `this` | 360 | 360 | 61 | 15 |  |
+| 12 | ZT0101 | `this` | 364 | 364 | 61 | 15 |  |
 | 13 | ZT0102 | a function typed by its variable (`const f: T = (x) => …`) | 359 | 359 | 85 | 2 |  |
 | 14 | ZT0101 | assigning to a property (`o.x = …`) | 313 | 297 | 8 | 4 |  |
 | 15 | ZT0101 | `throw` | 267 | 236 | 0 | 0 |  |
 | 16 | ZT0101 | a type alias | 260 | 255 | 4 | 0 | ArgonOpts (11), FlateCallback (9), NodeObject (9) |
 | 17 | ZT0101 | optional chaining (`?.`) | 258 | 253 | 0 | 0 |  |
 | 18 | ZT0101 | a namespaced type (`ns.T`) | 254 | 254 | 8 | 0 | util.SchemaClass (81), errorUtil.ErrMessage (51), schemas.$ZodObject (11) |
-| 19 | ZT0101 | assigning to an element (`a[i] = …`) | 200 | 197 | 11 | 5 |  |
-| 20 | ZT0101 | destructuring | 197 | 195 | 1 | 0 |  |
-| 21 | ZT0103 | `let` without an initializer | 179 | 178 | 1 | 0 |  |
-| 22 | ZT0201 | an imported name | 178 | 178 | 22 | 12 | INVALID (26), getDefaultOptions (15), numericPatterns (15) |
-| 23 | ZT0101 | an array literal | 169 | 166 | 7 | 0 |  |
-| 24 | ZT0101 | `for...of` | 144 | 142 | 0 | 0 |  |
-| 25 | ZT0101 | an array type | 123 | 123 | 3 | 0 | string[] (18), number[] (11), Child[] (7) |
+| 19 | ZT0101 | destructuring | 197 | 195 | 1 | 0 |  |
+| 20 | ZT0103 | `let` without an initializer | 179 | 178 | 1 | 0 |  |
+| 21 | ZT0201 | an imported name | 178 | 178 | 22 | 12 | INVALID (26), getDefaultOptions (15), numericPatterns (15) |
+| 22 | ZT0101 | an array literal | 169 | 166 | 7 | 0 |  |
+| 23 | ZT0101 | `for...of` | 144 | 142 | 0 | 0 |  |
+| 24 | ZT0101 | an array type | 123 | 123 | 4 | 0 | string[] (18), number[] (11), Child[] (7) |
+| 25 | ZT0101 | `switch` | 123 | 122 | 0 | 0 |  |
 
 ### Quick wins: functions a single reason alone blocks
 
@@ -172,14 +172,13 @@ These are the reasons with a nonzero `clean` count, sorted by it. `clean` is the
 | ---: | ---: | --- | --- | --- |
 | 15 | 61 | ZT0101 | `` `this` `` | methods and getters whose only reported problem is `this` (calls on `this` stop at `this`): zod `ZodType.isOptional`, msgpack `Encoder.encodeNumber`, protobuf-ts `PbLong.isNegative` |
 | 12 | 22 | ZT0201 | an imported name | date-fns `hoursToMilliseconds` and 10 more unit conversions, each using one imported numeric constant (`millisecondsInHour`, …). Per-file analysis cannot resolve them |
-| 5 | 11 | ZT0101 | assigning to an element (`a[i] = …`) | noble-hashes `roundClean` methods and `wipeScratch`; fflate's bit writers `wbits`, `wbits16`, `wbytes` (not clean) |
+| 7 | 17 | ZT0201 | a module-level variable or constant | noble-hashes `roundClean` methods and `wipeScratch`, which clear a module-level array |
 | 4 | 8 | ZT0101 | assigning to a property (`o.x = …`) | |
-| 4 | 5 | ZT0101 | an assignment used as a value | |
+| 4 | 6 | ZT0101 | an assignment used as a value | |
 | 4 | 4 | ZT0101 | the `**` operator | noble-hashes `fromNumH`, `add3H`, `add4H`, `add5H` (`2 ** 32`) |
 | 3 | 3 | ZT0201 | a module-level enum | jsonc-parser's `CharacterCodes`, `ParseErrorCode` |
 | 2 | 85 | ZT0102 | a function typed by its variable (`const f: T = (x) => …`) | date-fns locale formatters. 83 of the 85 skip uses of their untyped parameters, so more may be hiding |
-| 2 | 11 | ZT0201 | a module-level variable or constant | |
-| 2 | 9 | ZT0101 | `new` | |
+| 2 | 11 | ZT0101 | `new` | |
 | 1 | 4 | ZT0101 | `null` | |
 | 1 | 1 | ZT0301 | a number operation on number \| undefined | |
 
@@ -189,28 +188,38 @@ A greedy order: at each step, support the reason that makes the most remaining f
 
 | Step | Support | Unlocked | Of which clean | Eligible after |
 | ---: | --- | ---: | ---: | ---: |
-| 1 | a function typed by its variable (`const f: T = (x) => …`) (ZT0102) | 85 | 2 | 142 (4.5%) |
-| 2 | a module-level variable or constant (ZT0201) | 97 | 2 | 239 (7.6%) |
-| 3 | `this` (ZT0101) | 61 | 15 | 300 (9.6%) |
-| 4 | assigning to a property (`o.x = …`) (ZT0101) | 58 | 17 | 358 (11.4%) |
-| 5 | the type `string` (ZT0101) | 58 | 8 | 416 (13.3%) |
-| 6 | a closure (ZT0101) | 39 | 2 | 455 (14.5%) |
-| 7 | a string (ZT0101) | 37 | 6 | 492 (15.7%) |
-| 8 | an imported type (ZT0101) | 49 | 11 | 541 (17.2%) |
-| 9 | `switch` (ZT0101) | 39 | 2 | 580 (18.5%) |
-| 10 | an imported name (ZT0201) | 52 | 17 | 632 (20.1%) |
-| 11 | a union type other than `number \| undefined` (ZT0101) | 39 | 13 | 671 (21.4%) |
-| 12 | an interface type (ZT0101) | 136 | 112 | 807 (25.7%) |
-| 13 | an intersection type (ZT0101) | 53 | 0 | 860 (27.4%) |
-| 14 | a type alias (ZT0101) | 44 | 16 | 904 (28.8%) |
-| 15 | `new` (ZT0101) | 43 | 12 | 947 (30.2%) |
+| 1 | a function typed by its variable (`const f: T = (x) => …`) (ZT0102) | 85 | 2 | 148 (4.7%) |
+| 2 | a module-level variable or constant (ZT0201) | 103 | 7 | 251 (8.0%) |
+| 3 | `this` (ZT0101) | 61 | 15 | 312 (9.9%) |
+| 4 | assigning to a property (`o.x = …`) (ZT0101) | 60 | 19 | 372 (11.9%) |
+| 5 | the type `string` (ZT0101) | 58 | 8 | 430 (13.7%) |
+| 6 | a closure (ZT0101) | 39 | 2 | 469 (14.9%) |
+| 7 | an imported type (ZT0101) | 37 | 8 | 506 (16.1%) |
+| 8 | a string (ZT0101) | 50 | 9 | 556 (17.7%) |
+| 9 | `switch` (ZT0101) | 39 | 2 | 595 (19.0%) |
+| 10 | an imported name (ZT0201) | 52 | 17 | 647 (20.6%) |
+| 11 | a union type other than `number \| undefined` (ZT0101) | 39 | 13 | 686 (21.9%) |
+| 12 | an interface type (ZT0101) | 137 | 112 | 823 (26.2%) |
+| 13 | an intersection type (ZT0101) | 53 | 0 | 876 (27.9%) |
+| 14 | a type alias (ZT0101) | 44 | 16 | 920 (29.3%) |
+| 15 | `new` (ZT0101) | 49 | 12 | 969 (30.9%) |
+| 16 | a namespaced type (`ns.T`) (ZT0101) | 45 | 24 | 1014 (32.3%) |
+| 17 | an object literal (ZT0101) | 73 | 16 | 1087 (34.6%) |
+| 18 | an object type literal (ZT0101) | 77 | 70 | 1164 (37.1%) |
+| 19 | a nested function (ZT0101) | 59 | 0 | 1223 (39.0%) |
+| 20 | destructuring (ZT0101) | 58 | 2 | 1281 (40.8%) |
+| 21 | optional chaining (`?.`) (ZT0101) | 51 | 15 | 1332 (42.4%) |
+| 22 | `let` without an initializer (ZT0103) | 85 | 0 | 1417 (45.2%) |
+| 23 | `throw` (ZT0101) | 47 | 8 | 1464 (46.7%) |
+| 24 | a template string (ZT0101) | 55 | 3 | 1519 (48.4%) |
+| 25 | a generic function (ZT0101) | 45 | 20 | 1564 (49.8%) |
 
 ### By diagnostic code
 
 | Code | Blocks | Only |
 | --- | ---: | ---: |
-| ZT0101 (construct outside the subset) | 2867 | 2127 |
-| ZT0201 (unknown name) | 690 | 38 |
+| ZT0101 (construct outside the subset) | 2855 | 2109 |
+| ZT0201 (unknown name) | 703 | 44 |
 | ZT0102 (missing type annotation) | 359 | 85 |
 | ZT0103 (`let` without initializer) | 179 | 1 |
 | ZT0105 (loose equality) | 12 | 1 |
@@ -220,7 +229,7 @@ A greedy order: at each step, support the reason that makes the most remaining f
 
 | Distinct reasons | 1 | 2 | 3 | 4 | 5 or more |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Functions | 395 | 749 | 675 | 458 | 804 |
+| Functions | 406 | 752 | 676 | 456 | 785 |
 
 Two functions are blocked only through a function they call: uuid's `md5` (through `uint8ToUint32`) and noble-hashes' `copyBytes` (through `abytes`). Before E25 both also had a missing return type of their own.
 
@@ -232,7 +241,7 @@ The scoreboard counts what stops a function from being translated at all. Writin
 | --- | --- | --- | --- | --- |
 | JSON validator (E30) | translation (ZT0302) | An element read passed to a `number` parameter is rejected even right after `i < data.length`: `while (i < n && isDigit(data[i]!)) i++` | The natural helper signature `isDigit(c: number)` cannot be called with a byte | `isDigit(c: number \| undefined)` |
 | JSON validator (E30) | translation (ZT0301) | `x !== undefined` narrows a `const`, not a parameter: `c !== undefined && c >= 48` with `c: number \| undefined` is rejected | One extra line per helper | `const v = c`, then narrow `v` |
-| JSON validator (E30) | translation (ZT0101) | No arrays and no element assignment, so no explicit stack | A parser must recurse (limited by the 2,000-frame call depth, and recursion rules out trap-freedom claims) or keep its stack in a fixed set of locals | Eight 32-bit words as a bit stack, and a depth limit of 256 |
+| JSON validator (E30) | translation (ZT0101) | No arrays and (until E35) no element assignment, so no explicit stack | A parser must recurse (limited by the 2,000-frame call depth, and recursion rules out trap-freedom claims) or keep its stack in a fixed set of locals | Eight 32-bit words as a bit stack, and a depth limit of 256 |
 | JSON validator (E30) | number lowering | A function whose result feeds its own argument (`i = skip(data, i + 1)`, with `i` from an earlier `skip`) never reaches the parameter-fact fixpoint: each round narrows a range by one, and after 8 rounds nothing in the module is specialized | Every position stays a double: the helper-based validator ran 4–9× slower than the final one | Keep position-tracking code in one function |
 | JSON validator (E30) | number lowering, proofs | A `requires` on a function whose parameters lowering specializes has no restatement and is dropped from the lowered code. `zoni prove --lowered` then reports REFUTED with a counterexample the `requires` excludes (`i = -1`) | The function cannot be proved trap-free, so the C build keeps its checks | Inline the helper |
 | JSON validator (E30) | number lowering, proofs | A parameter specialized to a range (`what` in `[0, 1]`, from calls with constants) gets that range as an inferred loop invariant, but not as a `requires`. The lowered proof cannot show the invariant on entry (REFUTED with `what = 2`, or UNKNOWN) | The function, and every caller, keeps its checks | No mode parameter |
@@ -248,140 +257,138 @@ The scoreboard counts what stops a function from being translated at all. Writin
 - **Inferred return types hide nothing new, but can be unknown.** When a returned value is rejected, the return type is not inferred and not reported; the function counts one hidden use instead.
 - **Some function-like code is not counted:** constructors, object-literal methods, class-property arrows, functions nested in functions or namespaces, and `let`/`var` bindings. Nested functions show up as `a closure` or `a nested function` in their parents.
 - **Eligibility is transitive.** A function that calls an ineligible candidate in the same file is not eligible, and it inherits that callee's reasons in `blocks` and `only`.
-- **The corpus is small and skewed.** Nine projects and 3138 functions. date-fns and zod contribute 59% of the functions, and noble-hashes provides 29 of the 57 eligible ones. A different corpus will rank things differently.
-- **No function has a contract,** so "verified" measures nothing here yet. Of the 57 compiled functions, 56 proofs had no obligations and one (`b8`) has two unproved ones.
+- **The corpus is small and skewed.** Nine projects and 3138 functions. date-fns and zod contribute 59% of the functions, and noble-hashes provides 31 of the 63 eligible ones. A different corpus will rank things differently.
+- **No function has a contract,** so "verified" measures nothing here yet. Of the 63 compiled functions, 61 proofs had no obligations, and `b8` and `wfblk` have some that are not proved.
 
 ## All blockers, ranked
 
 | # | Code | Reason | Blocks | Own | Only | Clean | Most common instances |
 | ---: | --- | --- | ---: | ---: | ---: | ---: | --- |
 | 1 | ZT0101 | a union type other than `number \| undefined` | 673 | 652 | 7 | 0 | string \| undefined (22), string \| null (12), string \| core.$ZodCheckNumberFormatParams (10) |
-| 2 | ZT0101 | `new` | 636 | 612 | 9 | 2 | Error (127), Class (82), Uint8Array (54) |
-| 3 | ZT0101 | an imported type | 627 | 626 | 14 | 0 | DateArg (99), Doc (51), ParseInput (42) |
+| 2 | ZT0101 | `new` | 636 | 612 | 11 | 2 | Error (127), Class (82), Uint8Array (54) |
+| 3 | ZT0101 | an imported type | 627 | 626 | 15 | 0 | DateArg (99), Doc (51), ParseInput (42) |
 | 4 | ZT0101 | a generic function | 557 | 557 | 0 | 0 |  |
 | 5 | ZT0101 | the type `string` | 513 | 511 | 39 | 0 |  |
 | 6 | ZT0101 | a type parameter | 468 | 468 | 1 | 0 | T (223), ResultDate (105), DateType (58) |
-| 7 | ZT0201 | a module-level variable or constant | 439 | 432 | 11 | 2 | formatRelativeLocale (85), formatDistanceLocale (76), accusativeWeekdays (18) |
+| 7 | ZT0201 | a module-level variable or constant | 452 | 443 | 17 | 7 | formatRelativeLocale (85), formatDistanceLocale (76), accusativeWeekdays (18) |
 | 8 | ZT0101 | an interface type | 431 | 431 | 6 | 0 | CompileContext (44), ParsePayload (20), ZodMiniObject (11) |
 | 9 | ZT0101 | a string | 420 | 414 | 2 | 0 |  |
 | 10 | ZT0101 | a closure | 400 | 400 | 19 | 0 |  |
 | 11 | ZT0101 | an object literal | 399 | 393 | 0 | 0 |  |
-| 12 | ZT0101 | `this` | 360 | 360 | 61 | 15 |  |
+| 12 | ZT0101 | `this` | 364 | 364 | 61 | 15 |  |
 | 13 | ZT0102 | a function typed by its variable (`const f: T = (x) => …`) | 359 | 359 | 85 | 2 |  |
 | 14 | ZT0101 | assigning to a property (`o.x = …`) | 313 | 297 | 8 | 4 |  |
 | 15 | ZT0101 | `throw` | 267 | 236 | 0 | 0 |  |
 | 16 | ZT0101 | a type alias | 260 | 255 | 4 | 0 | ArgonOpts (11), FlateCallback (9), NodeObject (9) |
 | 17 | ZT0101 | optional chaining (`?.`) | 258 | 253 | 0 | 0 |  |
 | 18 | ZT0101 | a namespaced type (`ns.T`) | 254 | 254 | 8 | 0 | util.SchemaClass (81), errorUtil.ErrMessage (51), schemas.$ZodObject (11) |
-| 19 | ZT0101 | assigning to an element (`a[i] = …`) | 200 | 197 | 11 | 5 |  |
-| 20 | ZT0101 | destructuring | 197 | 195 | 1 | 0 |  |
-| 21 | ZT0103 | `let` without an initializer | 179 | 178 | 1 | 0 |  |
-| 22 | ZT0201 | an imported name | 178 | 178 | 22 | 12 | INVALID (26), getDefaultOptions (15), numericPatterns (15) |
-| 23 | ZT0101 | an array literal | 169 | 166 | 7 | 0 |  |
-| 24 | ZT0101 | `for...of` | 144 | 142 | 0 | 0 |  |
-| 25 | ZT0101 | an array type | 123 | 123 | 3 | 0 | string[] (18), number[] (11), Child[] (7) |
-| 26 | ZT0101 | `switch` | 123 | 122 | 0 | 0 |  |
-| 27 | ZT0101 | a function type | 110 | 110 | 5 | 0 |  |
-| 28 | ZT0101 | an object type literal | 109 | 109 | 0 | 0 |  |
-| 29 | ZT0101 | an intersection type | 107 | 107 | 16 | 0 | DateArg<Date> & {} (97), M & Record<Exclude<keyof M, keyof T["shape"]>, … (2), { enc?: Enc; } & core.$ZodStringFormatParams (2) |
-| 30 | ZT0101 | a template string | 104 | 102 | 0 | 0 |  |
-| 31 | ZT0101 | `try` | 98 | 97 | 0 | 0 |  |
-| 32 | ZT0101 | the type `any` | 89 | 89 | 1 | 0 |  |
-| 33 | ZT0101 | the type `unknown` | 78 | 75 | 10 | 0 |  |
-| 34 | ZT0101 | a class type | 76 | 76 | 0 | 0 | ZodObject (9), ZodEffects (5), Hono (3) |
-| 35 | ZT0101 | a nested function | 76 | 76 | 0 | 0 |  |
-| 36 | ZT0101 | a `Promise` | 67 | 67 | 0 | 0 |  |
-| 37 | ZT0101 | an async function | 64 | 64 | 0 | 0 |  |
-| 38 | ZT0101 | `null` | 60 | 59 | 4 | 1 |  |
-| 39 | ZT0101 | a regular expression literal | 55 | 55 | 2 | 0 |  |
-| 40 | ZT0101 | a utility type (`Record`, `Partial`, …) | 54 | 54 | 3 | 0 | Record (25), Partial (16), Readonly (4) |
-| 41 | ZT0101 | `await` | 51 | 51 | 0 | 0 |  |
-| 42 | ZT0101 | a global or undeclared type | 48 | 48 | 0 | 0 | Response (11), PropertyKey (9), Request (6) |
-| 43 | ZT0101 | a type predicate (`x is T`) | 42 | 39 | 0 | 0 |  |
-| 44 | ZT0101 | a typed array other than `Uint8Array` | 39 | 39 | 1 | 0 | Int32Array (25), Uint32Array (15), Uint16Array (4) |
-| 45 | ZT0101 | an optional parameter that is not a `number` | 32 | 30 | 0 | 0 | boolean (21), Uint8Array (9) |
-| 46 | ZT0101 | `for...in` | 31 | 31 | 0 | 0 |  |
-| 47 | ZT0101 | `++`/`--` used as a value | 29 | 27 | 2 | 0 |  |
-| 48 | ZT0101 | a private field (`#x`) | 27 | 27 | 0 | 0 |  |
-| 49 | ZT0101 | a spread argument | 27 | 27 | 0 | 0 |  |
-| 50 | ZT0101 | a tuple type | 27 | 27 | 0 | 0 | [DateType, ParseFlags] (2), [RegExp, ReplacementMap, ReplacementMap] (1), [SecureHeadersCallback \| undefined, string \| st… (1) |
-| 51 | ZT0101 | a rest parameter | 26 | 26 | 1 | 0 |  |
-| 52 | ZT0101 | a literal type | 26 | 1 | 0 | 0 | 1 (1) |
-| 53 | ZT0201 | the global `Error` | 26 | 1 | 0 | 0 | Error.captureStackTrace (1) |
+| 19 | ZT0101 | destructuring | 197 | 195 | 1 | 0 |  |
+| 20 | ZT0103 | `let` without an initializer | 179 | 178 | 1 | 0 |  |
+| 21 | ZT0201 | an imported name | 178 | 178 | 22 | 12 | INVALID (26), getDefaultOptions (15), numericPatterns (15) |
+| 22 | ZT0101 | an array literal | 169 | 166 | 7 | 0 |  |
+| 23 | ZT0101 | `for...of` | 144 | 142 | 0 | 0 |  |
+| 24 | ZT0101 | an array type | 123 | 123 | 4 | 0 | string[] (18), number[] (11), Child[] (7) |
+| 25 | ZT0101 | `switch` | 123 | 122 | 0 | 0 |  |
+| 26 | ZT0101 | a function type | 110 | 110 | 6 | 0 |  |
+| 27 | ZT0101 | an object type literal | 109 | 109 | 0 | 0 |  |
+| 28 | ZT0101 | an intersection type | 107 | 107 | 16 | 0 | DateArg<Date> & {} (97), M & Record<Exclude<keyof M, keyof T["shape"]>, … (2), { enc?: Enc; } & core.$ZodStringFormatParams (2) |
+| 29 | ZT0101 | a template string | 104 | 102 | 0 | 0 |  |
+| 30 | ZT0101 | `try` | 98 | 97 | 0 | 0 |  |
+| 31 | ZT0101 | the type `any` | 89 | 89 | 1 | 0 |  |
+| 32 | ZT0101 | the type `unknown` | 78 | 75 | 10 | 0 |  |
+| 33 | ZT0101 | a class type | 76 | 76 | 0 | 0 | ZodObject (9), ZodEffects (5), Hono (3) |
+| 34 | ZT0101 | a nested function | 76 | 76 | 0 | 0 |  |
+| 35 | ZT0101 | a `Promise` | 67 | 67 | 0 | 0 |  |
+| 36 | ZT0101 | an async function | 64 | 64 | 0 | 0 |  |
+| 37 | ZT0101 | `null` | 60 | 59 | 4 | 1 |  |
+| 38 | ZT0101 | a regular expression literal | 55 | 55 | 2 | 0 |  |
+| 39 | ZT0101 | a utility type (`Record`, `Partial`, …) | 54 | 54 | 3 | 0 | Record (25), Partial (16), Readonly (4) |
+| 40 | ZT0101 | `await` | 51 | 51 | 0 | 0 |  |
+| 41 | ZT0101 | a global or undeclared type | 48 | 48 | 0 | 0 | Response (11), PropertyKey (9), Request (6) |
+| 42 | ZT0101 | a type predicate (`x is T`) | 42 | 39 | 0 | 0 |  |
+| 43 | ZT0101 | a typed array other than `Uint8Array` | 39 | 39 | 11 | 0 | Int32Array (25), Uint32Array (15), Uint16Array (4) |
+| 44 | ZT0101 | an optional parameter that is not a `number` | 32 | 30 | 0 | 0 | boolean (21), Uint8Array (9) |
+| 45 | ZT0101 | `for...in` | 31 | 31 | 0 | 0 |  |
+| 46 | ZT0101 | `++`/`--` used as a value | 29 | 27 | 2 | 0 |  |
+| 47 | ZT0101 | a private field (`#x`) | 27 | 27 | 0 | 0 |  |
+| 48 | ZT0101 | a spread argument | 27 | 27 | 0 | 0 |  |
+| 49 | ZT0101 | a tuple type | 27 | 27 | 0 | 0 | [DateType, ParseFlags] (2), [RegExp, ReplacementMap, ReplacementMap] (1), [SecureHeadersCallback \| undefined, string \| st… (1) |
+| 50 | ZT0101 | a rest parameter | 26 | 26 | 1 | 0 |  |
+| 51 | ZT0101 | a literal type | 26 | 1 | 0 | 0 | 1 (1) |
+| 52 | ZT0201 | the global `Error` | 26 | 1 | 0 | 0 | Error.captureStackTrace (1) |
+| 53 | ZT0101 | an assignment used as a value | 25 | 25 | 6 | 4 |  |
 | 54 | ZT0101 | the type `bigint` | 25 | 25 | 3 | 0 |  |
-| 55 | ZT0101 | an assignment used as a value | 24 | 24 | 5 | 4 |  |
-| 56 | ZT0101 | a default parameter that is not a `number` | 24 | 24 | 0 | 0 | boolean (24) |
-| 57 | ZT0101 | `ArrayBuffer`, `DataView`, `ArrayLike` or `Buffer` | 23 | 23 | 4 | 0 | DataView (13), ArrayBuffer (3), ArrayBufferLike (3) |
-| 58 | ZT0101 | the type `object` | 22 | 22 | 1 | 0 |  |
-| 59 | ZT0101 | a destructuring parameter | 21 | 21 | 0 | 0 |  |
-| 60 | ZT0101 | the type `this` | 20 | 20 | 0 | 0 |  |
-| 61 | ZT0101 | a `RegExp` type | 19 | 19 | 1 | 0 | RegExp (19) |
-| 62 | ZT0101 | a union of literal types | 19 | 19 | 0 | 0 | "min" \| "max" (2), "optin" \| "optout" (2), 0 \| 1 (2) |
-| 63 | ZT0101 | a computed type (indexed, conditional, mapped or `infer`) | 16 | 16 | 1 | 0 | indexed (12), conditional (3), mapped (1) |
-| 64 | ZT0101 | updating a property (`o.x++`) | 14 | 14 | 0 | 0 |  |
-| 65 | ZT0201 | the global `Date` | 14 | 13 | 0 | 0 | Date.now (11), Date (2) |
-| 66 | ZT0105 | loose equality (`==`, `!=`) | 12 | 11 | 1 | 0 |  |
-| 67 | ZT0101 | an iterator or generator type | 11 | 11 | 2 | 0 | AsyncIterable (6), AsyncGenerator (5), Generator (3) |
-| 68 | ZT0201 | the global `globalThis` | 11 | 8 | 0 | 0 | globalThis (6), globalThis.BigInt (1), globalThis.caches (1) |
-| 69 | ZT0101 | `super` | 10 | 10 | 0 | 0 |  |
-| 70 | ZT0101 | a `Map` or `Set` | 10 | 10 | 0 | 0 | Set (6), Map (4), WeakMap (1) |
-| 71 | ZT0101 | the type `Date` | 9 | 9 | 1 | 0 |  |
-| 72 | ZT0101 | the type `never` | 9 | 7 | 0 | 0 |  |
-| 73 | ZT0101 | the `**` operator | 8 | 6 | 4 | 4 |  |
-| 74 | ZT0101 | assigning to a private field | 8 | 8 | 0 | 0 |  |
-| 75 | ZT0101 | calling a value that is not a function name | 8 | 8 | 0 | 0 | a computed member (`o[k]`) (4), another expression (3), a private field (`#x`) (1) |
-| 76 | ZT0101 | using a function as a value | 8 | 8 | 0 | 0 |  |
-| 77 | ZT0201 | an undeclared name | 7 | 7 | 0 | 0 | scanNext (2), Definition (1), Temporal (1) |
-| 78 | ZT0201 | the global `crypto` | 7 | 7 | 0 | 0 | crypto.subtle (4), crypto (2), crypto.randomUUID (1) |
-| 79 | ZT0101 | a `keyof` type | 6 | 6 | 0 | 0 | keyof ValidationTargets (3), keyof Tense (2), keyof Plural (1) |
-| 80 | ZT0101 | a property of Uint8Array | 6 | 5 | 0 | 0 | byteOffset (3), byteLength (2), buffer (1) |
-| 81 | ZT0101 | updating an element (`a[i]++`) | 6 | 6 | 0 | 0 |  |
-| 82 | ZT0201 | a module-level constant that may be read before it is initialized | 6 | 6 | 0 | 0 | ARGON2_SYNC_POINTS (3), NONE (1), PROVEN (1) |
-| 83 | ZT0201 | the global `Boolean` | 6 | 6 | 0 | 0 | Boolean (6) |
-| 84 | ZT0101 | a `Math` function other than floor, trunc, abs, min and max | 5 | 5 | 1 | 0 | Math.ceil (2), Math.imul (1), Math.pow (1) |
-| 85 | ZT0201 | the global `Uint8Array` | 5 | 5 | 1 | 0 | Uint8Array.of (3), Uint8Array.prototype (2) |
-| 86 | ZT0301 | a number operation on number \| undefined | 5 | 5 | 1 | 1 |  |
-| 87 | ZT0201 | a module-level enum | 4 | 4 | 3 | 3 | CharacterCodes._0 (1), CharacterCodes.lineFeed (1), CharacterCodes.space (1) |
-| 88 | ZT0101 | `yield` | 4 | 4 | 0 | 0 |  |
-| 89 | ZT0101 | a `typeof` type | 4 | 2 | 0 | 0 | typeof crypto.subtle (1), typeof schemas.$ZodCustomStringFormat (1) |
-| 90 | ZT0101 | a destructuring assignment | 4 | 4 | 0 | 0 |  |
-| 91 | ZT0101 | a labeled statement | 4 | 4 | 0 | 0 |  |
-| 92 | ZT0101 | a local type declaration | 4 | 4 | 0 | 0 |  |
-| 93 | ZT0101 | a logical or `**` assignment operator | 4 | 4 | 0 | 0 | ??= (4) |
-| 94 | ZT0101 | the `typeof` operator | 4 | 4 | 0 | 0 |  |
-| 95 | ZT0201 | the global `isNaN` | 4 | 4 | 0 | 0 | isNaN (4) |
-| 96 | ZT0201 | the global `Number` | 3 | 3 | 1 | 0 | Number.isSafeInteger (2), Number (1) |
-| 97 | ZT0101 | a BigInt | 3 | 3 | 0 | 0 |  |
-| 98 | ZT0101 | a labeled `continue` | 3 | 3 | 0 | 0 |  |
-| 99 | ZT0101 | a generator function | 2 | 2 | 0 | 0 |  |
-| 100 | ZT0101 | a method call on Uint8Array | 2 | 2 | 0 | 0 | set (1), toHex (1) |
-| 101 | ZT0101 | an `Error` type | 2 | 2 | 0 | 0 | Error (2) |
-| 102 | ZT0101 | assigning to something other than a local variable | 2 | 2 | 0 | 0 |  |
-| 103 | ZT0101 | the comma operator | 2 | 2 | 0 | 0 |  |
-| 104 | ZT0201 | a module-level class | 2 | 2 | 0 | 0 | ZodAny.create (1), _BLAKE2s.prototype (1) |
-| 105 | ZT0201 | the global `Array` | 2 | 2 | 0 | 0 | Array.isArray (2) |
-| 106 | ZT0201 | the global `BigInt` | 2 | 2 | 0 | 0 | BigInt (2) |
-| 107 | ZT0201 | the global `Buffer` | 2 | 2 | 0 | 0 | Buffer.from (2) |
-| 108 | ZT0201 | the global `Function` | 2 | 2 | 0 | 0 | Function (2) |
-| 109 | ZT0201 | the global `Map` | 2 | 2 | 0 | 0 | Map (2) |
-| 110 | ZT0201 | the global `Set` | 2 | 2 | 0 | 0 | Set (2) |
-| 111 | ZT0201 | the global `URL` | 2 | 2 | 0 | 0 | URL (2) |
-| 112 | ZT0201 | the global `document` | 2 | 2 | 0 | 0 | document.createDocumentFragment (1), document.head (1) |
-| 113 | ZT0201 | the global `navigator` | 2 | 2 | 0 | 0 | navigator (1), navigator.userAgent (1) |
-| 114 | ZT0201 | the global `performance` | 2 | 1 | 0 | 0 | performance.now (1) |
-| 115 | ZT0301 | `&&`/`\|\|` on non-boolean values | 2 | 2 | 0 | 0 |  |
-| 116 | ZT0301 | a variable initialized with `undefined` needs a type annotation | 2 | 2 | 0 | 0 |  |
-| 117 | ZT0101 | `Math.min`/`Math.max` with other than 2 arguments | 1 | 1 | 1 | 0 | Math.max (1) |
-| 118 | ZT0101 | a class expression | 1 | 1 | 0 | 0 |  |
-| 119 | ZT0101 | a labeled `break` | 1 | 1 | 0 | 0 |  |
-| 120 | ZT0101 | a nested class | 1 | 1 | 0 | 0 |  |
-| 121 | ZT0101 | a tagged template | 1 | 1 | 0 | 0 |  |
-| 122 | ZT0101 | an enum type | 1 | 1 | 0 | 0 | ParseErrorCode (1) |
-| 123 | ZT0101 | the `void` operator | 1 | 1 | 0 | 0 |  |
-| 124 | ZT0201 | the global `ArrayBuffer` | 1 | 1 | 0 | 0 | ArrayBuffer.isView (1) |
-| 125 | ZT0201 | the global `File` | 1 | 1 | 0 | 0 | File (1) |
-| 126 | ZT0201 | the global `Object` | 1 | 1 | 0 | 0 | Object.getPrototypeOf (1), Object.prototype (1) |
-| 127 | ZT0201 | the global `Promise` | 1 | 1 | 0 | 0 | Promise (1) |
-| 128 | ZT0201 | the global `String` | 1 | 1 | 0 | 0 | String (1) |
-| 129 | ZT0201 | the global `Uint32Array` | 1 | 1 | 0 | 0 | Uint32Array.of (1) |
-| 130 | ZT0301 | `?:` with branches of different types | 1 | 1 | 0 | 0 |  |
+| 55 | ZT0101 | a default parameter that is not a `number` | 24 | 24 | 0 | 0 | boolean (24) |
+| 56 | ZT0101 | `ArrayBuffer`, `DataView`, `ArrayLike` or `Buffer` | 23 | 23 | 4 | 0 | DataView (13), ArrayBuffer (3), ArrayBufferLike (3) |
+| 57 | ZT0101 | the type `object` | 22 | 22 | 1 | 0 |  |
+| 58 | ZT0101 | a destructuring parameter | 21 | 21 | 0 | 0 |  |
+| 59 | ZT0101 | the type `this` | 20 | 20 | 0 | 0 |  |
+| 60 | ZT0101 | a `RegExp` type | 19 | 19 | 1 | 0 | RegExp (19) |
+| 61 | ZT0101 | a union of literal types | 19 | 19 | 0 | 0 | "min" \| "max" (2), "optin" \| "optout" (2), 0 \| 1 (2) |
+| 62 | ZT0101 | a computed type (indexed, conditional, mapped or `infer`) | 16 | 16 | 1 | 0 | indexed (12), conditional (3), mapped (1) |
+| 63 | ZT0101 | updating a property (`o.x++`) | 14 | 14 | 0 | 0 |  |
+| 64 | ZT0201 | the global `Date` | 14 | 13 | 0 | 0 | Date.now (11), Date (2) |
+| 65 | ZT0105 | loose equality (`==`, `!=`) | 12 | 11 | 1 | 0 |  |
+| 66 | ZT0101 | an iterator or generator type | 11 | 11 | 2 | 0 | AsyncIterable (6), AsyncGenerator (5), Generator (3) |
+| 67 | ZT0201 | the global `globalThis` | 11 | 8 | 0 | 0 | globalThis (6), globalThis.BigInt (1), globalThis.caches (1) |
+| 68 | ZT0101 | `super` | 10 | 10 | 0 | 0 |  |
+| 69 | ZT0101 | a `Map` or `Set` | 10 | 10 | 0 | 0 | Set (6), Map (4), WeakMap (1) |
+| 70 | ZT0101 | the type `Date` | 9 | 9 | 1 | 0 |  |
+| 71 | ZT0101 | the type `never` | 9 | 7 | 0 | 0 |  |
+| 72 | ZT0101 | the `**` operator | 8 | 6 | 4 | 4 |  |
+| 73 | ZT0101 | assigning to a private field | 8 | 8 | 0 | 0 |  |
+| 74 | ZT0101 | calling a value that is not a function name | 8 | 8 | 0 | 0 | a computed member (`o[k]`) (4), another expression (3), a private field (`#x`) (1) |
+| 75 | ZT0101 | using a function as a value | 8 | 8 | 0 | 0 |  |
+| 76 | ZT0201 | an undeclared name | 7 | 7 | 0 | 0 | scanNext (2), Definition (1), Temporal (1) |
+| 77 | ZT0201 | the global `crypto` | 7 | 7 | 0 | 0 | crypto.subtle (4), crypto (2), crypto.randomUUID (1) |
+| 78 | ZT0101 | a `keyof` type | 6 | 6 | 0 | 0 | keyof ValidationTargets (3), keyof Tense (2), keyof Plural (1) |
+| 79 | ZT0101 | a property of Uint8Array | 6 | 5 | 0 | 0 | byteOffset (3), byteLength (2), buffer (1) |
+| 80 | ZT0201 | a module-level constant that may be read before it is initialized | 6 | 6 | 0 | 0 | ARGON2_SYNC_POINTS (3), NONE (1), PROVEN (1) |
+| 81 | ZT0201 | the global `Boolean` | 6 | 6 | 0 | 0 | Boolean (6) |
+| 82 | ZT0101 | a `Math` function other than floor, trunc, abs, min and max | 5 | 5 | 1 | 0 | Math.ceil (2), Math.imul (1), Math.pow (1) |
+| 83 | ZT0201 | the global `Uint8Array` | 5 | 5 | 1 | 0 | Uint8Array.of (3), Uint8Array.prototype (2) |
+| 84 | ZT0301 | a number operation on number \| undefined | 5 | 5 | 1 | 1 |  |
+| 85 | ZT0201 | a module-level enum | 4 | 4 | 3 | 3 | CharacterCodes._0 (1), CharacterCodes.lineFeed (1), CharacterCodes.space (1) |
+| 86 | ZT0101 | `yield` | 4 | 4 | 0 | 0 |  |
+| 87 | ZT0101 | a `typeof` type | 4 | 2 | 0 | 0 | typeof crypto.subtle (1), typeof schemas.$ZodCustomStringFormat (1) |
+| 88 | ZT0101 | a destructuring assignment | 4 | 4 | 0 | 0 |  |
+| 89 | ZT0101 | a labeled statement | 4 | 4 | 0 | 0 |  |
+| 90 | ZT0101 | a local type declaration | 4 | 4 | 0 | 0 |  |
+| 91 | ZT0101 | a logical or `**` assignment operator | 4 | 4 | 0 | 0 | ??= (4) |
+| 92 | ZT0101 | the `typeof` operator | 4 | 4 | 0 | 0 |  |
+| 93 | ZT0201 | the global `isNaN` | 4 | 4 | 0 | 0 | isNaN (4) |
+| 94 | ZT0201 | the global `Number` | 3 | 3 | 1 | 0 | Number.isSafeInteger (2), Number (1) |
+| 95 | ZT0101 | a BigInt | 3 | 3 | 0 | 0 |  |
+| 96 | ZT0101 | a labeled `continue` | 3 | 3 | 0 | 0 |  |
+| 97 | ZT0101 | a generator function | 2 | 2 | 0 | 0 |  |
+| 98 | ZT0101 | a method call on Uint8Array | 2 | 2 | 0 | 0 | set (1), toHex (1) |
+| 99 | ZT0101 | an `Error` type | 2 | 2 | 0 | 0 | Error (2) |
+| 100 | ZT0101 | assigning to something other than a local variable | 2 | 2 | 0 | 0 |  |
+| 101 | ZT0101 | the comma operator | 2 | 2 | 0 | 0 |  |
+| 102 | ZT0201 | a module-level class | 2 | 2 | 0 | 0 | ZodAny.create (1), _BLAKE2s.prototype (1) |
+| 103 | ZT0201 | the global `Array` | 2 | 2 | 0 | 0 | Array.isArray (2) |
+| 104 | ZT0201 | the global `BigInt` | 2 | 2 | 0 | 0 | BigInt (2) |
+| 105 | ZT0201 | the global `Buffer` | 2 | 2 | 0 | 0 | Buffer.from (2) |
+| 106 | ZT0201 | the global `Function` | 2 | 2 | 0 | 0 | Function (2) |
+| 107 | ZT0201 | the global `Map` | 2 | 2 | 0 | 0 | Map (2) |
+| 108 | ZT0201 | the global `Set` | 2 | 2 | 0 | 0 | Set (2) |
+| 109 | ZT0201 | the global `URL` | 2 | 2 | 0 | 0 | URL (2) |
+| 110 | ZT0201 | the global `document` | 2 | 2 | 0 | 0 | document.createDocumentFragment (1), document.head (1) |
+| 111 | ZT0201 | the global `navigator` | 2 | 2 | 0 | 0 | navigator (1), navigator.userAgent (1) |
+| 112 | ZT0201 | the global `performance` | 2 | 1 | 0 | 0 | performance.now (1) |
+| 113 | ZT0301 | `&&`/`\|\|` on non-boolean values | 2 | 2 | 0 | 0 |  |
+| 114 | ZT0301 | a variable initialized with `undefined` needs a type annotation | 2 | 2 | 0 | 0 |  |
+| 115 | ZT0101 | `Math.min`/`Math.max` with other than 2 arguments | 1 | 1 | 1 | 0 | Math.max (1) |
+| 116 | ZT0101 | a class expression | 1 | 1 | 0 | 0 |  |
+| 117 | ZT0101 | a labeled `break` | 1 | 1 | 0 | 0 |  |
+| 118 | ZT0101 | a nested class | 1 | 1 | 0 | 0 |  |
+| 119 | ZT0101 | a tagged template | 1 | 1 | 0 | 0 |  |
+| 120 | ZT0101 | an enum type | 1 | 1 | 0 | 0 | ParseErrorCode (1) |
+| 121 | ZT0101 | the `void` operator | 1 | 1 | 0 | 0 |  |
+| 122 | ZT0201 | the global `ArrayBuffer` | 1 | 1 | 0 | 0 | ArrayBuffer.isView (1) |
+| 123 | ZT0201 | the global `File` | 1 | 1 | 0 | 0 | File (1) |
+| 124 | ZT0201 | the global `Object` | 1 | 1 | 0 | 0 | Object.getPrototypeOf (1), Object.prototype (1) |
+| 125 | ZT0201 | the global `Promise` | 1 | 1 | 0 | 0 | Promise (1) |
+| 126 | ZT0201 | the global `String` | 1 | 1 | 0 | 0 | String (1) |
+| 127 | ZT0201 | the global `Uint32Array` | 1 | 1 | 0 | 0 | Uint32Array.of (1) |
+| 128 | ZT0301 | `?:` with branches of different types | 1 | 1 | 0 | 0 |  |

@@ -31,6 +31,27 @@ fn have(cmd: &str) -> bool {
     Command::new(cmd).arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
+/// The message of a program's `// c-only:` line, if it has one.
+fn c_only(p: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(p).unwrap();
+    text.lines().find_map(|l| l.strip_prefix("// c-only: ")).map(|m| m.trim().to_string())
+}
+
+/// `every_engine_agrees` leaves the Rust and Rattle backends out of a program
+/// only if the Rust emitter, which they share, refuses it, and says why.
+#[test]
+fn c_only_programs_are_refused() {
+    let mut n = 0;
+    let out = std::env::temp_dir().join(format!("zoni-c-only-{}", std::process::id()));
+    for p in programs() {
+        let Some(want) = c_only(&p) else { continue };
+        let (ok, text) = zoni(&["build", "--backend", "rust", p.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+        assert!(!ok && text.contains(&want), "{}: {text}", p.display());
+        n += 1;
+    }
+    assert!(n > 0);
+}
+
 #[test]
 fn every_engine_agrees() {
     let node = have("node");
@@ -61,11 +82,14 @@ fn every_engine_agrees() {
                     cmd.arg("--addon-bun");
                 }
             }
-            if rustc {
+            // `// c-only: message`: a program the Rust and Rattle backends
+            // refuse, with that message (see `c_only_programs_are_refused`).
+            let c_only = c_only(p).is_some();
+            if rustc && !c_only {
                 cmd.arg("--rust");
             }
             // A bootstrapped Rattle checkout (see `zoni build --backend rattle`).
-            if std::env::var_os("ZONI_RATTLE").is_some() {
+            if std::env::var_os("ZONI_RATTLE").is_some() && !c_only {
                 cmd.arg("--rattle");
                 // Proved builds go through Bazel (ZONI_BAZEL).
                 if std::env::var_os("ZONI_BAZEL").is_some() {
@@ -436,6 +460,19 @@ fn hidden_allocation_is_caught() {
     assert!(text.contains("ZV0102"), "{text}");
     assert!(text.contains("calls `fieldMatches`"), "{text}");
     assert!(text.contains("buf.slice(at, at + name.length)"), "{text}");
+}
+
+/// A write that the declared effects do not allow is reported with the path
+/// to it, here through a call and a view (journal E35).
+#[test]
+fn undeclared_writes_are_caught() {
+    let (ok, text) = zoni(&["verify", "tests/effects/undeclared_write.ts"]);
+    assert!(!ok, "{text}");
+    for want in ["ZV0101", "`mutate(out)`", "calls `put`", "writes to an element of `a`"] {
+        assert!(text.contains(want), "no {want:?} in {text}");
+    }
+    // Evidence does not say that a function leaves alone what it writes.
+    assert!(text.contains("attached, and changed only by the call itself"), "{text}");
 }
 
 /// `zoni prove`'s limit per obligation, in milliseconds, where a test
@@ -1245,6 +1282,31 @@ fn addon_shared_memory() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Writes at the boundary (journal E35): made in place, also where arguments
+/// overlap, and refused for shared memory, which is copied for a call.
+#[test]
+fn addon_writes() {
+    if !have("clang") || !have("node") {
+        eprintln!("skipping: needs clang and node");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("zoni-addon-writes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = dir.join("writes.node");
+    let (ok, text) = zoni(&["build", "--target", "node", "tests/addon/writes.ts", "-o", lib.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    let mut hosts = vec!["node"];
+    if have("bun") {
+        hosts.push("bun");
+    }
+    for host in hosts {
+        let out = Command::new("timeout").arg("60").arg(host).arg(root().join("tests/addon/writes.cjs")).arg(&lib).output().unwrap();
+        assert!(out.status.success(), "{host}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n", "{host}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Worker threads that exit leave no arena behind: blocks larger than the
 /// retained one are freed after each call, and the rest when the
 /// environment is torn down.
@@ -1410,6 +1472,13 @@ fn challenge_finds_weak_specifications() {
     }
     let (ok, _) = zoni(&["challenge", "examples/packet/packet.ts", "--function", "readLength"]);
     assert!(ok, "no survivors: exit 0");
+
+    // Writes to a byte array are what such a function does (journal E35).
+    let (ok, text) = zoni(&["challenge", "tests/challenge/weak_write.ts"]);
+    assert!(!ok && text.contains("SURVIVED    [missing-mutation] drops the write `out[1] = 7`"), "{text}");
+    assert!(!text.contains("SURVIVED    [missing-mutation] drops the write `out[0] = 3`"), "{text}");
+    let (ok, text) = zoni(&["challenge", "tests/challenge/strong_write.ts"]);
+    assert!(ok && text.contains(" 0 survived"), "{text}");
 }
 
 /// The JSON validator (`examples/json`) on its fixed corpus: every case's

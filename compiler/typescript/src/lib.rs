@@ -265,10 +265,35 @@ fn lower_functions(mut lw: Lowerer, mut module: Module, native: &[FnLike], skipp
         }
     }
     let ok = !lw.diags.iter().any(|d| d.is_error());
+    // Only with every function translated: a call in a module that lacks one
+    // names a function that is not there.
+    if ok {
+        lw.diags.extend(clause_writes(&module).into_iter().map(|(_, d)| d));
+    }
+    let ok = !lw.diags.iter().any(|d| d.is_error());
     if ok {
         lw.diags.extend(zoni_core::check::check_module(&module));
     }
     Lowered { module, diagnostics: lw.diags, skipped }
+}
+
+/// A clause describes the function and never runs, so it cannot write: an
+/// error for each call in one to a function that does, with the index of the
+/// function it is in.
+fn clause_writes(m: &Module) -> Vec<(usize, Diagnostic)> {
+    let stores = zoni_core::ir::stores(m);
+    if !stores.contains(&true) {
+        return vec![];
+    }
+    let mut out = vec![];
+    for (i, f) in m.functions.iter().enumerate() {
+        for (span, g) in zoni_core::check::storing_clause_calls(m, f, &stores) {
+            let d = Diagnostic::error(codes::CONTRACT, span, format!("a contract clause cannot call `{}`, which writes to a byte array", m.functions[g as usize].name))
+                .with_note("clauses are never executed, so they can only read");
+            out.push((i, d));
+        }
+    }
+    out
 }
 
 fn fn_name(f: &ast::Function) -> String {
@@ -1225,6 +1250,9 @@ struct FnCx {
     ret: TsTy,
     /// Statements hoisted ahead of the statement being lowered.
     pre: Vec<Stmt>,
+    /// The statement being lowered has called a native function so far. The
+    /// call may write to a byte array, so nothing may be hoisted before it.
+    called: bool,
     /// Inside a short-circuit or conditional operand, where hoisting would
     /// change how often an expression runs.
     conditional_depth: u32,
@@ -1339,6 +1367,7 @@ fn new_cx(lw: &Lowerer, f: &FnLike, param_tys: &[Option<TsTy>], ret: Option<TsTy
         scopes: vec![Scope::default()],
         ret: ret.unwrap_or(TsTy::Void),
         pre: vec![],
+        called: false,
         conditional_depth: 0,
         loop_depth: 0,
         result_ty: None,
@@ -2000,8 +2029,19 @@ impl<'s> Lowerer<'s> {
                         match e {
                             "alloc" => effs.push(Effect::Alloc),
                             "panic" => effs.push(Effect::Panic),
+                            m if m.starts_with("mutate(") && m.ends_with(')') => {
+                                let name = m["mutate(".len()..m.len() - 1].trim();
+                                let bytes = Ty::slice(Ty::Int(IntTy::U8));
+                                match params.iter().position(|&p| cx.locals[p as usize].name == name && cx.locals[p as usize].ty == bytes) {
+                                    Some(i) => effs.push(Effect::Mutate(i as u32)),
+                                    None => {
+                                        self.err(codes::CONTRACT, d.span, format!("`mutate({name})` does not name a `Uint8Array` parameter"));
+                                        ok = false;
+                                    }
+                                }
+                            }
                             other => {
-                                self.err(codes::CONTRACT, d.span, format!("unknown effect `{other}` (known: alloc, panic)"));
+                                self.err(codes::CONTRACT, d.span, format!("unknown effect `{other}` (known: alloc, panic, mutate(<parameter>))"));
                                 ok = false;
                             }
                         }
@@ -2223,6 +2263,7 @@ impl<'s> Lowerer<'s> {
 
     fn stmt(&mut self, cx: &mut FnCx, s: &Statement) -> Option<Block> {
         let span = sp(s.span());
+        cx.called = false;
         let one = |kind| Some(vec![Stmt { kind, span }]);
         match s {
             Statement::EmptyStatement(_) => Some(vec![]),
@@ -2242,6 +2283,9 @@ impl<'s> Lowerer<'s> {
                 if cond.is_none() && !self.collect {
                     return None;
                 }
+                // What the condition needs first (a copy) runs before the
+                // `if`, not in its first branch.
+                let mut out = std::mem::take(&mut cx.pre);
                 let (yes, no) = (self.narrowings(cx, &i.test, true), self.narrowings(cx, &i.test, false));
                 let mark = cx.narrowed.len();
                 cx.narrowed.extend(yes.iter().copied());
@@ -2260,7 +2304,8 @@ impl<'s> Lowerer<'s> {
                 } else if i.alternate.as_ref().is_some_and(always_exits) {
                     cx.narrowed_after.extend(yes);
                 }
-                one(StmtKind::If { cond, then_, else_ })
+                out.append(&mut one(StmtKind::If { cond, then_, else_ })?);
+                Some(out)
             }
             Statement::WhileStatement(w) => {
                 let (inv, dec) = self.loop_invariants(cx, &w.body)?;
@@ -2678,6 +2723,9 @@ impl<'s> Lowerer<'s> {
         let span = sp(e.span());
         match e {
             Expression::AssignmentExpression(a) => {
+                if let ast::AssignmentTarget::ComputedMemberExpression(m) = &a.left {
+                    return self.element_assignment(cx, m, a, span);
+                }
                 let ast::AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left else {
                     self.unsupported(a.span, "assigning to anything but a local variable");
                     self.key(analyze::target_key(&a.left, "assigning to"), "")?;
@@ -2692,24 +2740,7 @@ impl<'s> Lowerer<'s> {
                 let value = if a.operator == A::Assign {
                     rhs
                 } else {
-                    let op = match a.operator {
-                        A::Addition => ast::BinaryOperator::Addition,
-                        A::Subtraction => ast::BinaryOperator::Subtraction,
-                        A::Multiplication => ast::BinaryOperator::Multiplication,
-                        A::Division => ast::BinaryOperator::Division,
-                        A::Remainder => ast::BinaryOperator::Remainder,
-                        A::ShiftLeft => ast::BinaryOperator::ShiftLeft,
-                        A::ShiftRight => ast::BinaryOperator::ShiftRight,
-                        A::ShiftRightZeroFill => ast::BinaryOperator::ShiftRightZeroFill,
-                        A::BitwiseOR => ast::BinaryOperator::BitwiseOR,
-                        A::BitwiseXOR => ast::BinaryOperator::BitwiseXOR,
-                        A::BitwiseAnd => ast::BinaryOperator::BitwiseAnd,
-                        _ => {
-                            self.unsupported(a.span, "this assignment operator");
-                            self.key("a logical or `**` assignment operator", a.operator.as_str())?;
-                            return None;
-                        }
-                    };
+                    let op = self.assignment_op(a)?;
                     let cur = (Expr::var(b.var, b.ty.core(), sp(id.span)), b.ty);
                     self.binary(cx, op, cur, rhs, a.span)?
                 };
@@ -2717,6 +2748,16 @@ impl<'s> Lowerer<'s> {
                 Some(vec![Stmt { kind: StmtKind::Assign { var: b.var, value }, span }])
             }
             Expression::UpdateExpression(u) => {
+                if let ast::SimpleAssignmentTarget::ComputedMemberExpression(m) = &u.argument {
+                    // `a[i]++`: ToNumber of the element, plus one.
+                    let (mut out, slice, mut index) = self.element_target(cx, m)?;
+                    let old = self.element_value(cx, &mut out, &slice, &mut index, span);
+                    let old = self.number(cx, old, u.span)?;
+                    let op = if u.operator == ast::UpdateOperator::Increment { BinOp::Add } else { BinOp::Sub };
+                    let value = Expr::binary(op, old, Expr::lit_f64(1.0, span), Ty::F64, span);
+                    out.push(js_store(slice, index, value, span));
+                    return Some(out);
+                }
                 let ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument else {
                     self.unsupported(u.span, "updating anything but a local variable");
                     self.key(analyze::simple_target_key(&u.argument), "")?;
@@ -2748,6 +2789,96 @@ impl<'s> Lowerer<'s> {
                 Some(vec![Stmt { kind: StmtKind::Expr(e), span }])
             }
         }
+    }
+
+    /// The binary operator of a compound assignment.
+    fn assignment_op(&mut self, a: &ast::AssignmentExpression) -> Option<ast::BinaryOperator> {
+        use ast::AssignmentOperator as A;
+        Some(match a.operator {
+            A::Addition => ast::BinaryOperator::Addition,
+            A::Subtraction => ast::BinaryOperator::Subtraction,
+            A::Multiplication => ast::BinaryOperator::Multiplication,
+            A::Division => ast::BinaryOperator::Division,
+            A::Remainder => ast::BinaryOperator::Remainder,
+            A::ShiftLeft => ast::BinaryOperator::ShiftLeft,
+            A::ShiftRight => ast::BinaryOperator::ShiftRight,
+            A::ShiftRightZeroFill => ast::BinaryOperator::ShiftRightZeroFill,
+            A::BitwiseOR => ast::BinaryOperator::BitwiseOR,
+            A::BitwiseXOR => ast::BinaryOperator::BitwiseXOR,
+            A::BitwiseAnd => ast::BinaryOperator::BitwiseAnd,
+            _ => {
+                self.unsupported(a.span, "this assignment operator");
+                self.key("a logical or `**` assignment operator", a.operator.as_str())?;
+                return None;
+            }
+        })
+    }
+
+    /// `a[i] = v` and `a[i] op= v` on a `Uint8Array`. JavaScript evaluates
+    /// the array, the index, (for `op=`) the element, then `v`, and stores
+    /// `ToUint8(v)` if the index names an element. The statements keep that
+    /// order; `JsStore` evaluates its operands in order too.
+    fn element_assignment(&mut self, cx: &mut FnCx, m: &ast::ComputedMemberExpression, a: &ast::AssignmentExpression, span: Span) -> Option<Block> {
+        let (mut out, slice, mut index) = self.element_target(cx, m)?;
+        let value = if a.operator == ast::AssignmentOperator::Assign {
+            let v = self.expr(cx, &a.right)?;
+            out.append(&mut cx.pre);
+            v
+        } else {
+            let op = self.assignment_op(a)?;
+            let old = self.element_value(cx, &mut out, &slice, &mut index, span);
+            let rhs = self.expr(cx, &a.right)?;
+            out.append(&mut cx.pre);
+            self.binary(cx, op, old, rhs, a.span)?
+        };
+        let value = self.number(cx, value, a.right.span())?;
+        out.push(js_store(slice, index, value, span));
+        Some(out)
+    }
+
+    /// The array and index of an element that is assigned, and the
+    /// statements that come before them. The array is a variable. An index
+    /// may be `i++` (or `--i`, and so on) on a local: the only assignment
+    /// used as a value.
+    fn element_target(&mut self, cx: &mut FnCx, m: &ast::ComputedMemberExpression) -> Option<(Block, Expr, Expr)> {
+        let obj = self.expr(cx, &m.object)?;
+        if obj.1 != TsTy::Bytes {
+            self.unsupported(m.span, &format!("assigning to an element of {}", obj.1.describe()));
+            self.key("assigning to an element of something other than a `Uint8Array`", obj.1.describe())?;
+            return None;
+        }
+        let mut out = std::mem::take(&mut cx.pre);
+        let slice = if matches!(obj.0.kind, ExprKind::Var(_)) { obj.0 } else { hidden_let(cx, &mut out, obj.0) };
+        let index = if let Expression::UpdateExpression(u) = m.expression.without_parentheses() {
+            let ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &u.argument else {
+                self.unsupported(u.span, "`++`/`--` used as a value")?;
+                return None;
+            };
+            let mut update = self.expr_stmt(cx, m.expression.without_parentheses())?;
+            let b = self.lookup(cx, id.name.as_str(), id.span)?;
+            let now = Expr::var(b.var, Ty::F64, sp(id.span));
+            let index = if u.prefix { now } else { hidden_let(cx, &mut out, now) };
+            out.append(&mut update);
+            index
+        } else {
+            let i = self.expr(cx, &m.expression)?;
+            let i = self.number(cx, i, m.expression.span())?;
+            out.append(&mut cx.pre);
+            i
+        };
+        Some((out, slice, index))
+    }
+
+    /// The element's value before a compound assignment, read now. The read
+    /// and the store both use `index`, which JavaScript evaluates once: it
+    /// becomes a variable unless it is one or a literal.
+    fn element_value(&mut self, cx: &mut FnCx, out: &mut Block, slice: &Expr, index: &mut Expr, span: Span) -> TExpr {
+        if !matches!(index.kind, ExprKind::Var(_) | ExprKind::Lit(_)) {
+            let i = index.clone();
+            *index = hidden_let(cx, out, i);
+        }
+        let read = Expr::intrinsic(Intrinsic::JsIndex, vec![slice.clone(), index.clone()], TsTy::ByteOrUndefined.core(), span);
+        (hidden_let(cx, out, read), TsTy::ByteOrUndefined)
     }
 
     // ---- names --------------------------------------------------------------
@@ -3277,6 +3408,7 @@ impl<'s> Lowerer<'s> {
                 for p in &sig.params[given..] {
                     vals.push(Expr::new(ExprKind::None, p.core(), span));
                 }
+                cx.called = true;
                 Some((Expr::new(ExprKind::Call(sig.id, vals), sig.ret.core(), span), sig.ret))
             }
             Expression::StaticMemberExpression(m) => {
@@ -3312,8 +3444,14 @@ impl<'s> Lowerer<'s> {
                         let vec_ty = Ty::Vec(Box::new(Ty::Int(IntTy::U8)));
                         let v = new_hidden_local(cx, vec_ty.clone(), span);
                         let copy = Expr::intrinsic(Intrinsic::SliceToVec, vec![view], vec_ty.clone(), span);
-                        cx.pre.push(Stmt { kind: StmtKind::Let { var: v, init: copy }, span });
                         let as_slice = Expr::intrinsic(Intrinsic::VecAsSlice, vec![Expr::var(v, vec_ty, span)], TsTy::Bytes.core(), span);
+                        if cx.called {
+                            // An earlier part of the statement called a
+                            // function, which may have written the bytes:
+                            // copy them here, not ahead of the statement.
+                            return Some((let_in((v, copy), as_slice, span), TsTy::Bytes));
+                        }
+                        cx.pre.push(Stmt { kind: StmtKind::Let { var: v, init: copy }, span });
                         Some((as_slice, TsTy::Bytes))
                     }
                     _ => {
@@ -3542,6 +3680,20 @@ fn always_exits(s: &Statement) -> bool {
         Statement::IfStatement(i) => always_exits(&i.consequent) && i.alternate.as_ref().is_some_and(always_exits),
         _ => false,
     }
+}
+
+/// Bind `e` to a new local in `out`; the local.
+fn hidden_let(cx: &mut FnCx, out: &mut Block, e: Expr) -> Expr {
+    let (ty, span) = (e.ty.clone(), e.span);
+    let var = new_hidden_local(cx, ty.clone(), span);
+    out.push(Stmt { kind: StmtKind::Let { var, init: e }, span });
+    Expr::var(var, ty, span)
+}
+
+/// `slice[index] = ToUint8(value)`.
+fn js_store(slice: Expr, index: Expr, value: Expr, span: Span) -> Stmt {
+    let value = Expr::intrinsic(Intrinsic::JsToUint8, vec![value], Ty::Int(IntTy::U8), span);
+    Stmt { kind: StmtKind::JsStore { slice, index, value }, span }
 }
 
 fn new_hidden_local(cx: &mut FnCx, ty: Ty, span: Span) -> VarId {

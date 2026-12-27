@@ -1416,3 +1416,47 @@ The speedup this entry was meant to unlock needs `scan` to be proved (*Known lim
 - The full suite passes, with the Rattle contract test. `every_engine_agrees` compares up to four programs at once and took 301 s instead of 423 s, with other jobs running in both cases.
 
 **Docs updated at merge.** STATE.md (backlog item 1, WS1, WS4) and STATUS.md (SMT proofs row).
+
+## 2026-12-27 · E35: Writing to byte arrays from TypeScript
+
+**Question.** Codecs and hash functions write into a `Uint8Array`. Zoni could only read one. JavaScript gives no promise that two arrays are apart: `f(a, a)` and `f(a, a.subarray(1))` are ordinary calls. Can writes be added without assuming anything about aliasing, in every engine and in the proofs that remove run-time checks?
+
+**Design.**
+- *One statement in Core*, `js_store(s, i, v)`: ECMAScript's integer-indexed set on a `&[u8]`. The index may be any number; if it does not name an element nothing happens. It never traps, so it adds no proof obligation. `js_to_uint8` converts the value. Compound assignment and `++`/`--` are lowered by the frontend to a read, an operation and a store, with the array and the index evaluated once.
+- *Slices are references.* The interpreter's slices share a buffer. The C backend passes the pointers it always passed, without `restrict`, and writes through a character type, which C's aliasing rules allow.
+- *Memory in the prover.* In a function that can store, itself or in a call, memory is one array of bytes indexed by address, held like a local variable, and a slice is an address and a length. The parameters' addresses are unconstrained, so every way they can overlap is covered. Loops and modular calls that may write replace memory with an unknown one. The stored value is reduced modulo 256 in the encoding too, so that the fact "an element is between 0 and 255" stays true whatever is stored. Functions that cannot store keep one array per slice, and their queries did not change.
+- *Copies.* `slice()` returns memory apart from the parameters and from earlier copies. The first version forgot all of memory at a copy, which was sound but proved nothing after one. An exact `lambda` proved the true goals in 0.06 s and made Z3 run out of time on the false ones, which then had no counterexample. The definition is now instantiated by hand at each address that is read.
+- *Clauses* read the bytes at the time they speak of, and cannot call a function that writes. A recursive function's measure is evaluated on the memory at entry.
+- *Effects.* `mutate(param)` is inferred through views, reassigned locals and calls, and checked against `"effects { .. }"`.
+- *What a call left behind is part of its result.* `zoni run`, executables, addon runners, `zoni diff` and `zoni challenge` show and compare the bytes of every argument the function may write. A mutant that drops a write is a new family of `zoni challenge`.
+- *Shared memory at the addon boundary* is copied before a call that reads it (E28). Writes to a copy would be lost, so an argument the function may write must be over unshared memory, or the call throws a TypeError.
+- *The Rust and Rattle backends refuse* a program with a store: their slices are Rust borrows, which cannot overlap.
+
+**Also changed.** The default end of `slice` and `subarray` is the constant `Infinity`, which the prover encoded in floating point. It is now the length. Queries about slices with a default end went from between 4 and 16 seconds to about 0.1 seconds in the new soundness tests, run five at a time.
+
+The trap proofs of a build run under a fixed Z3 resource budget so that the machine's load does not matter, with a wall-clock limit of 30 seconds per query behind it. The comparison below found that limit deciding: with other jobs running, `ts_optional_params.ts` and `ts_infer_return.ts` built with different sets of proved functions from one run to the next, with old and new versions alike. Losing a proof only keeps checks, but TRUST.md said it could not happen. The limit is now two minutes, as for strict builds, and TRUST.md states it.
+
+**Results.**
+- *Corpus:* 63 of 3138 functions are eligible, 57 before. The six new ones are fflate's `wbits`, `wbits16`, `wfblk` and `wbytes`, and noble-hashes' `setBig32` and `setLittle32`. Copied out of the corpus with the directive added, each agrees with Node in 400 generated cases, in both interpreters and compiled. Assigning to an element blocked 200 functions, and nearly all of them have other blockers.
+- *Conformance:* `tests/conformance/element_writes*.ts`, 2,712 cases across Node, Core, lowered Core, the executable and the addon under Node and Bun, no mismatch.
+- *Soundness:* `tests/soundness/ts_element_writes.ts` states 27 expectations: overlapping parameters, views, copies and copies of copies, loops, inlined and modular calls, measures over bytes, conversion. 
+- *Existing programs* (main 18a0fe9 against this change, the 181 `.ts` and `.zn` files of `tests` except `tests/reject`, `examples` and `bench`). The text of the queries sent to Z3 is the same for every file, with and without `--lowered`, except two that use `slice` or `subarray` with a default end (the change above) and one that exceeded the time limit (`bench/params/helpers.ts --lowered`). Of the results compared, 1,429 are the same and no function lost a proof; 34 of the comparisons ran out of time on a loaded machine.
+
+**Independent adversarial review (the eighteenth).** About 840 random programs (476,000 runs) with views, copies, loops and calls that overlap, under Node, both interpreters, the executable and the addon, 117 of them with the C built with ASan and UBSan; about 890 `ensures` and 340 invariants reported as proved, each checked on 3,000 inputs, most of them overlapping; and `mutate(..)` against the arrays actually changed for 657 functions. It found no defect in the prover's memory model, the C backend, the addon or the effects, and two in the TypeScript frontend, one of them critical. Its verdict was to ship after fixes.
+
+| Finding | Fix |
+| --- | --- |
+| **The index of `a[i] op= v` and `a[i]++` was evaluated twice.** With `a[next(a)] += 1`, where `next` writes, every engine disagreed with Node, and since the mistake was in the translation to Core, Z3 proved contracts that are false in JavaScript and a strict build accepted them. No test had a call that writes in the index of a compound assignment | The index becomes a variable, as the comment said it did. `indexOnce` in `element_writes_compound.ts`, `once` and `twice` in `tests/soundness/ts_element_writes.ts` |
+| **A panic replaced the diagnostics.** The new check of clauses walked the calls of a module from which functions that did not translate were missing, so a file with an unrelated error could crash `check`, `prove`, `build` and `diff` | The check runs only on complete modules, in the frontend and in the Core checker. `tests/reject/error_before_call.ts` |
+| Older: `if (f(a.slice())) ..` was refused with an internal error (ZC0001), because the copy was placed in the first branch | It is placed before the `if`. `copyInCondition` in `element_writes_memory.ts` |
+| Older: executables printed some numbers just below a power of two with a digit too many (`2 ** -24` as `5.9604644775390625e-8`) | The digits on the other side are tried too. Compared with Node on 810,489 numbers: every power of two with its neighbors, and random bit patterns. `tests/conformance/number_display.ts` |
+| Not reproduced: a counterexample that Z3 gives only in part could panic | It is no counterexample |
+
+After the fixes, 52 more random programs with calls in such indices (58,000 runs) agree.
+
+**Known limits.**
+- `Uint8Array` only. No `set`, `fill` or `copyWithin`, and no creation of arrays other than by `slice`.
+- An assignment is not an expression (`x = a[i] = v`, `return a[i]++`).
+- `ensures` cannot name an element's old value.
+- A loop that writes forgets all of memory, also bytes that it cannot reach. An invariant has to state what survives.
+- No proof about the compiled code: that is the Rattle path, which refuses writes.

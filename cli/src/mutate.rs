@@ -153,6 +153,11 @@ impl<'a> Numbered<'a> {
             StmtKind::Let { init: e, .. } | StmtKind::Assign { value: e, .. } | StmtKind::AssignField { value: e, .. } | StmtKind::Expr(e) | StmtKind::Return(Some(e)) => {
                 self.expr(e, cx)
             }
+            StmtKind::JsStore { slice, index, value } => {
+                self.expr(slice, cx);
+                self.expr(index, cx);
+                self.expr(value, cx);
+            }
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
             StmtKind::If { cond, then_, else_ } => {
                 self.expr(cond, cx);
@@ -202,6 +207,7 @@ fn apply_block(b: &mut Block, e: &Edit, n: &mut usize) -> bool {
             StmtKind::Let { init: x, .. } | StmtKind::Assign { value: x, .. } | StmtKind::AssignField { value: x, .. } | StmtKind::Expr(x) | StmtKind::Return(Some(x)) => {
                 apply_expr(x, e, n)
             }
+            StmtKind::JsStore { slice, index, value } => apply_expr(slice, e, n) || apply_expr(index, e, n) || apply_expr(value, e, n),
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => false,
             StmtKind::If { cond, then_, else_ } => apply_expr(cond, e, n) || apply_block(then_, e, n) || apply_block(else_, e, n),
             StmtKind::While { cond, body, step, .. } => apply_expr(cond, e, n) || apply_block(body, e, n) || apply_block(step, e, n),
@@ -602,6 +608,13 @@ pub fn candidates(m: &Module, f: &Function, source: &dyn Fn(Span) -> Option<Stri
                     (Family::MissingMutation, format!("drops the assignment `{shown}`"))
                 };
                 push(fam, desc, s.span, vec![Edit::Stmt(k, vec![])]);
+            }
+            StmtKind::JsStore { slice, index, value } => {
+                let shown = match source(s.span) {
+                    Some(t) if !t.contains('\n') && t.chars().count() <= 60 => t,
+                    _ => format!("{}[{}] = {}", pe(slice), pe(index), pe(value)),
+                };
+                push(Family::MissingMutation, format!("drops the write `{shown}`"), s.span, vec![Edit::Stmt(k, vec![])]);
             }
             StmtKind::If { cond, then_, else_ } => {
                 let neg = Stmt { kind: StmtKind::If { cond: not(cond.clone()), then_: then_.clone(), else_: else_.clone() }, span: s.span };

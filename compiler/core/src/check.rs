@@ -13,6 +13,17 @@ pub fn check_module(m: &Module) -> Vec<Diagnostic> {
         let mut c = Checker { m, f, fn_id: i as FnId, diags: &mut diags, loop_depth: 0, bound: vec![false; f.locals.len()] };
         c.function();
     }
+    // A clause is not executed: calling a function that writes memory from
+    // one would give the clause an effect.
+    // (Not with other errors: a call may then name no function.)
+    let stores = if diags.is_empty() { crate::ir::stores(m) } else { vec![] };
+    if stores.contains(&true) {
+        for f in &m.functions {
+            for (span, g) in storing_clause_calls(m, f, &stores) {
+                diags.push(Diagnostic::error("ZC0001", span, format!("invalid Core in `{}`: a contract clause calls `{}`, which writes to a byte array", f.name, m.functions[g as usize].name)));
+            }
+        }
+    }
     // Termination measures are integers, and the functions of one recursive
     // cycle compare theirs lexicographically, so they must have one length.
     let (comp, _) = crate::ir::call_sccs(m);
@@ -45,6 +56,29 @@ pub fn check_module(m: &Module) -> Vec<Diagnostic> {
         }
     }
     diags
+}
+
+/// Calls in `f`'s contract clauses, invariants and measures to functions
+/// that write memory (`stores`).
+pub fn storing_clause_calls(m: &Module, f: &Function, stores: &[bool]) -> Vec<(Span, FnId)> {
+    let c = &f.contract;
+    let mut clauses: Vec<&Expr> = c.requires.iter().chain(&c.ensures).chain(&c.decreases).collect();
+    walk_block_stmts(&f.body, &mut |s| {
+        if let StmtKind::While { inv, dec, .. } = &s.kind {
+            clauses.extend(inv.iter().chain(dec));
+        }
+    });
+    let mut out = vec![];
+    for e in clauses {
+        walk_expr(e, &mut |x| {
+            if let ExprKind::Call(g, _) = x.kind {
+                if (g as usize) < m.functions.len() && stores[g as usize] {
+                    out.push((x.span, g));
+                }
+            }
+        });
+    }
+    out
 }
 
 struct Checker<'a> {
@@ -149,6 +183,19 @@ impl Checker<'_> {
                 if t != value.ty {
                     self.err(s.span, format!("cannot assign {} to a field of type {t}", value.ty));
                 }
+            }
+            StmtKind::JsStore { slice, index, value } => {
+                self.expr(slice, Ctx::Body);
+                self.expr(index, Ctx::Body);
+                self.expr(value, Ctx::Body);
+                // Bytes only: the prover's memory is an array of bytes.
+                if slice.ty != Ty::Slice(Box::new(Ty::Int(IntTy::U8))) {
+                    self.err(slice.span, format!("an element store needs a byte slice, found {}", slice.ty));
+                }
+                if index.ty != Ty::F64 && !index.ty.is_int() {
+                    self.err(index.span, "an element store's index must be a number");
+                }
+                self.want(value, &Ty::Int(IntTy::U8));
             }
             StmtKind::If { cond, then_, else_ } => {
                 self.expr(cond, Ctx::Body);
@@ -423,6 +470,7 @@ impl Checker<'_> {
             JsToNumber => matches!(&args[0].ty, Ty::Option(t) if t.is_int()) && e.ty == Ty::F64,
             JsToInt32 => args[0].ty == Ty::F64 && e.ty == Ty::Int(IntTy::I32),
             JsToUint32 => args[0].ty == Ty::F64 && e.ty == Ty::Int(IntTy::U32),
+            JsToUint8 => args[0].ty.is_numeric() && e.ty == Ty::Int(IntTy::U8),
             WrappingAdd | WrappingSub | WrappingMul | SaturatingAdd | SaturatingSub => {
                 args[0].ty.is_int() && args[0].ty == args[1].ty && e.ty == args[0].ty
             }

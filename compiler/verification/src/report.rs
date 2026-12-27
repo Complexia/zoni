@@ -69,16 +69,7 @@ pub fn build_with(m: &Module, fx: &[FnEffects], lowering: &numbers::Report, viol
         let proof = proofs.iter().find(|p| p.name == f.name);
         let no_traps = proof.and_then(|p| p.no_traps) == Some(true);
         let violated = |what: &str| violations.iter().any(|v| v == &format!("{}:{what}", f.name));
-        let effs: Vec<&str> = e
-            .effects()
-            .iter()
-            .filter(|x| !(no_traps && **x == Effect::Panic))
-            .map(|x| match x {
-                Effect::Alloc => "alloc",
-                Effect::Panic => "panic",
-            })
-            .collect();
-        let mut shown: Vec<String> = effs.iter().map(|s| s.to_string()).collect();
+        let mut shown: Vec<String> = e.effects().iter().filter(|x| !(no_traps && **x == Effect::Panic)).map(|x| f.effect_name(x)).collect();
         // In-out parameters: the frontend checks writes against `mutate(..)`.
         for (i, &p) in f.params.iter().enumerate() {
             if f.mode(i) == ParamMode::InOut {
@@ -86,12 +77,12 @@ pub fn build_with(m: &Module, fx: &[FnEffects], lowering: &numbers::Report, viol
             }
         }
         let declared = f.contract.effects.as_ref();
-        let undeclared: Vec<&str> = match declared {
+        let undeclared: Vec<String> = match declared {
             Some(d) => e
                 .effects()
                 .iter()
                 .filter(|x| !d.contains(x) && !(no_traps && **x == Effect::Panic))
-                .map(|x| if *x == Effect::Alloc { "alloc" } else { "panic" })
+                .map(|x| f.effect_name(x))
                 .collect(),
             None => vec![],
         };
@@ -199,7 +190,7 @@ pub fn build_with(m: &Module, fx: &[FnEffects], lowering: &numbers::Report, viol
             });
             claims.push(Claim {
                 property: "input buffer".into(),
-                value: "attached and unchanged during the call".into(),
+                value: if e.mutates.is_empty() { "attached and unchanged during the call" } else { "attached, and changed only by the call itself" }.into(),
                 status: Status::Assumed,
                 by: "native boundary".into(),
             });

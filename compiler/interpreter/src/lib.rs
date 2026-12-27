@@ -5,11 +5,69 @@
 //! describes, every trap is reported with its location, and allocations are
 //! counted so that resource contracts can be tested dynamically.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use zoni_core::ir::*;
 use zoni_core::{IntTy, Span, Ty};
 
 pub mod js;
+
+/// Memory that slices refer to. Cloning a `Buf` gives another reference to
+/// the same memory: a `JsStore` through one slice is seen by every slice of
+/// the buffer. `fresh_copies` copies the memory itself.
+#[derive(Clone, Debug)]
+pub struct Buf(Rc<RefCell<Vec<Value>>>);
+
+impl Buf {
+    pub fn new(v: Vec<Value>) -> Buf {
+        Buf(Rc::new(RefCell::new(v)))
+    }
+    pub fn len(&self) -> usize {
+        self.0.borrow().len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn get(&self, i: usize) -> Value {
+        self.0.borrow()[i].clone()
+    }
+    /// Whether both refer to the same memory.
+    pub fn is(&self, o: &Buf) -> bool {
+        Rc::ptr_eq(&self.0, &o.0)
+    }
+    fn set(&self, i: usize, v: Value) {
+        self.0.borrow_mut()[i] = v;
+    }
+    /// A copy of the elements `[start, start + len)`.
+    pub fn range(&self, start: usize, len: usize) -> Vec<Value> {
+        self.0.borrow()[start..start + len].to_vec()
+    }
+}
+
+/// `args` with their memory copied, keeping which slices share it: what a
+/// run may write to without the caller's values changing.
+pub fn fresh_copies(args: &[Value]) -> Vec<Value> {
+    fn go(v: &Value, seen: &mut Vec<(*const RefCell<Vec<Value>>, Buf)>) -> Value {
+        let mut buf = |b: &Buf| {
+            let at = Rc::as_ptr(&b.0);
+            if let Some((_, c)) = seen.iter().find(|(p, _)| *p == at) {
+                return c.clone();
+            }
+            let c = Buf::new(b.0.borrow().clone());
+            seen.push((at, c.clone()));
+            c
+        };
+        match v {
+            Value::Slice(b, s, l) => Value::Slice(buf(b), *s, *l),
+            Value::Vec(b) => Value::Vec(buf(b)),
+            Value::Opt(Some(x)) => Value::Opt(Some(Box::new(go(x, seen)))),
+            Value::Struct(fs) => Value::Struct(Rc::new(fs.iter().map(|x| go(x, seen)).collect())),
+            _ => v.clone(),
+        }
+    }
+    let mut seen = vec![];
+    args.iter().map(|v| go(v, &mut seen)).collect()
+}
 
 #[derive(Clone, Debug)]
 pub enum Value {
@@ -18,8 +76,8 @@ pub enum Value {
     Int(i128),
     F64(f64),
     /// A view `[start, start + len)` into a shared buffer.
-    Slice(Rc<Vec<Value>>, usize, usize),
-    Vec(Rc<Vec<Value>>),
+    Slice(Buf, usize, usize),
+    Vec(Buf),
     Opt(Option<Box<Value>>),
     Struct(Rc<Vec<Value>>),
 }
@@ -28,7 +86,7 @@ impl Value {
     pub fn bytes(b: &[u8]) -> Value {
         let v: Vec<Value> = b.iter().map(|&x| Value::Int(x as i128)).collect();
         let n = v.len();
-        Value::Slice(Rc::new(v), 0, n)
+        Value::Slice(Buf::new(v), 0, n)
     }
     pub fn as_int(&self) -> i128 {
         match self {
@@ -48,7 +106,7 @@ impl Value {
             _ => panic!("expected a bool value, found {self:?}"),
         }
     }
-    fn slice_parts(&self) -> (&Rc<Vec<Value>>, usize, usize) {
+    fn slice_parts(&self) -> (&Buf, usize, usize) {
         match self {
             Value::Slice(b, s, l) => (b, *s, *l),
             _ => panic!("expected a slice value, found {self:?}"),
@@ -70,17 +128,18 @@ impl Value {
             (Value::Slice(..), Value::Slice(..)) | (Value::Vec(_), Value::Vec(_)) => {
                 let a = self.elements();
                 let b = other.elements();
-                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same(y))
+                a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.same(y))
             }
             (Value::Struct(a), Value::Struct(b)) => a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.same(y)),
             _ => false,
         }
     }
-    pub fn elements(&self) -> &[Value] {
+    /// A copy of the elements a slice or vector has now.
+    pub fn elements(&self) -> Vec<Value> {
         match self {
-            Value::Slice(b, s, l) => &b[*s..*s + *l],
-            Value::Vec(b) => &b[..],
-            _ => &[],
+            Value::Slice(b, s, l) => b.range(*s, *l),
+            Value::Vec(b) => b.range(0, b.len()),
+            _ => vec![],
         }
     }
 }
@@ -165,6 +224,9 @@ pub struct Interpreter<'m> {
     /// The call graph's components (`zoni_core::ir::call_sccs`), computed
     /// when contracts are checked.
     sccs: Option<Vec<usize>>,
+    /// Some function writes memory (`zoni_core::ir::stores`), computed when
+    /// contracts are checked.
+    writes: Option<bool>,
     /// Above zero while a contract clause or a termination measure is
     /// evaluated, including in the functions it calls (the prover's
     /// `contract_depth`). A call there is not a call of the program, so it
@@ -200,6 +262,7 @@ impl<'m> Interpreter<'m> {
             depth: 0,
             math: false,
             sccs: None,
+            writes: None,
             clause_depth: 0,
         }
     }
@@ -232,12 +295,24 @@ impl<'m> Interpreter<'m> {
 
     fn call_frame(&mut self, fid: FnId, args: Vec<Value>) -> R<(Value, Vec<Value>)> {
         let f = &self.module.functions[fid as usize];
-        let mut frame = Frame { f, locals: vec![None; f.locals.len()], result: None, old: vec![] };
+        let mut frame = Frame { f, locals: vec![None; f.locals.len()], result: None, old: vec![], entry: vec![] };
         for (&p, a) in f.params.iter().zip(args) {
             frame.locals[p as usize] = Some(a);
         }
         if self.check_contracts {
             frame.old = frame.locals.clone();
+            // The measure at entry reads memory as it was then. (Clauses do
+            // not: an `ensures` runs when the function returns, and reads
+            // the bytes there are then.)
+            if !f.contract.decreases.is_empty() {
+                let params: Vec<Value> = f.params.iter().map(|&p| frame.locals[p as usize].clone().expect("bound parameter")).collect();
+                frame.entry = vec![None; f.locals.len()];
+                let writes = *self.writes.get_or_insert_with(|| zoni_core::ir::stores(self.module).contains(&true));
+                let params = if writes { fresh_copies(&params) } else { params };
+                for (&p, v) in f.params.iter().zip(params) {
+                    frame.entry[p as usize] = Some(v);
+                }
+            }
             for r in &f.contract.requires {
                 if !self.contract_clause(&mut frame, r)? {
                     return Err(Trap { kind: TrapKind::RequiresViolated, span: r.span, function: f.name.clone() });
@@ -310,13 +385,13 @@ impl<'m> Interpreter<'m> {
         if sccs[me] != sccs[fid as usize] {
             return Ok(());
         }
-        let mut at_entry = Frame { f: caller, locals: frame.old.clone(), result: None, old: frame.old.clone() };
+        let mut at_entry = Frame { f: caller, locals: frame.entry.clone(), result: None, old: frame.entry.clone(), entry: vec![] };
         let Some(before) = self.measure(&mut at_entry, &caller.contract.decreases)? else { return Ok(()) };
         let mut locals = vec![None; callee.locals.len()];
         for (&p, a) in callee.params.iter().zip(args) {
             locals[p as usize] = Some(a.clone());
         }
-        let mut cf = Frame { f: callee, old: locals.clone(), locals, result: None };
+        let mut cf = Frame { f: callee, old: locals.clone(), locals, result: None, entry: vec![] };
         // A call outside the callee's `requires` is reported as that.
         for r in &callee.contract.requires {
             match self.contract_clause(&mut cf, r) {
@@ -372,6 +447,20 @@ impl<'m> Interpreter<'m> {
                 let v = self.expr(frame, value)?;
                 let slot = frame.locals[*var as usize].as_mut().expect("unbound local");
                 set_path(slot, path, v);
+                Ok(Flow::Normal)
+            }
+            StmtKind::JsStore { slice, index, value } => {
+                let s = self.expr(frame, slice)?;
+                let i = self.expr(frame, index)?;
+                let v = self.expr(frame, value)?;
+                let (buf, start, len) = s.slice_parts();
+                let at = match i {
+                    Value::F64(x) => js::integer_index(x, len),
+                    i => usize::try_from(i.as_int()).ok().filter(|&k| k < len),
+                };
+                if let Some(k) = at {
+                    buf.set(start + k, v);
+                }
                 Ok(Flow::Normal)
             }
             StmtKind::If { cond, then_, else_ } => {
@@ -531,7 +620,7 @@ impl<'m> Interpreter<'m> {
                 let s = self.expr(frame, a)?;
                 let i = self.expr(frame, i)?.as_int();
                 let (buf, start, len) = s.slice_parts();
-                let hit = if i >= 0 && (i as u128) < len as u128 { Some(buf[start + i as usize].clone()) } else { None };
+                let hit = if i >= 0 && (i as u128) < len as u128 { Some(buf.get(start + i as usize)) } else { None };
                 match (&e.kind, hit) {
                     (ExprKind::Index(..), Some(v)) => Ok(v),
                     (ExprKind::Index(..), None) => self.trap(frame, TrapKind::OutOfBounds, e.span),
@@ -666,7 +755,7 @@ impl<'m> Interpreter<'m> {
                 let (buf, start, len) = vals[0].slice_parts();
                 let idx = vals[1].as_f64();
                 match js::integer_index(idx, len) {
-                    Some(k) => Value::Opt(Some(Box::new(buf[start + k].clone()))),
+                    Some(k) => Value::Opt(Some(Box::new(buf.get(start + k)))),
                     None => Value::Opt(None),
                 }
             }
@@ -677,6 +766,11 @@ impl<'m> Interpreter<'m> {
             },
             JsToInt32 => Value::Int(js::to_int32(vals[0].as_f64()) as i128),
             JsToUint32 => Value::Int(js::to_uint32(vals[0].as_f64()) as i128),
+            JsToUint8 => Value::Int(match &vals[0] {
+                // 2^8 divides 2^32, so ToUint8 is ToUint32 modulo 256.
+                Value::F64(x) => (js::to_uint32(*x) % 256) as i128,
+                x => x.as_int().rem_euclid(256),
+            }),
             WrappingAdd => Value::Int(int_ty(0).wrap(vals[0].as_int() + vals[1].as_int())),
             WrappingSub => Value::Int(int_ty(0).wrap(vals[0].as_int() - vals[1].as_int())),
             WrappingMul => {
@@ -709,10 +803,10 @@ impl<'m> Interpreter<'m> {
                 _ => vals[1].clone(),
             },
             SliceToVec => {
-                let els = vals[0].elements().to_vec();
+                let els = vals[0].elements();
                 self.stats.allocations += 1;
                 self.stats.allocated_elements += els.len() as u64;
-                Value::Vec(Rc::new(els))
+                Value::Vec(Buf::new(els))
             }
             VecAsSlice => match &vals[0] {
                 Value::Vec(b) => Value::Slice(b.clone(), 0, b.len()),
@@ -751,6 +845,9 @@ struct Frame<'m> {
     result: Option<Value>,
     /// Parameter values on entry, for `old(..)` (contract checking only).
     old: Vec<Option<Value>>,
+    /// Parameter values on entry with the memory they viewed then, for the
+    /// function's own termination measure (contract checking only).
+    entry: Vec<Option<Value>>,
 }
 
 fn set_path(slot: &mut Value, path: &[u32], v: Value) {
@@ -761,6 +858,20 @@ fn set_path(slot: &mut Value, path: &[u32], v: Value) {
             _ => panic!("field assignment on a non-struct value"),
         },
     }
+}
+
+/// What a run left in the byte arrays it was given, where that differs from
+/// `before`: ` [arg 1 = hex:00ff]` for each, counting from 1. Every engine of
+/// `zoni diff` adds it to a result, so that a wrong write is a mismatch.
+pub fn display_writes(before: &[Value], after: &[Value]) -> String {
+    let hex = |v: &Value| v.elements().iter().map(|x| format!("{:02x}", x.as_int())).collect::<String>();
+    let mut out = String::new();
+    for (i, (b, a)) in before.iter().zip(after).enumerate() {
+        if matches!(a, Value::Slice(..)) && !a.same(b) {
+            out.push_str(&format!(" [arg {} = hex:{}]", i + 1, hex(a)));
+        }
+    }
+    out
 }
 
 /// Render a value the way JavaScript's `String(v)` would for the value's

@@ -223,9 +223,9 @@ impl Gen<'_> {
                 let v: Option<Vec<Value>> = (0..n).map(|_| self.value(e, rng)).collect();
                 let v = v?;
                 if matches!(t, Ty::Vec(_)) {
-                    Value::Vec(Rc::new(v))
+                    Value::Vec(zoni_interp::Buf::new(v))
                 } else {
-                    Value::Slice(Rc::new(v), 0, n)
+                    Value::Slice(zoni_interp::Buf::new(v), 0, n)
                 }
             }
             Ty::Option(inner) => {
@@ -309,7 +309,15 @@ fn run(m: &Module, fid: usize, args: Vec<Value>, contracts: bool) -> Result<(Val
     it.fuel = 2_000_000;
     it.max_depth = 2_000;
     it.check_contracts = contracts;
-    let (v, finals) = it.call_full(fid as u32, args, Span::DUMMY)?;
+    // The run may write its byte arrays: work on copies, and return those
+    // (not a parameter's final value, which may be another view) for them.
+    let args = zoni_interp::fresh_copies(&args);
+    let (v, mut finals) = it.call_full(fid as u32, args.clone(), Span::DUMMY)?;
+    for (i, a) in args.into_iter().enumerate() {
+        if matches!(a, Value::Slice(..)) {
+            finals[i] = a;
+        }
+    }
     Ok((v, finals, it.stats.allocations))
 }
 
@@ -319,7 +327,7 @@ fn outcome(m: &Module, fid: usize, args: &[Value], count_allocs: bool) -> Outcom
     match r {
         Ok(Ok((value, finals, a))) => Outcome::Returned {
             value,
-            inout: finals.into_iter().enumerate().filter(|(i, _)| f.mode(*i) == ParamMode::InOut).map(|(_, v)| v).collect(),
+            inout: finals.into_iter().enumerate().filter(|(i, v)| f.mode(*i) == ParamMode::InOut || matches!(v, Value::Slice(..))).map(|(_, v)| v).collect(),
             allocations: if count_allocs { a } else { 0 },
         },
         Ok(Err(t)) => Outcome::Trapped(t.kind),
@@ -341,10 +349,15 @@ fn show_outcome(m: &Module, f: &Function, o: &Outcome) -> String {
     match o {
         Outcome::Returned { value, inout, allocations } => {
             let mut s = format!("returns {}", zoni_prove::show_result(m, f, value));
-            let names: Vec<&str> = (0..f.params.len()).filter(|&i| f.mode(i) == ParamMode::InOut).map(|i| f.local(f.params[i]).name.as_str()).collect();
-            let tys: Vec<Ty> = (0..f.params.len()).filter(|&i| f.mode(i) == ParamMode::InOut).map(|i| f.local(f.params[i]).ty.clone()).collect();
-            for ((n, t), v) in names.iter().zip(&tys).zip(inout) {
-                s.push_str(&format!(", {n} = {}", zoni_prove::show_typed(m, t, v)));
+            // `inout` holds the in-out parameters and the slices; the slices
+            // are worth showing only where the function writes some.
+            let writes = m.functions.iter().position(|g| g.name == f.name).is_some_and(|i| zoni_core::ir::stores(m)[i]);
+            let held = (0..f.params.len()).filter(|&i| f.mode(i) == ParamMode::InOut || matches!(f.local(f.params[i]).ty, Ty::Slice(_)));
+            for (i, v) in held.zip(inout) {
+                let l = f.local(f.params[i]);
+                if f.mode(i) == ParamMode::InOut || writes {
+                    s.push_str(&format!(", {} = {}", l.name, zoni_prove::show_typed(m, &l.ty, v)));
+                }
             }
             if *allocations > 0 {
                 s.push_str(&format!(", {allocations} allocation(s)"));

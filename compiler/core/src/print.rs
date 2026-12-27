@@ -96,10 +96,7 @@ impl<'a> Printer<'a> {
             self.line(&s);
         }
         if let Some(effs) = &c.effects {
-            let names: Vec<&str> = effs.iter().map(|e| match e {
-                Effect::Alloc => "alloc",
-                Effect::Panic => "panic",
-            }).collect();
+            let names: Vec<String> = effs.iter().map(|e| f.effect_name(e)).collect();
             self.line(&format!("effects {{ {} }}", names.join(", ")));
         }
         if let Some(n) = c.allocations {
@@ -152,6 +149,10 @@ impl<'a> Printer<'a> {
                     }
                 }
                 let line = format!("{name} = {}", self.expr(value));
+                self.line(&line);
+            }
+            StmtKind::JsStore { slice, index, value } => {
+                let line = format!("js_store({}, {}, {})", self.expr(slice), self.expr(index), self.expr(value));
                 self.line(&line);
             }
             StmtKind::If { cond, then_, else_ } => {

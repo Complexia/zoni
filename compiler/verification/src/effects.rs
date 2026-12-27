@@ -7,7 +7,7 @@
 //! `effects { .. }`, `panics never`) are checked against these, and a
 //! violation names the exact operation and the call path that reaches it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zoni_core::ir::*;
 use zoni_core::{Diagnostic, SourceFile, Span, Ty};
@@ -51,6 +51,9 @@ pub struct FnEffects {
     pub alloc: Option<Vec<Step>>,
     /// Witness path to a reachable trap, if any.
     pub panic: Option<Vec<Step>>,
+    /// Byte-array parameters (by index) a call may write to, each with a
+    /// witness path to a write.
+    pub mutates: BTreeMap<usize, Vec<Step>>,
     pub alloc_bound: Bound,
     /// Trap sites discharged locally, with the reason.
     pub discharged: Vec<(Span, String)>,
@@ -65,6 +68,7 @@ impl FnEffects {
         if self.panic.is_some() {
             s.insert(Effect::Panic);
         }
+        s.extend(self.mutates.keys().map(|&i| Effect::Mutate(i as u32)));
         s
     }
 }
@@ -113,6 +117,7 @@ pub fn analyze(m: &Module) -> Vec<FnEffects> {
                 name: f.name.clone(),
                 alloc: first(Effect::Alloc),
                 panic: first(Effect::Panic),
+                mutates: BTreeMap::new(),
                 alloc_bound: Bound::Finite(0),
                 discharged: std::mem::take(&mut discharged[i]),
             }
@@ -151,12 +156,58 @@ pub fn analyze(m: &Module) -> Vec<FnEffects> {
             break;
         }
     }
+    mutation_witnesses(m, &mut out);
     let mut memo: Vec<Option<Bound>> = vec![None; n];
     for i in 0..n {
         let mut visiting = vec![false; n];
         out[i].alloc_bound = alloc_bound(m, i as FnId, &mut memo, &mut visiting);
     }
     out
+}
+
+/// `written_params`, with a witness for each: the store, or the call that
+/// leads to one.
+fn mutation_witnesses(m: &Module, out: &mut [FnEffects]) {
+    let written = written_params(m);
+    if written.iter().all(|w| w.is_empty()) {
+        return;
+    }
+    let roots: Vec<_> = m.functions.iter().map(|f| view_roots(m, f)).collect();
+    // First the stores themselves, then calls whose callee has a witness,
+    // until every written parameter has one.
+    for (i, f) in m.functions.iter().enumerate() {
+        walk_block_stmts(&f.body, &mut |s| {
+            if let StmtKind::JsStore { slice, .. } = &s.kind {
+                for r in expr_roots(m, slice, &roots[i]) {
+                    let label = format!("writes to an element of `{}`", f.local(f.params[r]).name);
+                    out[i].mutates.entry(r).or_insert_with(|| vec![Step { function: f.name.clone(), span: s.span, label }]);
+                }
+            }
+        });
+    }
+    loop {
+        let mut changed = false;
+        for (i, f) in m.functions.iter().enumerate() {
+            walk_block_exprs(&f.body, &mut |e| {
+                let ExprKind::Call(g, args) = &e.kind else { return };
+                let callee = out[*g as usize].mutates.clone();
+                for (j, path) in callee {
+                    for r in args.get(j).map(|a| expr_roots(m, a, &roots[i])).unwrap_or_default() {
+                        out[i].mutates.entry(r).or_insert_with(|| {
+                            changed = true;
+                            let mut p = vec![Step { function: f.name.clone(), span: e.span, label: format!("calls `{}`", m.functions[*g as usize].name) }];
+                            p.extend(path.iter().cloned());
+                            p
+                        });
+                    }
+                }
+            });
+        }
+        if !changed {
+            break;
+        }
+    }
+    debug_assert!(out.iter().zip(&written).all(|(o, w)| o.mutates.keys().copied().eq(w.iter().copied())));
 }
 
 /// For each function, the functions its calls can reach (itself only
@@ -236,6 +287,9 @@ fn block_bound(m: &Module, b: &Block, memo: &mut Vec<Option<Bound>>, visiting: &
             | StmtKind::Assign { value: e, .. }
             | StmtKind::AssignField { value: e, .. }
             | StmtKind::Expr(e) => expr_bound(m, e, memo, visiting),
+            StmtKind::JsStore { slice, index, value } => {
+                expr_bound(m, slice, memo, visiting).add(expr_bound(m, index, memo, visiting)).add(expr_bound(m, value, memo, visiting))
+            }
             StmtKind::Return(Some(e)) => expr_bound(m, e, memo, visiting),
             StmtKind::If { cond, then_, else_ } => expr_bound(m, cond, memo, visiting)
                 .add(block_bound(m, then_, memo, visiting).max(block_bound(m, else_, memo, visiting))),
@@ -287,6 +341,12 @@ impl Collector<'_> {
                 | StmtKind::Assign { value: e, .. }
                 | StmtKind::AssignField { value: e, .. }
                 | StmtKind::Expr(e) => self.expr(e),
+                // The store itself never traps.
+                StmtKind::JsStore { slice, index, value } => {
+                    self.expr(slice);
+                    self.expr(index);
+                    self.expr(value);
+                }
                 StmtKind::Return(Some(e)) => self.expr(e),
                 StmtKind::If { cond, then_, else_ } => {
                     self.expr(cond);
@@ -451,13 +511,14 @@ pub fn check(m: &Module, effects: &[FnEffects], file: &SourceFile) -> Vec<Diagno
         }
         let alloc_reported = out.iter().any(|d: &Diagnostic| d.code == "ZV0102" && d.message.starts_with(&format!("`{}`", f.name)));
         if let Some(allowed) = &c.effects {
-            for (eff, path) in [(Effect::Alloc, &fx.alloc), (Effect::Panic, &fx.panic)] {
+            let mutates = fx.mutates.iter().map(|(&i, p)| (Effect::Mutate(i as u32), Some(p)));
+            for (eff, path) in [(Effect::Alloc, fx.alloc.as_ref()), (Effect::Panic, fx.panic.as_ref())].into_iter().chain(mutates) {
                 if eff == Effect::Alloc && alloc_reported {
                     continue;
                 }
                 if let Some(p) = path {
                     if !allowed.contains(&eff) {
-                        let name = if eff == Effect::Alloc { "alloc" } else { "panic" };
+                        let name = f.effect_name(&eff);
                         let site = p.last().map(|s| s.span).unwrap_or(f.span);
                         out.push(
                             Diagnostic::error("ZV0101", site, format!("`{}` has the effect `{name}`, which its effect set does not allow", f.name))

@@ -135,6 +135,11 @@ pub fn index(x: &str, len: &str) -> (String, String) {
 
 /// Relative-index clamping (`subarray(begin, end)`): an integer in `[0, len]`.
 pub fn clamp_relative(x: &str, len: &str) -> String {
+    // The default end is the constant Infinity: every query about a slice
+    // would otherwise reason about floating point.
+    if x == lit(f64::INFINITY) {
+        return len.to_string();
+    }
     let lf = from_int(len);
     format!(
         "(let ((t (ite (fp.isNaN {x}) {z} (fp.roundToIntegral RTZ {x})))) \
