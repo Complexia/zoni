@@ -325,3 +325,19 @@ export function twice(a: Uint8Array): number {
   a[next(a)] += 1
   return a[0] ?? 0
 }
+// `===` evaluates its left side first. With the operands swapped, as they
+// were for a call compared with an element, `readFirst` was proved.
+// expect callFirst: proved
+export function callFirst(a: Uint8Array): boolean {
+  "use native"
+  "requires a.length === 1 && a[0] === 0"
+  "ensures result"
+  return next(a) === a[0]
+}
+// expect readFirst: refuted
+export function readFirst(a: Uint8Array): boolean {
+  "use native"
+  "requires a.length === 1 && a[0] === 0"
+  "ensures !result"
+  return next(a) === a[0]
+}

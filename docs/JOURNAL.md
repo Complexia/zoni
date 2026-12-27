@@ -1454,6 +1454,8 @@ The trap proofs of a build run under a fixed Z3 resource budget so that the mach
 
 After the fixes, 52 more random programs with calls in such indices (58,000 runs) agree.
 
+**Found after merging**, while strings were being added: `f(a) === a[0]` and `f(a) !== a[0]`, where `f` writes to `a`, read the element before the call. A `number` compared with an element was translated by swapping the operands, which was harmless until calls could write. Every engine disagreed with Node, and a contract that is false in JavaScript could be proved. The review's random programs compared elements with calls only in the other order. The operands now stay in place: `callThenRead` in `element_writes_memory.ts`, `callFirst` and `readFirst` in `tests/soundness/ts_element_writes.ts`. The other places in the frontend that build an expression from operands were read for the same mistake; none reorders them.
+
 **Known limits.**
 - `Uint8Array` only. No `set`, `fill` or `copyWithin`, and no creation of arrays other than by `slice`.
 - An assignment is not an expression (`x = a[i] = v`, `return a[i]++`).
